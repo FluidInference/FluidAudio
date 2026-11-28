@@ -1102,6 +1102,42 @@ final class TokenDeduplicationRegressionTests: XCTestCase {
         XCTAssertEqual(seam.droppedCurrent, 0, "`said 'cause more` stays")
     }
 
+    /// A late sentence-final mark does not stretch the previous word (#1195): the
+    /// pieces of `einverstanden` end at frame 53 but its `.` comes at 69, and the
+    /// fresh re-decode skips the word and starts with the next speaker's `Ich` at
+    /// 72. `Ich` begins after the word, so `einverstanden.` stays.
+    func testReconcileFinalWindowSeam_LateSentenceMarkKeepsAWordTheReDecodeSkipped() {
+        let seam = AsrManager.reconcileFinalWindowSeam(
+            previousTokens: [1, 2, 3, 4, 5, 6, 7, 8, 9],
+            previousTimestamps: [36, 39, 40, 42, 44, 47, 49, 53, 69],
+            trailingWordStart: 4,
+            currentTokens: [20, 21, 22, 23],
+            currentTimestamps: [72, 75, 79, 81],
+            currentPieces: [" Ich", " bin", " Ma", "x"],
+            previousPieces: [" Aus", "w", "ert", "ung", " ein", "ver", "st", "anden", "."],
+            stableTokenFloor: 4
+        )
+        XCTAssertEqual(seam.droppedPrevious, 0, "`Ich` begins after `einverstanden`; the re-decode skipped that word")
+        XCTAssertEqual(seam.droppedCurrent, 0)
+    }
+
+    /// Control for #1195: a re-decode that re-reads a cut word still retires it,
+    /// with a mark behind it or not.
+    func testReconcileFinalWindowSeam_ACutWordWithAMarkIsStillRetiredForItsReReading() {
+        let seam = AsrManager.reconcileFinalWindowSeam(
+            previousTokens: [1, 2, 3],
+            previousTimestamps: [3767, 3770, 3773],
+            trailingWordStart: 1,
+            currentTokens: [30, 31, 32],
+            currentTimestamps: [3774, 3776, 3779],
+            currentPieces: [" ein", "mal", " durch"],
+            previousPieces: [" noch", " ein", "."],
+            stableTokenFloor: 1
+        )
+        XCTAssertEqual(seam.droppedPrevious, 2, "`ein.` is a fragment of `einmal`, which replaces it")
+        XCTAssertEqual(seam.droppedCurrent, 0)
+    }
+
     /// Which word a suppressed copy re-reads is decided by the kept words, not
     /// by which re-emission lands nearer: a suppressed copy of the last word
     /// that drifted further than the visible repetition still protects it, and
