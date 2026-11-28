@@ -208,6 +208,7 @@ public struct KokoroAneSynthesizer {
         inputs: [String: MLMultiArray],
         timing: inout Double
     ) async throws -> MLFeatureProvider {
+        KokoroAneArrays.assertOverreadSafe(inputs, stage: stage.rawValue)
         let provider = try MLDictionaryFeatureProvider(
             dictionary: inputs.mapValues { MLFeatureValue(multiArray: $0) })
         let clock = ContinuousClock()
