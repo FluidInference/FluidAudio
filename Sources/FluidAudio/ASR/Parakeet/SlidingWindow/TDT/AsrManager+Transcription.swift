@@ -617,7 +617,14 @@ extension AsrManager {
         let firstWordIndex = (consumed..<currentTokens.count).first { startsWordPiece(in: currentPieces, at: $0) }
         let firstWordFrame = firstWordIndex.map { currentTimestamps[$0] }
 
-        let overlapsPrevious = firstWordFrame.map { $0 <= previousLastFrame + jitterFrames } ?? false
+        // The previous word's span ends at its own last piece, not at punctuation behind it: the
+        // decoder can emit a sentence-final mark well after the word (`einverstanden` at 53, `.` at
+        // 69), and a next speaker's word just past that mark is a later word, not one overlapping
+        // the previous word (#1195).
+        let lastWordEndFrame =
+            (trailingWordStart..<previousTokens.count).last { !isPunctuationPiece(previousPieces[$0]) }
+            .map { previousTimestamps[$0] } ?? previousLastFrame
+        let overlapsPrevious = firstWordFrame.map { $0 <= lastWordEndFrame + jitterFrames } ?? false
         // A suppressed word with the previous word's spelling is that word's own
         // re-reading unless an earlier kept word with the same spelling is nearer
         // to it (`como yo quiero y como yo.`: a suppressed `yo` on the first
