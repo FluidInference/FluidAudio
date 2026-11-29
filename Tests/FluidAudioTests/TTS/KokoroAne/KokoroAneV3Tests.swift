@@ -293,10 +293,10 @@ final class KokoroAneV3Tests: XCTestCase {
         let hello = "həlˈoʊ wˈɜːld"
         let fox = "ðə kwɪk bɹaʊn fɑːks dʒʌmps oʊvɚ ðə leɪzi dɑːɡ."
         var parts: [KokoroAneSynthesisResult] = []
-        // Uses the SDK's downloader, source-package compilation, vocab and voice indexing.
-        for (phonemes, speed, fast) in [
-            (hello, Float(1), true), (fox, 1, true), (fox, 0.7, true), (fox + " " + fox, 1, false),
-        ] {
+        // Uses the SDK's downloader, source-package compilation, vocab and voice indexing. Three foxes
+        // (~140 phonemes, ~345 frames) are above every decoder bucket on disk, the optional 240 included.
+        let foxes = [fox, fox, fox].joined(separator: " ")
+        for (phonemes, speed, fast) in [(hello, Float(1), true), (fox, 1, true), (fox, 0.7, true), (foxes, 1, false)] {
             let result = try await english.synthesizeFromPhonemesDetailed(phonemes, speed: speed)
             try check(result, fast: fast)
             parts.append(result)

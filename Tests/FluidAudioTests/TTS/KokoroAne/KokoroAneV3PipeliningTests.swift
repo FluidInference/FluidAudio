@@ -51,8 +51,10 @@ final class KokoroAneV3PipeliningTests: XCTestCase {
 
         let paragraph = KokoroAneV3StreamTests.paragraph
         let phonemes = try await manager.phonemes(for: paragraph)
-        let chunks = KokoroAneManager.chunks(of: phonemes, sources: nil, version: .v3)
-        XCTAssertEqual(chunks.count, 8)
+        let chunks = KokoroAneManager.chunks(
+            of: phonemes, sources: nil, version: .v3, policy: .firstSentenceThenPacked,
+            packCap: try await manager.packCap(speed: 1))
+        XCTAssertGreaterThanOrEqual(chunks.count, 2)
 
         // Pipelined: chunk k+1 encodes while chunk k decodes.
         var pipelined: [KokoroAneSynthesisResult] = []

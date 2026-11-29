@@ -36,22 +36,28 @@ final class KokoroAneV3StreamTests: XCTestCase {
         let store = KokoroAneModelStore(directory: directory, computeUnits: Self.routing, version: .v3)
         let manager = KokoroAneManager(directory: directory, modelStore: store)
         try await manager.initialize()
-        // The decoder buckets serve a chunk on the GPU route, and on the Metal-free route
-        // when the folded generator loaded.
-        let folded = await store.isFoldedGeneratorActive
-        let bucketed = KokoroAneV3Pipeline.usesFastVocoder(Self.routing) || folded
-
         let phonemes = try await manager.phonemes(for: Self.paragraph)
-        let expected = KokoroAneManager.chunks(of: phonemes, sources: nil, version: .v3)
-        XCTAssertEqual(expected.count, 8, "one Harvard sentence per chunk")
+        // The manager's default policy: the first sentence alone, the rest packed to the frames the
+        // largest decoder bucket holds (one sentence per chunk with the pinned 200-frame bucket alone).
+        let cap = try await manager.packCap(speed: 1)
+        let expected = KokoroAneManager.chunks(
+            of: phonemes, sources: nil, version: .v3, policy: .firstSentenceThenPacked, packCap: cap)
+        XCTAssertTrue((2...8).contains(expected.count), "\(expected.count) chunks at a cap of \(cap) phonemes")
+        XCTAssertEqual(
+            KokoroAneManager.chunks(of: phonemes, sources: nil, version: .v3).count, 8, "one Harvard sentence per 62")
 
         var parts: [KokoroAneSynthesisResult] = []
         for try await part in manager.synthesizeStreaming(text: Self.paragraph) {
             parts.append(part)
         }
+        // The decoder buckets serve a chunk on the GPU route, and on the Metal-free route when the
+        // folded generator's packages passed the gate (checked by the first chunk that loaded one).
+        let folded = await store.isFoldedGeneratorActive
+        let bucketed = KokoroAneV3Pipeline.usesFastVocoder(Self.routing) || folded
         XCTAssertEqual(parts.map(\.phonemes), expected.map(\.phonemes))
+        let maxStaticTokens = await store.v3MaxStaticTokens
         for (index, part) in parts.enumerated() {
-            XCTAssertLessThanOrEqual(part.encoderTokens, 64, "every chunk fits the 64-token Albert bucket")
+            XCTAssertLessThanOrEqual(part.encoderTokens, maxStaticTokens, "every chunk fits a static Albert bucket")
             XCTAssertEqual(part.normalizedText, Self.paragraph)
             XCTAssertEqual(part.samples.count, part.acousticFrames * 600)
             XCTAssertEqual(part.predictedDurations.reduce(0) { $0 + Int($1) }, part.acousticFrames)

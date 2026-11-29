@@ -305,20 +305,21 @@ public actor KokoroAneModelStore {
             let loadedVocab = try KokoroAneVocab.load(from: root.appendingPathComponent("vocab.json"))
             let voiceURL = try await KokoroAneV3Assets.ensureVoice(variant.defaultVoice, variant: variant, root: root)
             let defaultPack = try KokoroAneVoicePack.load(from: voiceURL)
-            let pipeline = try await KokoroAneV3Pipeline(
+            let pipeline = try KokoroAneV3Pipeline(
                 baseDirectory: root.appendingPathComponent("base"),
                 fastDirectory: root.appendingPathComponent("fast"),
                 decoderDirectory: root.appendingPathComponent("decoder"),
                 foldDirectory: usesFolded ? foldDirectory : nil,
                 computeUnits: computeUnits, vocoderPrecision: vocoderPrecision)
             if usesFolded, let foldDirectory {
-                // The load may have refused the packages (not Neural Engine resident, or failed to
-                // load; the reason is logged by `KokoroAneV3FoldedGenerator.load`).
+                // Each bucket's packages are loaded, and gated on the compute plan, by the first pass
+                // that lands in it; a refusal is logged then (`KokoroAneV3Pipeline.loadedBucket`).
                 let buckets = pipeline.foldedBuckets
                 logger.info(
                     buckets.isEmpty
-                        ? "ANE-v3 folded generator off: base chain on the Metal-free route"
-                        : "ANE-v3 folded generator on: buckets \(buckets) from \(foldDirectory.path)")
+                        ? "ANE-v3 folded generator off: no fold packages, base chain on the Metal-free route"
+                        : "ANE-v3 folded generator on: buckets \(buckets) from \(foldDirectory.path), "
+                            + "loaded on first use")
             }
             try Task.checkCancellation()
             v3Pipeline = pipeline
@@ -465,11 +466,27 @@ public actor KokoroAneModelStore {
         v3Pipeline?.isBaseAlbertLoaded ?? false
     }
 
-    /// v3: the folded ANE generator is loaded for this routing and no predict has
-    /// failed yet (``KokoroAneV3Pipeline/isFoldedGeneratorActive``).
+    /// v3: the folded ANE generator serves this routing (fold packages beside the decoder buckets on
+    /// a Metal-free route) and no package has been refused or failed yet
+    /// (``KokoroAneV3Pipeline/isFoldedGeneratorActive``). The packages themselves are loaded by the
+    /// first pass in each bucket, so this is true before any has been loaded.
     var isFoldedGeneratorActive: Bool {
         v3Pipeline?.isFoldedGeneratorActive ?? false
     }
+
+    /// v3: the decoder buckets a pass can take, in acoustic frames, ascending
+    /// (``KokoroAneV3Pipeline/decoderBuckets``); empty on the base chain and before the store loads.
+    var v3DecoderBuckets: [Int] { v3Pipeline?.decoderBuckets ?? [] }
+
+    /// v3: the decoder buckets whose models are loaded (``KokoroAneV3Pipeline/loadedBuckets``).
+    var v3LoadedBuckets: [Int] { v3Pipeline?.loadedBuckets ?? [] }
+
+    /// v3: the largest decoder bucket a pass can take, which the text API packs sentences up to;
+    /// `nil` when every pass runs the base chain (``KokoroAneV3Pipeline/largestDecoderBucket``).
+    var v3LargestDecoderBucket: Int? { v3Pipeline?.largestDecoderBucket }
+
+    /// v3: the largest static Albert bucket in tokens (``KokoroAneV3Pipeline/maxStaticTokens``); 0 before load.
+    var v3MaxStaticTokens: Int { v3Pipeline?.maxStaticTokens ?? 0 }
 
     /// v3: start loading the base Albert off the actor, unless it is loaded or
     /// loading already, and install it when the load completes, so
@@ -556,11 +573,11 @@ public actor KokoroAneModelStore {
     /// by ``cleanup()``.
     var isPrewarmed: Bool { prewarmed }
 
-    /// v3: one discarded pass per static Albert bucket with the default voice
-    /// (``KokoroAneV3Pipeline/prewarm(style:)``), so the first request skips each
-    /// stage's first-call cost. Returns the wall time per stage; empty on the
-    /// legacy runtime, which loads everything up front, and on a second call
-    /// before ``cleanup()``, since the stages stay warm.
+    /// v3: one discarded pass per static Albert bucket and per decoder bucket with the default voice
+    /// (``KokoroAneV3Pipeline/prewarm(style:)``), so the first request skips each stage's first-call
+    /// cost; every decoder bucket on disk is loaded here, which the requests would otherwise do on
+    /// first use. Returns the wall time per stage; empty on the legacy runtime, which loads everything
+    /// up front, and on a second call before ``cleanup()``, since the stages stay warm.
     func prewarm() async throws -> [String: Double] {
         guard version == .v3, !prewarmed else { return [:] }
         guard let pipeline = v3Pipeline else { throw KokoroAneError.modelNotLoaded("ANE-v3") }
@@ -627,7 +644,9 @@ public actor KokoroAneModelStore {
         timings.vocoder = stages["Vocoder", default: 0] + stages["VocoderLoad", default: 0]
         timings.tail = stages["Tail", default: 0]
         timings.nativeSource = stages["NativeSource", default: 0]
-        timings.decoder = stages.filter { $0.key.hasPrefix("Decoder_") }.values.reduce(0, +)
+        // The first pass in a decoder bucket loads its decoder (and fold package); charged to the decoder.
+        timings.decoder =
+            stages.filter { $0.key.hasPrefix("Decoder_") }.values.reduce(0, +) + stages["BucketLoad", default: 0]
         // Folded route: input folding, the ANE package and the host iSTFT tail together.
         timings.generator =
             stages["SourceGenerator", default: 0] + stages["FoldedInputs", default: 0]

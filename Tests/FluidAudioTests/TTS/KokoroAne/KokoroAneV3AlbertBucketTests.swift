@@ -74,7 +74,7 @@ final class KokoroAneV3AlbertBucketTests: XCTestCase {
         }
         let base = root.appendingPathComponent("base")
         let foldDirectory = KokoroAneV3FoldedGenerator.directory(v3Root: root, variant: .english)
-        let reference = try await KokoroAneV3Pipeline(
+        let reference = try KokoroAneV3Pipeline(
             baseDirectory: base, fastDirectory: pinned, decoderDirectory: root.appendingPathComponent("decoder"),
             foldDirectory: foldDirectory, computeUnits: routing)
         XCTAssertEqual(reference.maxStaticTokens, 64)
@@ -82,7 +82,7 @@ final class KokoroAneV3AlbertBucketTests: XCTestCase {
         reference.installBaseAlbert(try KokoroAneV3Pipeline.openBaseAlbert(baseDirectory: base, computeUnits: routing))
         let pack = try await store.voicePack(KokoroAneVariant.english.defaultVoice)
         let (styleS, styleTimbre) = pack.slice(for: KokoroAneVocab.phonemeLength(result.phonemes))
-        let rendered = try reference.synthesize(inputIds: result.inputIds, style: styleTimbre + styleS)
+        let rendered = try await reference.synthesize(inputIds: result.inputIds, style: styleTimbre + styleS)
         XCTAssertNotNil(rendered.stageMilliseconds["Albert"], "the base Albert ran")
         XCTAssertEqual(rendered.durationFrames, result.predictedDurations)
         XCTAssertEqual(rendered.samples.count, result.samples.count)

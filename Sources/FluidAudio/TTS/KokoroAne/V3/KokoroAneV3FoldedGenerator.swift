@@ -348,9 +348,11 @@ struct KokoroAneV3FoldedGenerator: Sendable {
         return v3Root.appendingPathComponent("fold", isDirectory: true)
     }
 
-    /// Buckets whose package (`KokoroGeneratorFold_<bucket>.mlmodelc` or `.mlpackage`) is in `directory`.
-    /// A source package is compiled on first load like the `fast/` and `decoder/` stages
-    /// (`KokoroAneV3Pipeline.loadModel`), and the compiled bundle is loaded from then on.
+    /// Buckets whose package (`KokoroGeneratorFold_<bucket>.mlmodelc` or `.mlpackage`) is in `directory`:
+    /// the pinned 120/160/200 and any other pair an app or a later release puts beside them
+    /// (`KokoroAneV3Assets.optionalBucketPairs`). A source package is compiled on first load like the
+    /// `fast/` and `decoder/` stages (`KokoroAneV3Pipeline.loadModel`), and the compiled bundle is loaded
+    /// from then on; the pipeline loads each bucket's package on the first request that lands in it.
     static func buckets(in directory: URL) -> [Int] {
         guard
             let names = try? FileManager.default.contentsOfDirectory(at: directory, includingPropertiesForKeys: nil)
@@ -392,7 +394,8 @@ struct KokoroAneV3FoldedGenerator: Sendable {
     }
 
     /// Per-device op counts of the compiled model at `url` under `units`, from its `MLComputePlan`
-    /// (every function, nested blocks included). One plan load per package, at init only.
+    /// (every function, nested blocks included). One plan load per package, when the package is first
+    /// loaded, unless its verdict is remembered (``PlacementRecord``).
     @available(macOS 14.4, iOS 17.4, tvOS 17.4, *)
     static func placement(ofCompiledModelAt url: URL, units: MLComputeUnits) async throws -> Placement {
         let configuration = MLModelConfiguration()
@@ -495,12 +498,18 @@ struct KokoroAneV3FoldedGenerator: Sendable {
         return record.placement
     }
 
-    /// Loads the packages for `buckets` and gates each on its compute plan. `nil`, with the reason
-    /// logged, when a package fails to load, has no plan, or is not ``isNeuralEngineResident(_:)``:
-    /// the pipeline then keeps the base Noise/Vocoder/Tail chain. Before macOS 14.4 / iOS 17.4 there
-    /// is no `MLComputePlan`, so only the load is checked. Each package's placement is remembered in
-    /// ``placementCacheFile`` next to it (``PlacementRecord``), so a later launch on the same bundle,
-    /// OS build and hardware skips the plan; a changed key re-plans.
+    /// The placement gate refused a package: it has no compute plan, or too few of its ops prefer the
+    /// Neural Engine. A verdict about this Neural Engine, not about one package, so the pipeline turns
+    /// the folded generator off for every bucket (``KokoroAneV3Pipeline/isFoldedGeneratorActive``).
+    struct PlacementRefusal: Error, CustomStringConvertible {
+        let package: String
+        let reason: String
+        var description: String { "\(package) \(reason)" }
+    }
+
+    /// Loads the packages for `buckets` and gates each on its compute plan (``gate(_:directory:)``).
+    /// `nil`, with the reason logged, when a package fails to load, has no plan, or is not
+    /// ``isNeuralEngineResident(_:)``: the pipeline then keeps the base Noise/Vocoder/Tail chain.
     static func load(directory: URL, buckets: [Int]) async throws -> KokoroAneV3FoldedGenerator? {
         let generator: KokoroAneV3FoldedGenerator
         do {
@@ -511,7 +520,22 @@ struct KokoroAneV3FoldedGenerator: Sendable {
             logger.warning("Folded generator off: \(error) loading from \(directory.path); using the base chain")
             return nil
         }
-        guard #available(macOS 14.4, iOS 17.4, tvOS 17.4, *) else { return generator }
+        do {
+            try await gate(generator, directory: directory)
+        } catch let refusal as PlacementRefusal {
+            logger.warning("Folded generator off: \(refusal); using the base chain")
+            return nil
+        }
+        return generator
+    }
+
+    /// Gates every package `generator` loaded on its compute plan: throws ``PlacementRefusal`` when a
+    /// package has no plan or is not ``isNeuralEngineResident(_:)``. Before macOS 14.4 / iOS 17.4
+    /// there is no `MLComputePlan`, so only the load is checked. Each package's placement is remembered
+    /// in ``placementCacheFile`` next to it (``PlacementRecord``), so a later load of the same bundle on
+    /// the same OS build and hardware skips the plan; a changed key re-plans.
+    static func gate(_ generator: KokoroAneV3FoldedGenerator, directory: URL) async throws {
+        guard #available(macOS 14.4, iOS 17.4, tvOS 17.4, *) else { return }
         let logsPlacement = ProcessInfo.processInfo.environment[placementLogEnvironmentKey] == "1"
         var records = readPlacementCache(in: directory)
         var remembered = false
@@ -529,9 +553,7 @@ struct KokoroAneV3FoldedGenerator: Sendable {
                 } catch let error as CancellationError {
                     throw error
                 } catch {
-                    logger.warning(
-                        "Folded generator off: no compute plan for \(name) (\(error)); using the base chain")
-                    return nil
+                    throw PlacementRefusal(package: name, reason: "has no compute plan (\(error))")
                 }
                 records[name] = PlacementRecord(key: .current(forCompiledBundleAt: compiled), placement: placement)
                 remembered = true
@@ -546,15 +568,13 @@ struct KokoroAneV3FoldedGenerator: Sendable {
                         + "(\(cached == nil ? "plan" : "remembered") in \(String(format: "%.2f", seconds)) s)")
             }
             guard isNeuralEngineResident(placement) else {
-                logger.warning(
-                    "Folded generator off: \(name) places "
-                        + "\(String(format: "%.1f", placement.neuralEngineFraction * 100))% of its ops on the "
-                        + "Neural Engine (\(placement.cpu) CPU, \(placement.gpu) GPU of \(placement.placed)), "
-                        + "below \(String(format: "%.0f", minimumNeuralEngineFraction * 100))%; using the base chain")
-                return nil
+                throw PlacementRefusal(
+                    package: name,
+                    reason: "places \(String(format: "%.1f", placement.neuralEngineFraction * 100))% of its ops on the "
+                        + "Neural Engine (\(placement.cpu) CPU, \(placement.gpu) GPU of \(placement.placed)), below "
+                        + "\(String(format: "%.0f", minimumNeuralEngineFraction * 100))%")
             }
         }
-        return generator
     }
 
     private let models: [Int: MLModel]

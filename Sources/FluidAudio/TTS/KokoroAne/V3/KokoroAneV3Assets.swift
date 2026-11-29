@@ -237,15 +237,30 @@ enum KokoroAneV3Assets {
         path.hasPrefix("fold/")
     }
 
-    /// The fold packages the English manifest pins, one per decoder bucket.
+    /// The fold packages the English manifest pins at ``revision``, one per published decoder bucket.
     static let foldPackages = [
         "fold/KokoroGeneratorFold_120", "fold/KokoroGeneratorFold_160", "fold/KokoroGeneratorFold_200",
     ]
 
+    /// Decoder buckets (acoustic frames) whose `decoder/KokoroDecoderPre_<bucket>` and
+    /// `fold/KokoroGeneratorFold_<bucket>` pairs are not pinned by ``revision`` but are served when they
+    /// are on disk: `KokoroAneV3Pipeline` discovers every pair in the cache and loads each on first use,
+    /// and the text API packs sentences up to the largest one. Exported by model-lab
+    /// `models/kokoro-ane-fold` with the published 120/160/200 recipe (fold latency 0.26 ms per frame,
+    /// no fixed cost, M5 Pro).
+    // TODO(next ANE-v3 pin): the 100/140/180/240 pairs are being uploaded to
+    // FluidInference/kokoro-82m-coreml `ANE-v3/decoder` and `ANE-v3/fold`. When the English manifest
+    // that lists them is pinned, move them into `requiredPackages(language: "en")` and `foldPackages`
+    // (and `manifestHash(.english)`), so `ensure` fetches them; until then they only run from disk.
+    static let optionalBucketPairs = [100, 140, 180, 240]
+
     /// Source packages a manifest must pin. Every language has the original five; the English manifest
     /// (shared by Spanish and French) also pins what `7b391e2d` added: the 128-token Albert, the 160-frame
     /// decoder and ``foldPackages``. The Japanese manifest predates them, and Mandarin runs a different
-    /// checkpoint (v1.1-zh), which the fold packages do not hold.
+    /// checkpoint (v1.1-zh), which the fold packages do not hold. Any other `decoder/` or `fold/` package
+    /// a manifest lists is fetched too (``selectedFiles(_:fastVocoder:foldedGenerator:)``), and any pair
+    /// on disk is served (``optionalBucketPairs``), so a later release can add buckets without a code
+    /// change here beyond the pin.
     static func requiredPackages(language: String) -> [String] {
         let shared = [
             "fast/KokoroAlbert_32", "fast/KokoroAlbert_64", "fast/KokoroSourceGenerator",

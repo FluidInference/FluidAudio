@@ -160,11 +160,13 @@ final class KokoroAneV3PrewarmTests: XCTestCase {
         var expected: Set<String> = try Self.albertStages().union(["PostAlbert", "Alignment", "Prosody"])
         let folded = await store.isFoldedGeneratorActive
         if KokoroAneV3Pipeline.usesFastVocoder(Self.routing) {
-            expected.formUnion(try Self.decoderStages().union(["NativeSource", "SourceGenerator"]))
+            expected.formUnion(try Self.decoderStages().union(["NativeSource", "SourceGenerator", "BucketLoad"]))
         } else if folded {
-            // Metal-free route with the fold packages: the masked decoder feeds the folded generator.
+            // Metal-free route with the fold packages: the masked decoder feeds the folded generator. Every
+            // decoder bucket on disk is loaded by its first pass here (`BucketLoad`).
             expected.formUnion(
-                try Self.decoderStages().union(["NativeSource", "FoldedInputs", "FoldedGenerator", "FoldedTail"]))
+                try Self.decoderStages().union(
+                    ["NativeSource", "FoldedInputs", "FoldedGenerator", "FoldedTail", "BucketLoad"]))
         } else {
             expected.formUnion(["Noise", "Vocoder", "Tail"])
         }
@@ -172,6 +174,9 @@ final class KokoroAneV3PrewarmTests: XCTestCase {
         XCTAssertFalse(timings.keys.contains("Albert"), "the flexible base Albert is not a static path")
         let loaded = await store.isBaseAlbertLoaded
         XCTAssertFalse(loaded, "prewarm must not load the base Albert")
+        let buckets = await store.v3DecoderBuckets
+        let loadedBuckets = await store.v3LoadedBuckets
+        XCTAssertEqual(loadedBuckets, buckets, "prewarm loads every decoder bucket on disk")
         // Idempotent: the stages stay warm until cleanup(), so a second call runs nothing.
         warmed = await store.isPrewarmed
         XCTAssertTrue(warmed)

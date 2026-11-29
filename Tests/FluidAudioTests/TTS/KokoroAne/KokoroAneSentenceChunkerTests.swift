@@ -148,6 +148,147 @@ final class KokoroAneSentenceChunkerTests: XCTestCase {
             chunks(short + " " + sentence(130) + " " + short, hardLimit: 70).map(\.count), [20, 69, 60, 20])
     }
 
+    // MARK: - Predicted frames
+
+    /// Phoneme count and PostAlbert frames of real sentences at speed 1 (English `af_heart`, M5 Pro,
+    /// 2026-11-29): the shortest, the longest and the ones nearest each bucket edge of the 71-sentence
+    /// calibration set the estimator's constants were fitted on.
+    static let measuredFrames: [(phonemes: Int, frames: Int)] = [
+        (7, 56), (17, 67), (24, 80), (26, 83), (32, 88), (33, 91), (37, 100), (36, 101), (38, 103), (42, 113),
+        (43, 119), (46, 121), (43, 124), (43, 129), (47, 132), (46, 133), (53, 138), (59, 149), (60, 152), (71, 163),
+        (62, 168), (69, 180), (78, 190), (91, 226), (109, 262), (113, 273), (121, 285), (126, 302), (138, 347),
+        (175, 443),
+    ]
+
+    func testFrameEstimateBoundsTheMeasuredSentences() {
+        XCTAssertEqual(KokoroAneSentenceChunker.framesPerPhoneme, 2.5)
+        XCTAssertEqual(KokoroAneSentenceChunker.fixedFrames, 25)
+        for (phonemes, frames) in Self.measuredFrames where phonemes > 10 {
+            let estimate = KokoroAneSentenceChunker.estimatedFrames(phonemes: phonemes, speed: 1)
+            XCTAssertGreaterThanOrEqual(estimate, frames, "\(phonemes) phonemes made \(frames) frames")
+            // A bound, not a forecast: never more than 30% or 45 frames over.
+            XCTAssertLessThanOrEqual(estimate, max(Int(Double(frames) * 1.3), frames + 45), "\(phonemes) phonemes")
+        }
+        // The one-word sentence is the exception the bound knows about.
+        XCTAssertEqual(KokoroAneSentenceChunker.estimatedFrames(phonemes: 7, speed: 1), 43)
+        XCTAssertEqual(KokoroAneSentenceChunker.estimatedFrames(phonemes: 40, speed: 1), 125)
+        // The per-phoneme part scales with 1/speed; the fixed part does not.
+        XCTAssertEqual(KokoroAneSentenceChunker.estimatedFrames(phonemes: 40, speed: 0.5), 225)
+        XCTAssertEqual(KokoroAneSentenceChunker.estimatedFrames(phonemes: 40, speed: 2), 75)
+        XCTAssertEqual(KokoroAneSentenceChunker.estimatedFrames(phonemes: 0, speed: 1), 0)
+        XCTAssertEqual(KokoroAneSentenceChunker.estimatedFrames(phonemes: 40, speed: 0), 0)
+        XCTAssertEqual(KokoroAneSentenceChunker.estimatedFrames(phonemes: 40, speed: .nan), 0)
+    }
+
+    func testPackCapInvertsTheEstimate() {
+        XCTAssertEqual(KokoroAneSentenceChunker.packCap(frames: 240, speed: 1), 86)
+        XCTAssertEqual(KokoroAneSentenceChunker.packCap(frames: 200, speed: 1), 70)
+        XCTAssertEqual(KokoroAneSentenceChunker.packCap(frames: 120, speed: 1), 38)
+        XCTAssertEqual(KokoroAneSentenceChunker.packCap(frames: 240, speed: 0.7), 60)
+        XCTAssertEqual(KokoroAneSentenceChunker.packCap(frames: 240, speed: 1.25), 107)
+        for frames in [100, 120, 160, 200, 240] {
+            for speed in [Float(0.5), 0.8, 1, 1.2, 2] {
+                let cap = KokoroAneSentenceChunker.packCap(frames: frames, speed: speed)
+                XCTAssertLessThanOrEqual(
+                    KokoroAneSentenceChunker.estimatedFrames(phonemes: cap, speed: speed), frames,
+                    "\(cap) phonemes at \(speed) fit \(frames)")
+                XCTAssertGreaterThan(
+                    KokoroAneSentenceChunker.estimatedFrames(phonemes: cap + 1, speed: speed), frames,
+                    "\(cap + 1) phonemes at \(speed) do not fit \(frames)")
+            }
+        }
+        // Degenerate inputs never produce a cap below one phoneme.
+        XCTAssertEqual(KokoroAneSentenceChunker.packCap(frames: 10, speed: 1), 1)
+        XCTAssertEqual(KokoroAneSentenceChunker.packCap(frames: 0, speed: 1), 1)
+        XCTAssertEqual(KokoroAneSentenceChunker.packCap(frames: 240, speed: 0), 1)
+    }
+
+    // MARK: - Policies
+
+    private func chunks(_ phonemes: String, policy: KokoroAneChunkPolicy, maxLength: Int) -> [String] {
+        let characters = scalars(phonemes)
+        return KokoroAneSentenceChunker.chunkRanges(characters, policy: policy, maxLength: maxLength).map {
+            String(characters[$0])
+        }
+    }
+
+    func testPoliciesOnTheHarvardParagraph() {
+        let sentences = Self.paragraph.split(separator: ". ").map { $0.hasSuffix(".") ? String($0) : String($0) + "." }
+        XCTAssertEqual(sentences.count, 8)
+        // One sentence per chunk, whatever the cap.
+        for cap in [62, 86, 500] {
+            XCTAssertEqual(chunks(Self.paragraph, policy: .sentencePerChunk, maxLength: cap), sentences, "\(cap)")
+        }
+        // Packed to 86 phonemes (240 frames at speed 1): pairs of the 36-42-phoneme sentences.
+        let packed = chunks(Self.paragraph, policy: .packed, maxLength: 86)
+        XCTAssertEqual(packed.count, 4)
+        XCTAssertEqual(packed.joined(separator: " "), Self.paragraph)
+        XCTAssertEqual(packed[0], sentences[0] + " " + sentences[1])
+        XCTAssertTrue(packed.allSatisfy { $0.unicodeScalars.count <= 86 })
+        // The first sentence alone, then packed: 1 + the pairs of the remaining seven (2, 2, 2, 1).
+        let first = chunks(Self.paragraph, policy: .firstSentenceThenPacked, maxLength: 86)
+        XCTAssertEqual(first.count, 5)
+        XCTAssertEqual(first[0], sentences[0])
+        XCTAssertEqual(first[1], sentences[1] + " " + sentences[2])
+        XCTAssertEqual(first.joined(separator: " "), Self.paragraph)
+        XCTAssertTrue(first.dropFirst().allSatisfy { $0.unicodeScalars.count <= 86 })
+        // The explicit `.packed` is the policy-free entry point.
+        XCTAssertEqual(
+            KokoroAneSentenceChunker.chunkRanges(scalars(Self.paragraph), maxLength: 86),
+            KokoroAneSentenceChunker.chunkRanges(scalars(Self.paragraph), policy: .packed, maxLength: 86))
+    }
+
+    func testFirstSentenceAloneEvenWhenTheWholeTextFits() {
+        let a = sentence(20)
+        let b = sentence(20, mark: "!")
+        // Two sentences that fit one chunk together: `.packed` joins them, the default keeps the
+        // first alone so the first audio is a sentence away, `.sentencePerChunk` keeps both apart.
+        XCTAssertEqual(chunks(a + " " + b, policy: .packed, maxLength: 86), [a + " " + b])
+        XCTAssertEqual(chunks(a + " " + b, policy: .firstSentenceThenPacked, maxLength: 86), [a, b])
+        XCTAssertEqual(chunks(a + " " + b, policy: .sentencePerChunk, maxLength: 86), [a, b])
+        // A single sentence is one chunk under every policy; blank input none.
+        for policy in [KokoroAneChunkPolicy.packed, .firstSentenceThenPacked, .sentencePerChunk] {
+            XCTAssertEqual(chunks(a, policy: policy, maxLength: 86), [a], "\(policy)")
+            XCTAssertEqual(chunks("  \(a)  ", policy: policy, maxLength: 86), [a], "\(policy)")
+            XCTAssertEqual(chunks("   ", policy: policy, maxLength: 86), [], "\(policy)")
+            // A long sentence is whole under every policy, and never packed with its neighbours.
+            XCTAssertEqual(chunks(a + " " + Self.storm + " " + b, policy: policy, maxLength: 86), [a, Self.storm, b])
+        }
+        // A trailing fragment without a mark packs under `.packed`, stands alone otherwise.
+        XCTAssertEqual(chunks(a + " abcd abcd", policy: .packed, maxLength: 86), [a + " abcd abcd"])
+        XCTAssertEqual(chunks(a + " abcd abcd", policy: .sentencePerChunk, maxLength: 86), [a, "abcd abcd"])
+        XCTAssertEqual(chunks(a + " abcd abcd", policy: .firstSentenceThenPacked, maxLength: 86), [a, "abcd abcd"])
+        // Past the first chunk, the default packs like `.packed`.
+        let four = [sentence(30), sentence(30, mark: "?"), sentence(30), sentence(30, mark: "!")]
+        XCTAssertEqual(
+            chunks(four.joined(separator: " "), policy: .firstSentenceThenPacked, maxLength: 62),
+            [four[0], four[1] + " " + four[2], four[3]])
+        XCTAssertEqual(
+            chunks(four.joined(separator: " "), policy: .packed, maxLength: 62),
+            [four[0] + " " + four[1], four[2] + " " + four[3]])
+    }
+
+    /// The manager's cap: the frames of the largest decoder bucket turned into phonemes at the request's
+    /// speed, never above the static Albert buckets; 62 where no estimate applies.
+    func testManagerChunksFollowThePolicyAndCap() {
+        let sentences = Self.paragraph.split(separator: ". ").map { $0.hasSuffix(".") ? String($0) : String($0) + "." }
+        let packed = KokoroAneManager.chunks(
+            of: Self.paragraph, sources: nil, version: .v3, policy: .firstSentenceThenPacked, packCap: 86)
+        XCTAssertEqual(packed.count, 5)
+        XCTAssertEqual(Array(packed.prefix(2).map(\.phonemes)), [sentences[0], sentences[1] + " " + sentences[2]])
+        XCTAssertEqual(packed.map(\.phonemes).joined(separator: " "), Self.paragraph)
+        // The default arguments are the 62-phoneme packing the Mandarin and Japanese frontends keep.
+        XCTAssertEqual(KokoroAneManager.chunks(of: Self.paragraph, sources: nil, version: .v3).count, 8)
+        let single = KokoroAneManager.chunks(
+            of: Self.paragraph, sources: nil, version: .v3, policy: .sentencePerChunk, packCap: 86)
+        XCTAssertEqual(single.map(\.phonemes), sentences)
+        // The legacy chain ignores both.
+        XCTAssertEqual(
+            KokoroAneManager.chunks(
+                of: Self.paragraph, sources: nil, version: .legacy, policy: .sentencePerChunk, packCap: 86
+            ).map(\.phonemes), [Self.paragraph])
+    }
+
     // MARK: - Manager chunks
 
     func testManagerChunksKeepPauseOffsetsAndMandarinSources() throws {

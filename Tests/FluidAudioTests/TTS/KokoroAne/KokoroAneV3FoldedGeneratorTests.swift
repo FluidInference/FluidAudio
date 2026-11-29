@@ -594,7 +594,9 @@ final class KokoroAneV3FoldedGeneratorTests: XCTestCase {
         let root = try await KokoroAneV3Assets.ensure(
             variant: .english, directory: directory, fastVocoder: false, foldedGenerator: true)
         let packages = try XCTUnwrap(Fold.directory(v3Root: root), "folded generator disabled by the environment")
-        XCTAssertEqual(Fold.buckets(in: packages), [120, 160, 200], "the pinned fold packages in \(packages.path)")
+        XCTAssertTrue(
+            Set(Fold.buckets(in: packages)).isSuperset(of: [120, 160, 200]),
+            "the pinned fold packages in \(packages.path)")
         let folded = KokoroAneManager(directory: directory, computeUnits: .aneTailCpu, version: .v3)
         let base = KokoroAneManager(
             directory: directory, computeUnits: .aneTailCpu, version: .v3, foldedGenerator: false)
@@ -663,33 +665,46 @@ final class KokoroAneV3FoldedGeneratorTests: XCTestCase {
             try FileManager.default.createSymbolicLink(
                 at: wideOnly.appendingPathComponent(name), withDestinationURL: decoders.appendingPathComponent(name))
         }
-        func pipeline(decoderDirectory: URL) async throws -> KokoroAneV3Pipeline {
-            try await KokoroAneV3Pipeline(
+        func pipeline(decoderDirectory: URL) throws -> KokoroAneV3Pipeline {
+            try KokoroAneV3Pipeline(
                 baseDirectory: root.appendingPathComponent("base"), fastDirectory: root.appendingPathComponent("fast"),
                 decoderDirectory: decoderDirectory, foldDirectory: packages, computeUnits: .aneTailCpu)
         }
-        let middle = try await pipeline(decoderDirectory: decoders)
-        try XCTSkipIf(middle.foldedBuckets.isEmpty, "The compute plan refused the packages on this Neural Engine")
-        XCTAssertEqual(middle.foldedBuckets, [120, 160, 200], "every bucket with a decoder and a fold package")
-        let wide = try await pipeline(decoderDirectory: wideOnly)
+        let middle = try pipeline(decoderDirectory: decoders)
+        XCTAssertTrue(
+            Set(middle.foldedBuckets).isSuperset(of: [120, 160, 200]), "every bucket with a decoder and a fold package")
+        XCTAssertEqual(middle.loadedBuckets, [], "buckets load on first use")
+        let wide = try pipeline(decoderDirectory: wideOnly)
         XCTAssertEqual(wide.foldedBuckets, [120, 200])
+        // The smallest bucket on disk that holds the frames (160 with the pinned pairs, 140 with the
+        // optional 100-240 pairs beside them), against the 200 bucket.
+        let narrowBucket = try XCTUnwrap(
+            KokoroAneV3Pipeline.bucket(fitting: reference.acousticFrames, in: middle.foldedBuckets))
+        XCTAssertLessThan(narrowBucket, 200)
 
-        let narrowResult = try middle.synthesize(inputIds: reference.inputIds, style: style)
-        let wideResult = try wide.synthesize(inputIds: reference.inputIds, style: style)
+        let narrowResult = try await middle.synthesize(inputIds: reference.inputIds, style: style)
+        try XCTSkipIf(middle.foldedBuckets.isEmpty, "The compute plan refused the packages on this Neural Engine")
+        let wideResult = try await wide.synthesize(inputIds: reference.inputIds, style: style)
         XCTAssertEqual(narrowResult.acousticFrames, reference.acousticFrames)
         XCTAssertEqual(wideResult.acousticFrames, reference.acousticFrames)
         XCTAssertTrue(narrowResult.usedFastVocoder)
         XCTAssertTrue(wideResult.usedFastVocoder)
-        XCTAssertNotNil(narrowResult.stageMilliseconds["Decoder_160"], "the 160 bucket serves 121-160 frames")
+        XCTAssertEqual(middle.loadedBuckets, [narrowBucket], "only the bucket the pass took is loaded")
+        XCTAssertEqual(wide.loadedBuckets, [200])
+        XCTAssertNotNil(
+            narrowResult.stageMilliseconds["Decoder_\(narrowBucket)"], "the \(narrowBucket) bucket serves the frames")
         XCTAssertNil(narrowResult.stageMilliseconds["Decoder_200"])
-        XCTAssertNotNil(wideResult.stageMilliseconds["Decoder_200"], "without a 160 decoder the 200 bucket does")
-        XCTAssertNil(wideResult.stageMilliseconds["Decoder_160"])
+        XCTAssertNotNil(wideResult.stageMilliseconds["Decoder_200"], "without a narrower decoder the 200 bucket does")
+        XCTAssertNil(wideResult.stageMilliseconds["Decoder_\(narrowBucket)"])
+        XCTAssertGreaterThan(narrowResult.stageMilliseconds["BucketLoad", default: 0], 0, "the first pass loaded it")
+        let again = try await middle.synthesize(inputIds: reference.inputIds, style: style)
+        XCTAssertNil(again.stageMilliseconds["BucketLoad"], "the second pass found it loaded")
         XCTAssertEqual(narrowResult.samples.count, wideResult.samples.count)
         XCTAssertGreaterThan(Self.correlation(narrowResult.samples, wideResult.samples), 0.99)
         XCTAssertEqual(
             20 * log10(Self.rms(narrowResult.samples) / Self.rms(wideResult.samples)), 0, accuracy: 0.25)
         print(
-            "160 bucket: \(reference.acousticFrames) frames, correlation "
+            "\(narrowBucket) bucket: \(reference.acousticFrames) frames, correlation "
                 + "\(String(format: "%.5f", Self.correlation(narrowResult.samples, wideResult.samples))) with the 200 "
                 + "bucket; generator \(String(format: "%.1f", narrowResult.stageMilliseconds["FoldedGenerator", default: 0])) "
                 + "vs \(String(format: "%.1f", wideResult.stageMilliseconds["FoldedGenerator", default: 0])) ms")
@@ -717,30 +732,30 @@ final class KokoroAneV3FoldedGeneratorTests: XCTestCase {
             from: try await KokoroAneV3Assets.ensureVoice(voice, variant: .english, root: root))
         let (styleS, styleTimbre) = pack.slice(for: KokoroAneVocab.phonemeLength(reference.phonemes))
         let style = styleTimbre + styleS
-        func pipeline(folded: Bool) async throws -> KokoroAneV3Pipeline {
-            try await KokoroAneV3Pipeline(
+        func pipeline(folded: Bool) throws -> KokoroAneV3Pipeline {
+            try KokoroAneV3Pipeline(
                 baseDirectory: root.appendingPathComponent("base"), fastDirectory: root.appendingPathComponent("fast"),
                 decoderDirectory: root.appendingPathComponent("decoder"), foldDirectory: folded ? packages : nil,
                 computeUnits: .aneTailCpu)
         }
-        let base = try await pipeline(folded: false)
+        let base = try pipeline(folded: false)
         XCTAssertEqual(base.foldedBuckets, [])
         XCTAssertFalse(base.isFoldedGeneratorActive)
-        let expected = try base.synthesize(inputIds: reference.inputIds, style: style)
+        let expected = try await base.synthesize(inputIds: reference.inputIds, style: style)
         XCTAssertFalse(expected.usedFastVocoder)
         XCTAssertEqual(expected.acousticFrames, reference.acousticFrames)
 
-        let folded = try await pipeline(folded: true)
-        try XCTSkipIf(folded.foldedBuckets.isEmpty, "The compute plan refused the packages on this Neural Engine")
+        let folded = try pipeline(folded: true)
         XCTAssertTrue(folded.isFoldedGeneratorActive)
-        let healthy = try folded.synthesize(inputIds: reference.inputIds, style: style)
+        let healthy = try await folded.synthesize(inputIds: reference.inputIds, style: style)
+        try XCTSkipIf(folded.foldedBuckets.isEmpty, "The compute plan refused the packages on this Neural Engine")
         XCTAssertTrue(healthy.usedFastVocoder)
         XCTAssertGreaterThan(healthy.stageMilliseconds["FoldedGenerator", default: 0], 0)
         XCTAssertEqual(healthy.samples.count, expected.samples.count)
         XCTAssertGreaterThan(Self.correlation(healthy.samples, expected.samples), 0.99)
 
         folded.failNextFoldedPredict()
-        let fallback = try folded.synthesize(inputIds: reference.inputIds, style: style)
+        let fallback = try await folded.synthesize(inputIds: reference.inputIds, style: style)
         XCTAssertFalse(fallback.usedFastVocoder)
         XCTAssertEqual(fallback.samples, expected.samples, "the failed request is the base chain's output")
         XCTAssertFalse(folded.isFoldedGeneratorActive)
@@ -755,7 +770,7 @@ final class KokoroAneV3FoldedGeneratorTests: XCTestCase {
             "the decoder ran before the predict failed")
 
         // Disabled for good: later requests skip the decoder and native source too.
-        let later = try folded.synthesize(inputIds: reference.inputIds, style: style)
+        let later = try await folded.synthesize(inputIds: reference.inputIds, style: style)
         XCTAssertFalse(later.usedFastVocoder)
         XCTAssertEqual(later.samples, expected.samples)
         XCTAssertFalse(folded.isFoldedGeneratorActive)

@@ -24,7 +24,11 @@ import os
 /// The flexible base Albert, which only inputs above the largest static bucket
 /// use, is not loaded by `init`: the store opens it on demand
 /// (``openBaseAlbert(baseDirectory:computeUnits:)``) and installs it with
-/// ``installBaseAlbert(_:)``.
+/// ``installBaseAlbert(_:)``. The decoder buckets are not loaded by `init` either: `init` only lists
+/// the buckets with a masked decoder (and, on the Metal-free route, a fold package) on disk, and the
+/// first pass whose frames land in a bucket loads its decoder and fold package, gated on the compute
+/// plan, before it takes the decode stage (``loadedBucket(forFrames:)``, ``KokoroAneLazyTable``).
+/// ``prewarm(style:)`` loads and warms every bucket.
 final class KokoroAneV3Pipeline: Sendable {
     struct Result: Sendable {
         let samples: [Float]
@@ -85,17 +89,31 @@ final class KokoroAneV3Pipeline: Sendable {
     }
     private let onDemand = OSAllocatedUnfairLock(initialState: OnDemand())
     private let albertBuckets: [Int]
-    /// Empty when neither the fast vocoder nor the folded generator is on.
-    private let decoderBuckets: [Int]
+    /// Buckets with a masked decoder on disk (and a fold package on the Metal-free route), ascending;
+    /// each is loaded by the first pass that lands in it (``loadedBucket(forFrames:)``). Empty when
+    /// neither the fast vocoder nor the folded generator is on.
+    private let bucketCandidates: [Int]
+    private let decoderDirectory: URL
     private let source: KokoroAneV3NativeSource?
     private let postAlbertUnits: MLComputeUnits
     /// Folder of the pinned base stages, for ``openBaseAlbert(baseDirectory:computeUnits:)``.
     let baseDirectory: URL
-    /// Set on the Metal-free route when the fold packages are present and pass the placement gate
-    /// (``KokoroAneV3FoldedGenerator/load(directory:buckets:)``).
-    private let foldedGenerator: KokoroAneV3FoldedGenerator?
+    /// Set on the Metal-free route when fold packages are present: the masked decoder then feeds
+    /// `KokoroGeneratorFold_<bucket>`, loaded and gated on its compute plan with the decoder
+    /// (``KokoroAneV3FoldedGenerator/gate(_:directory:)``).
+    private let foldDirectory: URL?
+    /// One decoder bucket's models, loaded together on first use.
+    struct LoadedBucket: Sendable {
+        /// Acoustic frames the bucket holds.
+        let frames: Int
+        let decoder: MLModel
+        /// The bucket's fold package on the Metal-free route; `nil` on the GPU route.
+        let folded: KokoroAneV3FoldedGenerator?
+    }
+    private let buckets = KokoroAneLazyTable<Int, LoadedBucket>()
     private struct FoldedState {
-        /// Set for the rest of the pipeline's life once a folded predict fails; see ``disableFoldedGenerator``.
+        /// Set for the rest of the pipeline's life once a folded predict fails or the placement gate
+        /// refuses a package; see ``disableFoldedGenerator(after:bucket:)``.
         var disabled = false
         /// Test hook: the next folded predict throws (``failNextFoldedPredict()``).
         var failNextPredict = false
@@ -110,13 +128,15 @@ final class KokoroAneV3Pipeline: Sendable {
     /// Metal-free routing; `nil` keeps the base chain there (see ``usesFoldedGenerator(_:foldDirectory:)``).
     /// `vocoderPrecision` picks the base Vocoder bundle loaded here (``baseModelName(_:vocoderPrecision:)``)
     /// and, under `.automatic` on `computeUnits.vocoder`'s CPU path, the one each pass runs; the store logs
-    /// the policy. Async for the packages' compute-plan gate; the packages are skipped, not fatal, when
-    /// it refuses them.
+    /// the policy. The decoder buckets and fold packages are listed, not loaded: the first pass in each
+    /// bucket loads them (and the fold packages' compute-plan gate runs then; a refusal is not fatal, the
+    /// base chain covers the request).
     init(
         baseDirectory: URL, fastDirectory: URL, decoderDirectory: URL, foldDirectory: URL? = nil,
         computeUnits: KokoroAneComputeUnits, vocoderPrecision: KokoroAneVocoderPrecision = .automatic
-    ) async throws {
+    ) throws {
         self.baseDirectory = baseDirectory
+        self.decoderDirectory = decoderDirectory
         self.vocoderPrecision = vocoderPrecision
         vocoderUnits = computeUnits.vocoder
         postAlbertUnits = computeUnits.postAlbert
@@ -138,40 +158,29 @@ final class KokoroAneV3Pipeline: Sendable {
                 in: fastDirectory, name: "KokoroAlbert_\(bucket)", units: .cpuAndNeuralEngine)
         }
         let fast = Self.usesFastVocoder(computeUnits)
-        var buckets: [Int] = []
-        var folded: KokoroAneV3FoldedGenerator?
+        var candidates: [Int] = []
+        var folds: URL?
         if fast {
-            buckets = try Self.buckets(in: decoderDirectory, prefix: "KokoroDecoderPre_")
-            guard !buckets.isEmpty else { throw KokoroAneV3Error.missingModel("Static buckets") }
+            candidates = try Self.buckets(in: decoderDirectory, prefix: "KokoroDecoderPre_")
+            guard !candidates.isEmpty else { throw KokoroAneV3Error.missingModel("Static buckets") }
             loaded["SourceGenerator"] = try Self.openModel(
                 in: fastDirectory, name: "KokoroSourceGenerator", units: computeUnits.tail)
         } else if let foldDirectory, Self.usesFoldedGenerator(computeUnits, foldDirectory: foldDirectory) {
             // Only buckets with both a masked decoder and a fold package; the base chain covers the rest,
-            // and all of it when no package is there, the packages fail to load or the compute plan keeps
-            // them off the ANE.
+            // and all of it when no package is there, or once a package fails to load or the compute plan
+            // keeps it off the ANE (checked when the bucket is first used).
             let foldBuckets = KokoroAneV3FoldedGenerator.buckets(in: foldDirectory)
-            let candidates =
+            candidates =
                 foldBuckets.isEmpty
                 ? [] : try Self.buckets(in: decoderDirectory, prefix: "KokoroDecoderPre_").filter(foldBuckets.contains)
-            if !candidates.isEmpty,
-                let generator = try await KokoroAneV3FoldedGenerator.load(directory: foldDirectory, buckets: candidates)
-            {
-                folded = generator
-                buckets = candidates
-            }
+            if !candidates.isEmpty { folds = foldDirectory }
         }
-        if buckets.isEmpty {
-            source = nil
-        } else {
-            source = try KokoroAneV3NativeSource(
-                parametersURL: fastDirectory.appendingPathComponent("native-source.json"))
-            for bucket in buckets {
-                loaded["Decoder_\(bucket)"] = try Self.openModel(
-                    in: decoderDirectory, name: "KokoroDecoderPre_\(bucket)", units: .cpuAndNeuralEngine)
-            }
-        }
-        decoderBuckets = buckets
-        foldedGenerator = folded
+        source =
+            candidates.isEmpty
+            ? nil
+            : try KokoroAneV3NativeSource(parametersURL: fastDirectory.appendingPathComponent("native-source.json"))
+        bucketCandidates = candidates
+        self.foldDirectory = folds
         models = loaded
     }
 
@@ -271,15 +280,16 @@ final class KokoroAneV3Pipeline: Sendable {
         foldDirectory != nil && !usesFastVocoder(computeUnits)
     }
 
-    /// The folded generator is loaded and no predict has failed yet.
+    /// The Metal-free route has fold packages for its decoder buckets, no package has been refused by
+    /// the placement gate and no predict has failed yet.
     var isFoldedGeneratorActive: Bool {
-        foldedGenerator != nil && !foldedState.withLock { $0.disabled }
+        foldDirectory != nil && !foldedState.withLock { $0.disabled }
     }
 
-    /// Buckets the folded generator serves right now; empty on the GPU route, when the packages were
-    /// absent or refused at load, and once a predict has failed.
+    /// Buckets the folded generator serves right now, loaded or not; empty on the GPU route, when the
+    /// packages were absent, and once a package was refused or a predict has failed.
     var foldedBuckets: [Int] {
-        isFoldedGeneratorActive ? foldedGenerator?.buckets ?? [] : []
+        isFoldedGeneratorActive ? decoderBuckets : []
     }
 
     /// Test hook: the next folded predict throws, as a Neural Engine that refuses the package would,
@@ -299,6 +309,76 @@ final class KokoroAneV3Pipeline: Sendable {
         logger.warning(
             "ANE-v3 folded generator disabled: \(KokoroAneV3FoldedGenerator.bundlePrefix)\(bucket) failed "
                 + "(\(error)); this and later requests run the base Noise/Vocoder/Tail chain")
+    }
+
+    // MARK: - Decoder buckets, loaded on first use
+
+    /// Buckets a pass can take right now, ascending: the candidates on disk less those whose load
+    /// failed; empty when the route has none, and on the Metal-free route once the folded generator
+    /// is off.
+    var decoderBuckets: [Int] {
+        guard foldDirectory == nil || isFoldedGeneratorActive else { return [] }
+        return bucketCandidates.filter { !buckets.hasFailed($0) }
+    }
+
+    /// Buckets whose decoder (and fold package) are loaded, ascending.
+    var loadedBuckets: [Int] { buckets.loadedKeys.sorted() }
+
+    /// The largest bucket a pass can take (``decoderBuckets``), in acoustic frames; `nil` when every
+    /// pass runs the base chain. The text API packs sentences up to it.
+    var largestDecoderBucket: Int? { decoderBuckets.last }
+
+    /// The smallest of `buckets` (ascending) that holds `frames`, skipping `excluded`; `nil` sends the
+    /// pass through the base chain.
+    static func bucket(fitting frames: Int, in buckets: [Int], excluding excluded: Set<Int> = []) -> Int? {
+        buckets.first { $0 >= frames && !excluded.contains($0) }
+    }
+
+    /// The models of the smallest bucket that holds `frames`, loading them on first use: the masked
+    /// decoder and, on the Metal-free route, the fold package through its placement gate. A bucket
+    /// whose load throws is skipped for good and the next fitting one tried (logged once); a package
+    /// the gate refuses turns the folded generator off (``disableFoldedGenerator(after:bucket:)``).
+    /// `nil` when no bucket holds the frames or none is usable: the pass runs the base chain. Runs
+    /// outside the decode stage, so a loading bucket holds up no other pass; concurrent passes for the
+    /// same bucket share one load (``KokoroAneLazyTable``).
+    func loadedBucket(forFrames frames: Int) async throws -> LoadedBucket? {
+        var excluded: Set<Int> = []
+        while let bucket = Self.bucket(fitting: frames, in: decoderBuckets, excluding: excluded) {
+            do {
+                return try await buckets.value(for: bucket) { try await self.loadBucket(bucket) }
+            } catch let error as CancellationError {
+                throw error
+            } catch let refusal as KokoroAneV3FoldedGenerator.PlacementRefusal {
+                disableFoldedGenerator(after: refusal, bucket: bucket)
+                return nil
+            } catch {
+                if excluded.insert(bucket).inserted, !Task.isCancelled {
+                    logger.warning(
+                        "ANE-v3 bucket \(bucket) is unavailable (\(error)); passes up to \(bucket) frames take the next "
+                            + "bucket or the base chain")
+                }
+            }
+        }
+        return nil
+    }
+
+    /// Loads one bucket's decoder and, on the Metal-free route, its fold package, which must pass the
+    /// placement gate (``KokoroAneV3FoldedGenerator/gate(_:directory:)``). ~35 ms from the compiled
+    /// cache, seconds on a machine's first launch (the Neural Engine compiles each bundle once).
+    private func loadBucket(_ bucket: Int) async throws -> LoadedBucket {
+        let start = Self.milliseconds()
+        let decoder = try Self.openModel(
+            in: decoderDirectory, name: "KokoroDecoderPre_\(bucket)", units: .cpuAndNeuralEngine)
+        var folded: KokoroAneV3FoldedGenerator?
+        if let foldDirectory {
+            let generator = try KokoroAneV3FoldedGenerator(directory: foldDirectory, buckets: [bucket])
+            try await KokoroAneV3FoldedGenerator.gate(generator, directory: foldDirectory)
+            folded = generator
+        }
+        logger.info(
+            "Loaded the ANE-v3 \(bucket)-frame bucket (decoder\(folded == nil ? "" : " and fold package")) in "
+                + "\(Int(Self.milliseconds() - start)) ms")
+        return LoadedBucket(frames: bucket, decoder: decoder, folded: folded)
     }
 
     // MARK: - Deferred base Albert
@@ -341,8 +421,8 @@ final class KokoroAneV3Pipeline: Sendable {
     /// decode overlaps the next chunk's encode.
     func synthesize(
         inputIds: [Int32], style: [Float], speed: Float = 1, pauses: [KokoroAnePauses.Span] = []
-    ) throws -> Result {
-        try decodeNow(try encodeNow(inputIds: inputIds, style: style, speed: speed, pauses: pauses))
+    ) async throws -> Result {
+        try await decode(try await encode(inputIds: inputIds, style: style, speed: speed, pauses: pauses))
     }
 
     /// Stage 1: Albert on a static bucket (the base Albert above them), PostAlbert, the predicted
@@ -358,9 +438,22 @@ final class KokoroAneV3Pipeline: Sendable {
 
     /// Stage 2: when the frames fit a decoder bucket, the masked decoder with the native source and
     /// the SourceGenerator (GPU route) or the folded ANE generator (Metal-free route), else the base
-    /// Noise/Vocoder/Tail chain. One decode runs at a time, independently of the encode stage.
+    /// Noise/Vocoder/Tail chain. One decode runs at a time, independently of the encode stage. The
+    /// bucket's models are loaded first when this is the first pass in it (``loadedBucket(forFrames:)``),
+    /// before the stage is taken; that wait is charged to the pass as `BucketLoad`.
     func decode(_ encoded: Encoded) async throws -> Result {
-        try await decodeStage.run { try self.decodeNow(encoded) }
+        let (bucket, loadMilliseconds) = try await bucketForDecode(frames: encoded.acousticFrames)
+        return try await decodeStage.run {
+            try self.decodeNow(encoded, bucket: bucket, bucketLoadMilliseconds: loadMilliseconds)
+        }
+    }
+
+    /// ``loadedBucket(forFrames:)`` with the wall time of the load, 0 when the bucket was loaded already.
+    private func bucketForDecode(frames: Int) async throws -> (bucket: LoadedBucket?, loadMilliseconds: Double) {
+        let wasLoaded = Self.bucket(fitting: frames, in: decoderBuckets).map(buckets.isLoaded) ?? true
+        let start = Self.milliseconds()
+        let bucket = try await loadedBucket(forFrames: frames)
+        return (bucket, wasLoaded ? 0 : Self.milliseconds() - start)
     }
 
     private static func milliseconds() -> Double { Double(DispatchTime.now().uptimeNanoseconds) / 1e6 }
@@ -458,11 +551,15 @@ final class KokoroAneV3Pipeline: Sendable {
         }
     }
 
-    /// The decode stage on the calling thread, with the output checks a request gets.
-    private func decodeNow(_ encoded: Encoded) throws -> Result {
+    /// The decode stage on the calling thread, with the output checks a request gets. `bucket` is the
+    /// loaded bucket for the pass's frames, `nil` for the base chain.
+    private func decodeNow(
+        _ encoded: Encoded, bucket: LoadedBucket?, bucketLoadMilliseconds: Double = 0
+    ) throws -> Result {
         try autoreleasepool {
             var timings = encoded.stageMilliseconds
-            let decoded = try decodeAudio(encoded, timings: &timings)
+            if bucketLoadMilliseconds > 0 { timings["BucketLoad", default: 0] += bucketLoadMilliseconds }
+            let decoded = try decodeAudio(encoded, bucket: bucket, timings: &timings)
             let frames = encoded.acousticFrames
             guard decoded.audio.count == frames * 600, decoded.audio.allSatisfy(\.isFinite) else {
                 throw KokoroAneV3Error.invalidInput("Invalid audio output")
@@ -503,7 +600,7 @@ final class KokoroAneV3Pipeline: Sendable {
             timings: &timings)
     }
 
-    /// When the frames fit a decoder bucket, the masked decoder with the
+    /// With `loaded`, the bucket that holds the frames, the masked decoder with the
     /// SourceGenerator (GPU route) or the folded ANE generator (Metal-free route),
     /// else the base Noise/Vocoder/Tail chain. Returns the samples, unchecked,
     /// whether a decoder bucket served them, and the precision the base Vocoder
@@ -511,11 +608,10 @@ final class KokoroAneV3Pipeline: Sendable {
     /// the F0 curve, is built on a second thread while the Neural Engine runs the
     /// decoder.
     private func decodeAudio(
-        _ encoded: Encoded, timings: inout [String: Double]
+        _ encoded: Encoded, bucket loaded: LoadedBucket?, timings: inout [String: Double]
     ) throws -> (audio: [Float], usedFastVocoder: Bool, vocoderPrecision: KokoroAneVocoderPrecision?) {
         let frames = encoded.acousticFrames
         let voice = encoded.voice
-        let style = try Arrays.float16Array(shape: [1, 128], from: Array(voice.suffix(128)))
         let timbre = try Arrays.float16Array(shape: [1, 128], from: Array(voice.prefix(128)))
         let asr = try Arrays.float16Array(shape: [1, encoded.asrChannels, frames], bits: encoded.asr)
         let f0 = try Arrays.float32Array(shape: encoded.f0Shape, from: encoded.f0)
@@ -527,10 +623,9 @@ final class KokoroAneV3Pipeline: Sendable {
         var foldedAudio: [Float]?
         // On the Metal-free route the masked decoder only feeds the folded generator, so once that is
         // disabled the request goes straight to the base chain. The GPU route has no folded generator.
-        let bucket =
-            foldedGenerator == nil || isFoldedGeneratorActive ? decoderBuckets.first(where: { $0 >= frames }) : nil
+        let bucket = loaded?.frames
         var usedBucket = false
-        if let bucket, let source {
+        if let bucket, let loaded, bucket >= frames, loaded.folded == nil || isFoldedGeneratorActive, let source {
             // The source spectrum depends on F0 alone, so it is built while the decoder predicts;
             // `NativeSource` counts its own time, which the decoder's wall time overlaps.
             let sourceBox = OSAllocatedUnfairLock<Swift.Result<(har: [Float], milliseconds: Double), Error>?>(
@@ -553,7 +648,7 @@ final class KokoroAneV3Pipeline: Sendable {
                     "asr": Self.resizeTime(asr, to: bucket), "F0_curve": Self.resizeTime(f16, to: bucket * 2),
                     "N_pred": Self.resizeTime(n16, to: bucket * 2), "style_timbre": timbre,
                     "mask": Arrays.float16Array(shape: [1, 1, bucket], from: valid),
-                ], timings: &timings)
+                ], model: loaded.decoder, timings: &timings)
             sourceGroup.wait()
             guard let built = sourceBox.withLock({ $0 }) else {
                 throw KokoroAneV3Error.missingOutput("NativeSource")
@@ -561,7 +656,7 @@ final class KokoroAneV3Pipeline: Sendable {
             let (har, sourceMilliseconds) = try built.get()
             timings["NativeSource", default: 0] += sourceMilliseconds
             let features = try Self.resizeTime(Self.array(decoded, "features"), to: frames * 2)
-            if let foldedGenerator, let geometry = foldedGenerator.geometry(for: bucket) {
+            if let foldedGenerator = loaded.folded, let geometry = foldedGenerator.geometry(for: bucket) {
                 // Metal-free route: the folded all-ANE generator, then the host tail. A package the
                 // Neural Engine rejects (a thrown predict, or logits that are not finite) disables the
                 // folded generator and hands this request to the base chain below.
@@ -719,8 +814,8 @@ final class KokoroAneV3Pipeline: Sendable {
     static let baseChainPrewarmFrames = [120, 200]
 
     /// The passes ``prewarm(style:)`` runs: every static Albert bucket at its full
-    /// token count and every decoder bucket (the GPU route's SourceGenerator, or
-    /// the folded generator on a Metal-free route; ``baseChainPrewarmFrames`` on
+    /// token count and every decoder bucket on disk (the GPU route's SourceGenerator,
+    /// or the folded generator on a Metal-free route; ``baseChainPrewarmFrames`` on
     /// the base chain), paired by rank, the shorter list repeating its last entry,
     /// so each Core ML stage runs once at every shape the text API produces: with
     /// Albert 32/64 and decoders 120/160/200 the passes are (32, 120), (64, 160)
@@ -757,8 +852,10 @@ final class KokoroAneV3Pipeline: Sendable {
     /// built by `KokoroAneArrays.makeArray`, as a request's are. On the folded
     /// route the passes run the masked decoder and the folded generator, and a
     /// failing package disables it exactly as a request would. Each pass takes
-    /// the two stages in turn, like a request. Returns the wall time per stage,
-    /// summed over the passes.
+    /// the two stages in turn, like a request, so every decoder bucket on disk is
+    /// loaded (`BucketLoad`, about 5 s per bucket on a machine's first launch,
+    /// ~35 ms after) and warmed. Returns the wall time per stage, summed over the
+    /// passes.
     func prewarm(style voice: [Float]) async throws -> [String: Double] {
         guard voice.count == 256, voice.allSatisfy(\.isFinite) else {
             throw KokoroAneV3Error.invalidInput("Expected a finite 256-value style")
@@ -772,10 +869,12 @@ final class KokoroAneV3Pipeline: Sendable {
             let encoded = try await encodeStage.run {
                 try self.encodeNow(inputIds: ids, style: voice, speed: 1, pauses: [], durations: durations)
             }
+            let (bucket, loadMilliseconds) = try await bucketForDecode(frames: shape.frames)
             let passTimings = try await decodeStage.run {
                 try autoreleasepool {
                     var timings = encoded.stageMilliseconds
-                    _ = try self.decodeAudio(encoded, timings: &timings)
+                    if loadMilliseconds > 0 { timings["BucketLoad", default: 0] += loadMilliseconds }
+                    _ = try self.decodeAudio(encoded, bucket: bucket, timings: &timings)
                     return timings
                 }
             }

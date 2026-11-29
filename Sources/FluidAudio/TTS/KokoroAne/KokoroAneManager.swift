@@ -61,6 +61,8 @@ public actor KokoroAneManager {
     nonisolated let englishG2P: G2PModel
     /// ``setPunctuationPauses(_:)``, in acoustic frames.
     private var punctuationPauses: [Character: Int32] = [:]
+    /// ``setChunkPolicy(_:)``: how v3 groups sentences into passes.
+    private var chunkPolicy: KokoroAneChunkPolicy = .firstSentenceThenPacked
 
     /// Select `.v3` for the pinned static-bucket pipeline (macOS 15 / iOS 18+).
     /// A supplied model store owns the runtime version and compute policy.
@@ -98,12 +100,14 @@ public actor KokoroAneManager {
     /// default voice pack. Optionally pre-warm additional voice packs.
     ///
     /// `prewarm` (``KokoroAneVersion/v3`` only) moves first-request work into this
-    /// call: ``KokoroAnePrewarm/stages`` runs one discarded prediction through each
-    /// Core ML stage at the static-bucket shapes, and ``KokoroAnePrewarm/baseAlbert``
-    /// starts loading the flexible base Albert, which only inputs above 64 tokens
-    /// use (phoneme input of that length, or a text sentence longer than 62
-    /// phonemes), in the background and installs it when the load completes.
-    /// Without it v3 loads that model on the first such request.
+    /// call: ``KokoroAnePrewarm/stages`` loads every decoder bucket on disk and runs
+    /// one discarded prediction through each Core ML stage at the static-bucket
+    /// shapes, and ``KokoroAnePrewarm/baseAlbert`` starts loading the flexible base
+    /// Albert, which only inputs above the largest static Albert bucket use (phoneme
+    /// input above 128 tokens with the pinned assets, or a text sentence longer than
+    /// 126 phonemes), in the background and installs it when the load completes.
+    /// Without it v3 loads each decoder bucket on the first request that lands in
+    /// it and the base Albert on the first request that needs it.
     public func initialize(preloadVoices: Set<String>? = nil, prewarm: KokoroAnePrewarm = []) async throws {
         if let advisory = Self.osAdvisory(for: ProcessInfo.processInfo.operatingSystemVersion) {
             logger.warning(advisory)
@@ -261,6 +265,16 @@ public actor KokoroAneManager {
         punctuationPauses = pauses.mapValues(KokoroAnePauses.frames(for:))
     }
 
+    /// How ``KokoroAneVersion/v3`` groups whole sentences into passes on the text API
+    /// (``KokoroAneChunkPolicy``). The default, `.firstSentenceThenPacked`, delivers the first
+    /// sentence as early as one sentence per pass does and packs the rest into as few passes as the
+    /// decoder buckets hold, which is the fastest total. `.sentencePerChunk` keeps the single-sentence
+    /// prosody of every pass; `.packed` has the lowest total latency when the first audio can wait.
+    /// The legacy runtime, which renders pieces of up to 510 phonemes, ignores it.
+    public func setChunkPolicy(_ policy: KokoroAneChunkPolicy) {
+        chunkPolicy = policy
+    }
+
     /// Install (or clear) a user-supplied English pronunciation override.
     ///
     /// Entries map a word to a Misaki-style IPA string (e.g.
@@ -366,8 +380,9 @@ public actor KokoroAneManager {
     /// is synthesized, so playback can start before the whole text is rendered.
     ///
     /// The chunks are the ones ``synthesizeDetailed(text:voice:speed:)`` renders:
-    /// on ``KokoroAneVersion/v3`` whole sentences, packed to 62 phonemes while they
-    /// fit and never cut inside a sentence (``KokoroAneSentenceChunker``), on the
+    /// on ``KokoroAneVersion/v3`` whole sentences, the first alone and the rest packed
+    /// while their predicted frames fit the largest decoder bucket (``setChunkPolicy(_:)``,
+    /// ``KokoroAneSentenceChunker``), never cut inside a sentence; on the
     /// legacy runtime pieces of up to 510 phonemes; a short text is a single chunk.
     /// Concatenating the elements
     /// (samples, ids, durations in order) gives the detailed result's audio. Each
@@ -411,7 +426,9 @@ public actor KokoroAneManager {
         let frontend = try await resolveFrontend(for: text)
         // Chunk after normalization / G2P so written forms are never split; the
         // cap is in Unicode scalars, as the vocab encoder counts it (#712, #940).
-        let chunks = Self.chunks(of: frontend.phonemes, sources: frontend.punctuationSources, version: store.version)
+        let chunks = Self.chunks(
+            of: frontend.phonemes, sources: frontend.punctuationSources, version: store.version, policy: chunkPolicy,
+            packCap: try await packCap(speed: speed))
         guard chunks.count > 1 else {
             deliver(
                 try await runChain(
@@ -493,21 +510,36 @@ public actor KokoroAneManager {
 
     /// `phonemes` split for one chain pass each, every chunk with the `sources`
     /// inside it rebased to the chunk. The legacy chain takes pieces up to the
-    /// 510-phoneme cap; v3 takes whole sentences packed to its 64-token static
-    /// Albert bucket (``KokoroAneSentenceChunker``), which keeps most passes on the
-    /// ANE buckets and the short vocoder path, and a sentence past the bucket whole.
+    /// 510-phoneme cap; v3 takes whole sentences packed to `packCap` phonemes under
+    /// `policy` (``KokoroAneSentenceChunker``, ``packCap(speed:)``), which keeps most
+    /// passes on the ANE buckets and the short vocoder path, and a sentence past the cap whole.
     static func chunks(
-        of phonemes: String, sources: [Int: Character]?, version: KokoroAneVersion
+        of phonemes: String, sources: [Int: Character]?, version: KokoroAneVersion,
+        policy: KokoroAneChunkPolicy = .packed, packCap: Int = KokoroAneSentenceChunker.v3MaxPhonemes
     ) -> [(phonemes: String, sources: [Int: Character]?)] {
         let scalars = phonemes.unicodeScalars.map(Character.init)
         let ranges: [Range<Int>]
         switch version {
         case .v3:
-            ranges = KokoroAneSentenceChunker.chunkRanges(scalars, maxLength: KokoroAneSentenceChunker.v3MaxPhonemes)
+            ranges = KokoroAneSentenceChunker.chunkRanges(scalars, policy: policy, maxLength: packCap)
         case .legacy:
             ranges = PhonemeChunker.chunkRanges(scalars, maxLength: KokoroAneConstants.maxPhonemeLength)
         }
         return ranges.map { KokoroAnePauses.piece(of: scalars, $0, sources: sources) }
+    }
+
+    /// Phonemes v3 packs a pass to at `speed`: the count whose predicted frames fit the largest decoder
+    /// bucket this device serves (``KokoroAneSentenceChunker/packCap(frames:speed:)``), never above the
+    /// largest static Albert bucket less BOS/EOS. The frame estimate is calibrated on the English assets
+    /// (English, Spanish, French); Japanese and Mandarin, and a route without decoder buckets, keep
+    /// ``KokoroAneSentenceChunker/v3MaxPhonemes``. The legacy runtime does not pack.
+    func packCap(speed: Float) async throws -> Int {
+        guard store.version == .v3 else { return KokoroAneSentenceChunker.v3MaxPhonemes }
+        try await store.loadIfNeeded()
+        guard KokoroAneV3Assets.assetVariant(variant) == .english, let frames = await store.v3LargestDecoderBucket
+        else { return KokoroAneSentenceChunker.v3MaxPhonemes }
+        let albert = await store.v3MaxStaticTokens - 2
+        return max(1, min(KokoroAneSentenceChunker.packCap(frames: frames, speed: speed), albert))
     }
 
     /// Resolve the exact phoneme string ``synthesize(text:voice:speed:)``
