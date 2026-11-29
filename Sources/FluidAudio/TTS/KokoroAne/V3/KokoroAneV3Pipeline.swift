@@ -7,8 +7,9 @@ import os
 /// Supply the selected language's pinned base assets,
 /// export-fast-pipeline assets, and the masked split-decoder assets separately.
 /// Uses original models for requests outside available static buckets, and for
-/// every request on a Metal-free routing without the folded generator packages
-/// (see ``usesFastVocoder(_:)`` and ``usesFoldedGenerator(_:foldDirectory:)``).
+/// every request on a Metal-free routing without the folded generator (no fold
+/// directory, or packages that do not load; see ``usesFastVocoder(_:)`` and
+/// ``usesFoldedGenerator(_:foldDirectory:)``).
 ///
 /// A pass has two stages that use disjoint model sets: ``encode(inputIds:style:speed:pauses:)``
 /// (Albert, PostAlbert, the native alignment, Prosody) and ``decode(_:)`` (the masked decoder with
@@ -146,10 +147,12 @@ final class KokoroAneV3Pipeline: Sendable {
                 in: fastDirectory, name: "KokoroSourceGenerator", units: computeUnits.tail)
         } else if let foldDirectory, Self.usesFoldedGenerator(computeUnits, foldDirectory: foldDirectory) {
             // Only buckets with both a masked decoder and a fold package; the base chain covers the rest,
-            // and all of it when the packages fail to load or the compute plan keeps them off the ANE.
+            // and all of it when no package is there, the packages fail to load or the compute plan keeps
+            // them off the ANE.
             let foldBuckets = KokoroAneV3FoldedGenerator.buckets(in: foldDirectory)
-            let candidates = try Self.buckets(in: decoderDirectory, prefix: "KokoroDecoderPre_")
-                .filter(foldBuckets.contains)
+            let candidates =
+                foldBuckets.isEmpty
+                ? [] : try Self.buckets(in: decoderDirectory, prefix: "KokoroDecoderPre_").filter(foldBuckets.contains)
             if !candidates.isEmpty,
                 let generator = try await KokoroAneV3FoldedGenerator.load(directory: foldDirectory, buckets: candidates)
             {
@@ -260,11 +263,12 @@ final class KokoroAneV3Pipeline: Sendable {
     }
 
     /// On a Metal-free routing the masked decoder feeds `KokoroGeneratorFold_<bucket>`, an all-ANE
-    /// generator, instead of the base chain, when `foldDirectory` holds at least one package.
-    /// The GPU route keeps the SourceGenerator.
+    /// generator, instead of the base chain, when a fold directory is given: `<v3 root>/fold`, which
+    /// `KokoroAneV3Assets.ensure` fills from the pinned manifest for this route, or the
+    /// `FLUIDAUDIO_KOKORO_FOLD_DIR` override. The GPU route keeps the SourceGenerator. Whether the
+    /// packages are there and load is `init`'s business: the base chain covers what they do not.
     static func usesFoldedGenerator(_ computeUnits: KokoroAneComputeUnits, foldDirectory: URL?) -> Bool {
-        guard let foldDirectory, !usesFastVocoder(computeUnits) else { return false }
-        return !KokoroAneV3FoldedGenerator.buckets(in: foldDirectory).isEmpty
+        foldDirectory != nil && !usesFastVocoder(computeUnits)
     }
 
     /// The folded generator is loaded and no predict has failed yet.

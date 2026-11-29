@@ -230,9 +230,11 @@ public actor KokoroAneModelStore {
     ///
     /// `foldedGenerator` (ANE-v3 only): on a Metal-free routing, run the masked decoder and the
     /// all-ANE `KokoroGeneratorFold_<bucket>` packages instead of the base Noise/Vocoder/Tail
-    /// chain for requests up to 200 acoustic frames, when the packages are present under
-    /// `<v3 root>/fold/` or `FLUIDAUDIO_KOKORO_FOLD_DIR`. `false`, or
-    /// `FLUIDAUDIO_KOKORO_FOLDED_GENERATOR=0` in the environment, keeps the base chain.
+    /// chain for requests up to 200 acoustic frames. The packages are pinned in the English v3
+    /// manifest (shared by Spanish and French) and fetched with the decoders on this route;
+    /// `FLUIDAUDIO_KOKORO_FOLD_DIR` loads them from another directory for debugging. `false`, or
+    /// `FLUIDAUDIO_KOKORO_FOLDED_GENERATOR=0` in the environment, keeps the base chain, as Japanese
+    /// (its manifest pins no packages) and Mandarin (a different checkpoint) always do.
     public init(
         directory: URL? = nil,
         computeUnits: KokoroAneComputeUnits = .default,
@@ -290,8 +292,8 @@ public actor KokoroAneModelStore {
                 throw KokoroAneError.inputProcessingFailed(
                     "ANE-v3 cannot run Prosody on the GPU: its RNN aborts the process in MPSGraph")
             }
-            // The fold packages are local for now (see `KokoroAneV3FoldedGenerator.directory`),
-            // so the route is decided before the download and the decoders are fetched for it.
+            // The route is decided by the routing and the variant (`KokoroAneV3FoldedGenerator.directory`),
+            // so `ensure` fetches the decoders and the pinned fold packages for it.
             let foldDirectory = KokoroAneV3FoldedGenerator.directory(
                 v3Root: try KokoroAneV3Assets.cacheDirectory(variant: variant, directory: directory),
                 variant: variant, enabled: foldedGenerator)

@@ -23,11 +23,11 @@ frontends, as they share the English bundle in the legacy chain.
 | Albert, Prosody | `.cpuAndNeuralEngine` | `.cpuAndNeuralEngine` |
 | PostAlbert | `.cpuOnly` | `.cpuOnly` |
 | Alignment | native Swift copy | native Swift copy |
-| Masked decoder, native source/STFT | ANE / Accelerate, up to 200 frames | ANE / Accelerate, up to 200 frames with the folded generator packages; otherwise not downloaded or loaded |
+| Masked decoder, native source/STFT | ANE / Accelerate, up to 200 frames | ANE / Accelerate, up to 200 frames with the folded generator; not downloaded or loaded without it (`foldedGenerator: false`, Japanese, Mandarin) |
 | Fast generator (`KokoroSourceGenerator`) | `.cpuAndGPU`, up to 200 frames | not downloaded or loaded |
-| Folded generator (`KokoroGeneratorFold_<bucket>`) + host iSTFT | not loaded | `.cpuAndNeuralEngine` + Accelerate, up to 200 frames when its packages are present |
-| Vocoder (`KokoroVocoder`, fp16; `KokoroVocoder_v2`, fp32, from 640 frames by default on this route; see [Vocoder precision](#vocoder-precision)) | `.cpuAndNeuralEngine`, above 200 frames | `.cpuAndNeuralEngine`, above 200 frames (every length without the fold packages) |
-| Noise, Tail | `.cpuAndGPU`, above 200 frames | `.cpuOnly`, above 200 frames (every length without the fold packages) |
+| Folded generator (`KokoroGeneratorFold_<bucket>`) + host iSTFT | not downloaded or loaded | `.cpuAndNeuralEngine` + Accelerate, up to 200 frames (English assets: English, Spanish, French) |
+| Vocoder (`KokoroVocoder`, fp16; `KokoroVocoder_v2`, fp32, from 640 frames by default on this route; see [Vocoder precision](#vocoder-precision)) | `.cpuAndNeuralEngine`, above 200 frames | `.cpuAndNeuralEngine`, above 200 frames (every length without the folded generator) |
+| Noise, Tail | `.cpuAndGPU`, above 200 frames | `.cpuOnly`, above 200 frames (every length without the folded generator) |
 
 The fast generator is a dynamic-shape fp32 graph that only pays off on the
 GPU. On a macOS 27.0.1 Mac16,5, v3 aborted inside MPSGraph on its first
@@ -67,25 +67,29 @@ inverse-STFT tail (n_fft 20, hop 5, periodic Hann, normalised like
 parity checks: model-lab `models/kokoro-ane-fold` (adapted from
 mattmireles/kokoro-coreml `scripts/probe_generator_ane_fold.py`, Apache-2.0).
 
-On a Metal-free routing (`tail` not `.cpuAndGPU`) with the packages present,
-requests up to 200 frames run Decoder + native source + folded generator and
-report `usedFastVocoder == true`; `timings.generator` holds the input folding,
-the ANE call and the host tail. The GPU route is unchanged. The packages are not
-published yet: they are loaded, without a hash check, from
-`<v3 root>/fold/KokoroGeneratorFold_<bucket>.mlmodelc` or the directory in
-`FLUIDAUDIO_KOKORO_FOLD_DIR` (a pinned manifest entry is the open TODO in
-`KokoroAneV3FoldedGenerator.directory`). The 160 bucket also needs
-`decoder/KokoroDecoderPre_160.mlmodelc`, which the pinned manifest does not know
-either (the TODO in `KokoroAneV3Assets.selectedFiles`): the pipeline discovers
-every `KokoroDecoderPre_<bucket>` in `decoder/`, keeps the buckets that also have
-a fold package, and serves a request from the smallest one that holds its
-frames, so 121-160 frames run the 160 pair once both bundles are in place
-(model-lab `models/kokoro-ane-fold/decoder`: the published 120/200 recipe at 160
-frames, 258 / 258 ops on the Neural Engine, 44 dB against the fp32 features like
-the published packages). When they are present the decoder
-buckets and `native-source.json` are downloaded on this route too. Mandarin
-never uses them (they hold the Kokoro-82M v1.0 generator; Mandarin runs
-v1.1-zh). Opt out per store or process-wide:
+On a Metal-free routing (`tail` not `.cpuAndGPU`), requests up to 200 frames run
+Decoder + native source + folded generator and report `usedFastVocoder == true`;
+`timings.generator` holds the input folding, the ANE call and the host tail. The
+GPU route is unchanged. The packages are pinned in the English v3 manifest
+(release
+[`7b391e2d`](https://huggingface.co/FluidInference/kokoro-82m-coreml/tree/7b391e2db8bb430c1932089b62d6ac4ef4f2ae89/ANE-v3/fold),
+`fold/KokoroGeneratorFold_{120,160,200}.mlpackage`, 134 MB) together with
+`decoder/KokoroDecoderPre_160` and `fast/KokoroAlbert_128`: on this route
+`KokoroAneV3Assets.ensure` fetches and hash-checks them with the decoder buckets
+and `native-source.json` into `<v3 root>/fold/`, and the pipeline compiles each
+source package on first load and keeps the `.mlmodelc` beside it, as for every
+other stage. The pipeline pairs every `KokoroDecoderPre_<bucket>` in `decoder/`
+with the fold package of the same bucket and serves a request from the smallest
+pair that holds its frames, so 121-160 frames run the 160 pair (model-lab
+`models/kokoro-ane-fold/decoder`: the published 120/200 recipe at 160 frames,
+258 / 258 ops on the Neural Engine, 44 dB against the fp32 features like the
+published packages). The GPU route never downloads `fold/`. Mandarin never uses
+the packages (they hold the Kokoro-82M v1.0 generator; Mandarin runs v1.1-zh),
+and Japanese runs the base chain on this route because its manifest
+(`ANE-v3/ja`) pins none; Spanish and French share the English assets and get
+them. `FLUIDAUDIO_KOKORO_FOLD_DIR=<dir>` is a debugging escape hatch that loads
+the packages from another directory, without a hash check (the pinned ones are
+still fetched). Opt out per store or process-wide:
 
 ```swift
 let base = KokoroAneManager(version: .v3, foldedGenerator: false)   // base chain on the Metal-free route
@@ -183,7 +187,10 @@ let jaWav = try await japanese.synthesize(text: "こんにちは、世界。", v
 ```
 
 The SDK downloads the following immutable release from
-[`FluidInference/kokoro-82m-coreml`](https://huggingface.co/FluidInference/kokoro-82m-coreml/tree/6c0750dd02ef9d981fb82f147d784a3f171755ee/ANE-v3):
+[`FluidInference/kokoro-82m-coreml`](https://huggingface.co/FluidInference/kokoro-82m-coreml/tree/7b391e2db8bb430c1932089b62d6ac4ef4f2ae89/ANE-v3)
+(`7b391e2d`, which adds `fast/KokoroAlbert_128`, `decoder/KokoroDecoderPre_160`
+and the `fold/` packages to the `6c0750dd` English manifest; the Japanese and
+Mandarin manifests are unchanged):
 
 | Language | HF directory | Default voice | Additional examples |
 |----------|--------------|---------------|---------------------|
@@ -205,6 +212,27 @@ deleted, fetched and compiled again on the next load. Its cache
 is separate from legacy assets:
 `<Models>/kokoro-82m-coreml/ANE-v3/<release revision>/<en|ja|zh>/`, with
 Spanish and French in `en/`. Passing `directory:` overrides the `<Models>` root.
+Under the language folder, `fast/` holds the Albert buckets, the SourceGenerator
+and `native-source.json`, `decoder/` the masked decoder buckets, `fold/` the
+folded generator packages (English assets only) and `base/` the pinned base
+stages; what a route downloads (English, source packages, before compilation):
+
+| Route | Manifest files | Base stages (+ fp32 Vocoder) | Total |
+| --- | --- | --- | --- |
+| `.aneTailCpu` with the folded generator (OS 27 default) | Albert buckets, decoders, `fold/`: 253 MB | 82 MB + 49 MB | ~385 MB |
+| `.aneTailGpu` | Albert buckets, decoders, SourceGenerator: 158 MB | 82 MB + 49 MB | ~290 MB |
+| `.aneTailCpu`, `foldedGenerator: false` | Albert buckets: 17 MB | 82 MB + 49 MB | ~149 MB |
+
+The fp32 Vocoder is fetched whenever the default precision policy may run it
+(see [Vocoder precision](#vocoder-precision)). A cache from the earlier `6c0750dd`
+release is adopted, not re-downloaded: the first load renames
+`ANE-v3/6c0750dd…/` to `ANE-v3/7b391e2d…/` (every language at once, when the
+new folder does not exist yet), re-fetches the 24 KB manifest and verifies the
+files it keeps against the new hashes; only the added packages are fetched
+(`KokoroAneV3Assets.adoptEarlierRelease`). That first load after the rename
+takes about 25 s on an M5 Pro (Core ML re-specializes the moved compiled bundles
+for the device once; its on-device cache is keyed by path); later loads take
+about 0.3 s again.
 Voice packs download on demand; English, Spanish and French JSON voice rows are
 converted to the runtime's binary layout. The text-frontend assets (English BART G2P + Misaki lexicon cache,
 French CharsiuG2P + lexicon, Spanish lexicon) follow the same root, under
@@ -226,24 +254,24 @@ the same `base/` folder, alongside the fp16 `KokoroVocoder`, at load; it is
 loaded into memory by the first pass that needs it.
 All downloaded model files are verified against the pinned tree's content hashes.
 
-Albert uses 32/64-token buckets, including boundary tokens, then the dynamic
+Albert uses 32/64/128-token buckets, including boundary tokens, then the dynamic
 Albert model for longer requests. That model is loaded on the first request
 that needs one, not by `initialize()` (see [Startup and prewarm](#startup-and-prewarm)).
-The pipeline discovers any `fast/KokoroAlbert_<N>.mlmodelc` beside the pinned
-two; a `KokoroAlbert_128` bundle (model-lab `models/kokoro-ane-fold/albert`,
-the published materialize recipe at 128 tokens, byte-identical weights; not
-yet in the manifest) keeps 65–128-token sentences on the ANE: 1.9 ms where
-the dynamic Albert takes 29 ms for an 80-token sentence, with the same
-predicted durations.
-Decoder buckets cover 120/200 acoustic
+The pipeline discovers any `fast/KokoroAlbert_<N>` bundle beside the pinned
+three; `KokoroAlbert_128` (model-lab `models/kokoro-ane-fold/albert`, the
+published materialize recipe at 128 tokens, byte-identical weights; pinned
+since `7b391e2d`) keeps 65–128-token sentences on the ANE: 1.9 ms where the
+dynamic Albert takes 29 ms for an 80-token sentence, with the same predicted
+durations.
+Decoder buckets cover 120/160/200 acoustic
 frames. Above 200 frames (five seconds of generated audio), synthesis uses
 the original vocoder and tail; on a Metal-free routing (the OS 27 default)
-every request does unless the folded generator packages are present. The
-overall input limit remains 510 phonemes;
+every request does without the folded generator (`foldedGenerator: false`,
+Japanese, Mandarin). The overall input limit remains 510 phonemes;
 V3 also rejects requests exceeding 2,000 predicted acoustic frames.
 The text API keeps most passes inside those buckets by packing whole sentences
 (next section); a sentence longer than 62 phonemes runs whole, through the
-128-token bucket where that bundle is present, else the dynamic Albert, and,
+128-token bucket when it fits, else the dynamic Albert, and,
 past 200 frames, the original vocoder. Phoneme input is rendered as given.
 
 ```swift
@@ -297,7 +325,7 @@ less BOS/EOS). A sentence longer than that is never cut at a clause or a word,
 which would reset its prosody and insert a pause mid-sentence: it is emitted
 whole, as its own pass, up to the 510-phoneme chain cap (only past that does
 `PhonemeChunker` cut it, at whitespace or punctuation). Such a pass runs the
-`KokoroAlbert_128` bucket when that bundle is present and the sentence fits it,
+`KokoroAlbert_128` bucket when the sentence fits it,
 else the flexible base Albert, loaded on demand (see [Startup and prewarm](#startup-and-prewarm)),
 and, above 200 frames, the base vocoder chain. The cap stays at 62 phonemes
 with the 128 bucket: a chunk also has to fit the 200-frame decoder bucket,
@@ -424,12 +452,12 @@ process, that first launch took 1.69 s end to end against 0.66 s after.
 `initialize(prewarm:)` moves first-request work into startup:
 
 - `.stages` runs one discarded prediction through each Core ML stage the
-  routing serves, at the shapes the static buckets produce: `Albert_32` and
-  `Albert_64` (and `Albert_128` where that bundle is present, paired with the
-  last decoder bucket), PostAlbert, Prosody, then `Decoder_120`/`Decoder_200` and the
+  routing serves, at the shapes the static buckets produce: `Albert_32`,
+  `Albert_64` and `Albert_128` (paired with the last decoder bucket),
+  PostAlbert, Prosody, then the decoder buckets and the
   SourceGenerator on a GPU routing, the decoders and the folded ANE generator
-  on a Metal-free routing with its packages, or Noise/Vocoder/Tail at 120 and
-  200 frames on one without. The passes use BOS tokens and even durations;
+  on a Metal-free routing, or Noise/Vocoder/Tail at 120 and
+  200 frames on one with the folded generator off. The passes use BOS tokens and even durations;
   nothing is read back, and every input is built like a request's (slack-padded
   against the OS 27 BNNS overread). They never touch the base Albert or the
   legacy `KokoroAlignment` graph, and never run PostAlbert at exactly 48 tokens
@@ -493,7 +521,7 @@ used with the author's permission. Conversion lives in
 `KokoroAneManager(vocoderPrecision:)` picks the Vocoder bundle on both runtimes
 (the legacy chain, and the v3 base chain, which serves every pass above the
 decoder buckets: a single sentence over 200 frames, or any pass on a Metal-free
-routing without the folded generator packages). The default, `.automatic`,
+routing without the folded generator). The default, `.automatic`,
 follows the Vocoder's route and, on the CPU path, the pass's acoustic frame
 count (`T_a`, the sum of the predicted durations, 40 per second of audio), and
 logs the policy at load:

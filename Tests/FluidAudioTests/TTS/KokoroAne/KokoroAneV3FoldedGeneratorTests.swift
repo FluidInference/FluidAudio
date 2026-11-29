@@ -178,51 +178,87 @@ final class KokoroAneV3FoldedGeneratorTests: XCTestCase {
     }
 
     /// The folded route needs the decoder buckets and the native source but not the SourceGenerator.
-    func testFoldedRouteSelectsTheDecoderAssets() throws {
+    /// Manifest selection per route. The folded route takes the decoders and the three pinned fold
+    /// packages, not the SourceGenerator; the GPU route takes the SourceGenerator and the decoders, never
+    /// the fold packages; the base chain takes neither. A manifest with the English language tag must pin
+    /// the 128-token Albert, the 160-frame decoder and the fold packages; the Japanese one need not.
+    func testFoldedRouteSelectsTheDecoderAndFoldAssets() throws {
         for path in ["decoder/KokoroDecoderPre_120.mlpackage/Manifest.json", "fast/native-source.json"] {
             XCTAssertTrue(KokoroAneV3Assets.isDecoderFile(path), path)
             XCTAssertFalse(KokoroAneV3Assets.isSourceGeneratorFile(path), path)
+            XCTAssertFalse(KokoroAneV3Assets.isFoldedGeneratorFile(path), path)
         }
         XCTAssertTrue(KokoroAneV3Assets.isSourceGeneratorFile("fast/KokoroSourceGenerator.mlpackage/Manifest.json"))
         XCTAssertFalse(KokoroAneV3Assets.isDecoderFile("fast/KokoroSourceGenerator.mlpackage/Manifest.json"))
-        let packages = [
+        XCTAssertTrue(KokoroAneV3Assets.isFoldedGeneratorFile("fold/KokoroGeneratorFold_160.mlpackage/Manifest.json"))
+        XCTAssertFalse(KokoroAneV3Assets.isFastVocoderFile("fold/KokoroGeneratorFold_160.mlpackage/Manifest.json"))
+        let shared = [
             "fast/KokoroAlbert_32", "fast/KokoroAlbert_64", "fast/KokoroSourceGenerator",
             "decoder/KokoroDecoderPre_120", "decoder/KokoroDecoderPre_200",
         ]
-        let files = (packages.map { $0 + ".mlpackage/Manifest.json" } + ["fast/native-source.json", "vocab.json"])
-            .map { ["path": $0, "bytes": 1, "sha256": String(repeating: "0", count: 64)] as [String: Any] }
-        let json = try JSONSerialization.data(withJSONObject: [
-            "schema_version": 1, "language": "en",
-            "base": [
-                "repo_id": KokoroAneV3Assets.repository, "revision": KokoroAneV3Assets.baseRevision, "directory": "ANE",
-                "models": Array(KokoroAneV3Assets.originalBaseModels),
-            ] as [String: Any],
-            "files": files,
-        ])
-        let manifest = try JSONDecoder().decode(KokoroAneV3Assets.Manifest.self, from: json)
+        let english =
+            shared + ["fast/KokoroAlbert_128", "decoder/KokoroDecoderPre_160"] + KokoroAneV3Assets.foldPackages
+        func makeManifest(language: String, packages: [String]) throws -> (KokoroAneV3Assets.Manifest, Int) {
+            let files =
+                (packages.map { $0 + ".mlpackage/Manifest.json" }
+                + ["fast/native-source.json", "vocab.json", "fold/README.md", "README.md"])
+                .map { ["path": $0, "bytes": 1, "sha256": String(repeating: "0", count: 64)] as [String: Any] }
+            let json = try JSONSerialization.data(withJSONObject: [
+                "schema_version": 1, "language": language,
+                "base": [
+                    "repo_id": KokoroAneV3Assets.repository, "revision": KokoroAneV3Assets.baseRevision,
+                    "directory": "ANE", "models": Array(KokoroAneV3Assets.originalBaseModels),
+                ] as [String: Any],
+                "files": files,
+            ])
+            // The two READMEs are never selected.
+            return (try JSONDecoder().decode(KokoroAneV3Assets.Manifest.self, from: json), files.count - 2)
+        }
+        let (manifest, selectable) = try makeManifest(language: "en", packages: english)
         func paths(fastVocoder: Bool, foldedGenerator: Bool) throws -> Set<String> {
             let files = try KokoroAneV3Assets.selectedFiles(
                 manifest, fastVocoder: fastVocoder, foldedGenerator: foldedGenerator)
             return Set(files.map(\.path))
         }
-        let all = try paths(fastVocoder: true, foldedGenerator: false)
-        XCTAssertEqual(all.count, files.count)
-        XCTAssertEqual(try paths(fastVocoder: true, foldedGenerator: true), all)
+        let fold = Set(KokoroAneV3Assets.foldPackages.map { $0 + ".mlpackage/Manifest.json" })
+        XCTAssertEqual(fold.count, 3)
+        let gpu = try paths(fastVocoder: true, foldedGenerator: false)
+        XCTAssertEqual(gpu.count, selectable - fold.count)
+        XCTAssertTrue(gpu.isDisjoint(with: fold), "the GPU route never fetches the fold packages")
+        XCTAssertEqual(try paths(fastVocoder: true, foldedGenerator: true), gpu)
         let folded = try paths(fastVocoder: false, foldedGenerator: true)
-        XCTAssertEqual(all.subtracting(folded), ["fast/KokoroSourceGenerator.mlpackage/Manifest.json"])
+        XCTAssertTrue(folded.isSuperset(of: fold), "the folded route fetches every fold package")
+        XCTAssertEqual(folded.count, selectable - 1)
+        XCTAssertEqual(gpu.subtracting(folded), ["fast/KokoroSourceGenerator.mlpackage/Manifest.json"])
+        XCTAssertEqual(folded.subtracting(gpu), fold)
         let base = try paths(fastVocoder: false, foldedGenerator: false)
+        XCTAssertTrue(base.isDisjoint(with: fold))
         XCTAssertEqual(
-            all.subtracting(base),
+            gpu.subtracting(base),
             [
                 "fast/KokoroSourceGenerator.mlpackage/Manifest.json", "fast/native-source.json",
                 "decoder/KokoroDecoderPre_120.mlpackage/Manifest.json",
+                "decoder/KokoroDecoderPre_160.mlpackage/Manifest.json",
+                "decoder/KokoroDecoderPre_200.mlpackage/Manifest.json",
+            ])
+        XCTAssertTrue(base.contains("fast/KokoroAlbert_128.mlpackage/Manifest.json"))
+        // The English manifest must pin the new packages; the Japanese one is complete with the shared five.
+        let (incomplete, _) = try makeManifest(language: "en", packages: shared)
+        XCTAssertThrowsError(try KokoroAneV3Assets.selectedFiles(incomplete, fastVocoder: false))
+        let (japanese, _) = try makeManifest(language: "ja", packages: shared)
+        XCTAssertEqual(
+            Set(try KokoroAneV3Assets.selectedFiles(japanese, fastVocoder: false, foldedGenerator: true).map(\.path)),
+            [
+                "fast/KokoroAlbert_32.mlpackage/Manifest.json", "fast/KokoroAlbert_64.mlpackage/Manifest.json",
+                "fast/native-source.json", "vocab.json", "decoder/KokoroDecoderPre_120.mlpackage/Manifest.json",
                 "decoder/KokoroDecoderPre_200.mlpackage/Manifest.json",
             ])
     }
 
-    /// The GPU route keeps the SourceGenerator whatever is on disk; the folded route needs a
-    /// Metal-free tail and at least one package.
-    func testFoldedRouteNeedsAMetalFreeTailAndPackages() throws {
+    /// The GPU route keeps the SourceGenerator whatever is on disk; the folded route needs a Metal-free
+    /// tail and a fold directory, which `KokoroAneV3Assets.ensure` fills for the English assets. Whether
+    /// the packages then load is the pipeline's business, so an empty directory still selects the route.
+    func testFoldedRouteNeedsAMetalFreeTailAndADirectory() throws {
         let empty = FileManager.default.temporaryDirectory.appendingPathComponent(
             "kokoro-fold-\(UUID().uuidString)", isDirectory: true)
         try FileManager.default.createDirectory(at: empty, withIntermediateDirectories: true)
@@ -230,25 +266,26 @@ final class KokoroAneV3FoldedGeneratorTests: XCTestCase {
         XCTAssertEqual(Fold.buckets(in: empty), [])
         XCTAssertEqual(Fold.buckets(in: empty.appendingPathComponent("missing")), [])
         XCTAssertFalse(KokoroAneV3Pipeline.usesFoldedGenerator(.aneTailCpu, foldDirectory: nil))
-        XCTAssertFalse(KokoroAneV3Pipeline.usesFoldedGenerator(.aneTailCpu, foldDirectory: empty))
+        XCTAssertTrue(KokoroAneV3Pipeline.usesFoldedGenerator(.aneTailCpu, foldDirectory: empty))
+        XCTAssertFalse(KokoroAneV3Pipeline.usesFoldedGenerator(.aneTailGpu, foldDirectory: empty))
+        var cpuStages = KokoroAneComputeUnits.aneTailCpu
+        cpuStages.postAlbert = .cpuOnly
+        XCTAssertTrue(KokoroAneV3Pipeline.usesFoldedGenerator(cpuStages, foldDirectory: empty))
         let root = URL(fileURLWithPath: "/models/en", isDirectory: true)
         XCTAssertNil(Fold.directory(v3Root: root, enabled: false))
         // The packages hold the v1.0 generator; Mandarin runs v1.1-zh.
         XCTAssertNil(Fold.directory(v3Root: root, variant: .mandarin))
+        let overridden = ProcessInfo.processInfo.environment[Fold.directoryEnvironmentKey] != nil
         if Fold.isEnabledByEnvironment {
-            for variant in [KokoroAneVariant.english, .japanese, .spanish, .french] {
+            for variant in [KokoroAneVariant.english, .spanish, .french] {
                 XCTAssertNotNil(Fold.directory(v3Root: root, variant: variant), variant.rawValue)
             }
+            // Only the English manifest pins the packages; Japanese gets them from the override alone.
+            XCTAssertEqual(Fold.directory(v3Root: root, variant: .japanese) != nil, overridden)
         }
-        if ProcessInfo.processInfo.environment[Fold.directoryEnvironmentKey] == nil, Fold.isEnabledByEnvironment {
+        if !overridden, Fold.isEnabledByEnvironment {
             XCTAssertEqual(Fold.directory(v3Root: root)?.path, "/models/en/fold")
         }
-        guard let packages = Self.packagesDirectory, !Fold.buckets(in: packages).isEmpty else { return }
-        XCTAssertTrue(KokoroAneV3Pipeline.usesFoldedGenerator(.aneTailCpu, foldDirectory: packages))
-        XCTAssertFalse(KokoroAneV3Pipeline.usesFoldedGenerator(.aneTailGpu, foldDirectory: packages))
-        var cpuStages = KokoroAneComputeUnits.aneTailCpu
-        cpuStages.postAlbert = .cpuOnly
-        XCTAssertTrue(KokoroAneV3Pipeline.usesFoldedGenerator(cpuStages, foldDirectory: packages))
     }
 
     /// The gate takes a package only when at least 95% of its placed ops prefer the Neural Engine.
@@ -553,9 +590,11 @@ final class KokoroAneV3FoldedGeneratorTests: XCTestCase {
             ProcessInfo.processInfo.environment["FLUIDAUDIO_RUN_KOKORO_V3"] == "1",
             "Explicitly enable the bounded real-model integration check")
         let directory = ProcessInfo.processInfo.environment["KOKORO_V3_TEST_CACHE"].map { URL(fileURLWithPath: $0) }
-        let root = try KokoroAneV3Assets.cacheDirectory(variant: .english, directory: directory)
+        // The pinned packages come with the folded route's download.
+        let root = try await KokoroAneV3Assets.ensure(
+            variant: .english, directory: directory, fastVocoder: false, foldedGenerator: true)
         let packages = try XCTUnwrap(Fold.directory(v3Root: root), "folded generator disabled by the environment")
-        try XCTSkipIf(Fold.buckets(in: packages).isEmpty, "No fold packages in \(packages.path)")
+        XCTAssertEqual(Fold.buckets(in: packages), [120, 160, 200], "the pinned fold packages in \(packages.path)")
         let folded = KokoroAneManager(directory: directory, computeUnits: .aneTailCpu, version: .v3)
         let base = KokoroAneManager(
             directory: directory, computeUnits: .aneTailCpu, version: .v3, foldedGenerator: false)
@@ -600,8 +639,10 @@ final class KokoroAneV3FoldedGeneratorTests: XCTestCase {
         let decoders = root.appendingPathComponent("decoder", isDirectory: true)
         try XCTSkipUnless(
             Fold.buckets(in: packages).contains(160)
-                && KokoroAneV3Assets.isCompiledBundle(
-                    at: decoders.appendingPathComponent("KokoroDecoderPre_160.mlmodelc")),
+                && (KokoroAneV3Assets.isCompiledBundle(
+                    at: decoders.appendingPathComponent("KokoroDecoderPre_160.mlmodelc"))
+                    || FileManager.default.fileExists(
+                        atPath: decoders.appendingPathComponent("KokoroDecoderPre_160.mlpackage").path)),
             "No 160 fold package and decoder in \(root.path)")
         // Real token ids from the English frontend, and the voice row that goes with them.
         let manager = KokoroAneManager(directory: directory, computeUnits: .aneTailCpu, version: .v3)

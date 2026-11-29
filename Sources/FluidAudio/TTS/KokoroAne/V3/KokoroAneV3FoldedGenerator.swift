@@ -44,7 +44,9 @@ struct KokoroAneV3FoldedGenerator: Sendable {
     /// `FLUIDAUDIO_KOKORO_FOLDED_GENERATOR=0` (or `false` / `off`) keeps the folded generator off
     /// process-wide, in addition to the `foldedGenerator:` flag on `KokoroAneModelStore`.
     static let enabledEnvironmentKey = "FLUIDAUDIO_KOKORO_FOLDED_GENERATOR"
-    /// Overrides the directory the compiled packages are looked up in (default `<v3 root>/fold`).
+    /// Debugging escape hatch: the directory the packages are loaded from instead of `<v3 root>/fold`,
+    /// where `KokoroAneV3Assets.ensure` puts the pinned ones (which it still fetches and verifies). The
+    /// packages there are loaded without a hash check, source or compiled.
     static let directoryEnvironmentKey = "FLUIDAUDIO_KOKORO_FOLD_DIR"
     /// `FLUIDAUDIO_KOKORO_FOLD_PLACEMENT_LOG=1` logs each package's per-device op counts at load.
     static let placementLogEnvironmentKey = "FLUIDAUDIO_KOKORO_FOLD_PLACEMENT_LOG"
@@ -329,23 +331,26 @@ struct KokoroAneV3FoldedGenerator: Sendable {
         return !["0", "false", "off", "no"].contains(raw.trimmingCharacters(in: .whitespaces).lowercased())
     }
 
-    /// Directory the compiled packages are looked up in: ``directoryEnvironmentKey`` when set,
-    /// otherwise `<v3 root>/fold`. `nil` when the folded generator is off (`enabled` false or the
-    /// environment opt-out), and for Mandarin: the packages hold the Kokoro-82M v1.0 generator,
-    /// which English, Spanish, French and Japanese share, while Mandarin runs v1.1-zh.
-    // TODO(kokoro-ane-fold): publish `fold/KokoroGeneratorFold_{120,160,200}` to
-    // FluidInference/kokoro-82m-coreml and add them to the pinned v3 manifest (schema bump +
-    // hashes) so `KokoroAneV3Assets.ensure` fetches and verifies them like the decoder buckets.
-    // Until then the packages are loaded from this directory without a hash check.
+    /// Directory the packages are loaded from: ``directoryEnvironmentKey`` when set, otherwise
+    /// `<v3 root>/fold`, which `KokoroAneV3Assets.ensure` fills from the pinned English manifest
+    /// (`KokoroAneV3Assets.foldPackages`; Spanish and French share those assets). `nil` when the folded
+    /// generator is off (`enabled` false or the environment opt-out) and for the variants whose manifest
+    /// pins no packages: Mandarin runs v1.1-zh, not the Kokoro-82M v1.0 generator the packages hold, and
+    /// the Japanese manifest predates them, so Japanese runs the base chain unless the override names
+    /// a directory.
     static func directory(v3Root: URL, variant: KokoroAneVariant = .english, enabled: Bool = true) -> URL? {
-        guard enabled, isEnabledByEnvironment, KokoroAneV3Assets.assetVariant(variant) != .mandarin else { return nil }
+        let assets = KokoroAneV3Assets.assetVariant(variant)
+        guard enabled, isEnabledByEnvironment, assets != .mandarin else { return nil }
         if let override = ProcessInfo.processInfo.environment[directoryEnvironmentKey], !override.isEmpty {
             return URL(fileURLWithPath: override, isDirectory: true)
         }
+        guard assets == .english else { return nil }
         return v3Root.appendingPathComponent("fold", isDirectory: true)
     }
 
     /// Buckets whose package (`KokoroGeneratorFold_<bucket>.mlmodelc` or `.mlpackage`) is in `directory`.
+    /// A source package is compiled on first load like the `fast/` and `decoder/` stages
+    /// (`KokoroAneV3Pipeline.loadModel`), and the compiled bundle is loaded from then on.
     static func buckets(in directory: URL) -> [Int] {
         guard
             let names = try? FileManager.default.contentsOfDirectory(at: directory, includingPropertiesForKeys: nil)
