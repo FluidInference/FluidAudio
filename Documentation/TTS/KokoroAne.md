@@ -18,7 +18,8 @@ fails before downloading.
 
 | Stage | `.aneTailGpu` (default on OS 26 and earlier) | `.aneTailCpu` (default on OS 27+) |
 | --- | --- | --- |
-| Albert, PostAlbert, Prosody | `.cpuAndNeuralEngine` | `.cpuAndNeuralEngine` |
+| Albert, Prosody | `.cpuAndNeuralEngine` | `.cpuAndNeuralEngine` |
+| PostAlbert | `.cpuOnly` | `.cpuOnly` |
 | Alignment | native Swift copy | native Swift copy |
 | Masked decoder, native source/STFT, fast generator | ANE / Accelerate / `.cpuAndGPU` | not downloaded or loaded |
 | Vocoder | `.cpuAndNeuralEngine`, above 200 frames | `.cpuAndNeuralEngine`, every length |
@@ -131,13 +132,16 @@ V3 takes any `KokoroAneComputeUnits` except Prosody on the GPU (`.cpuAndGPU` or
 [Benchmarks](Benchmarks.md)). Its base stages follow the routing per stage; the
 static Albert and decoder buckets always run on the ANE, and the fast vocoder runs
 only when `tail` is `.cpuAndGPU`. That lets an app move a single
-stage off a failing compute path, for example PostAlbert (#1155):
+stage off a failing compute path:
 
 ```swift
 var units = KokoroAneComputeUnits.default
-units.postAlbert = .cpuOnly
+units.prosody = .cpuOnly
 let manager = KokoroAneManager(computeUnits: units, version: .v3)
 ```
+
+PostAlbert is `.cpuOnly` in every shipped routing. Under `.cpuAndNeuralEngine` its
+second and later calls at 48 tokens, the graph's default shape, fail (#1155, #1200).
 
 V3 does not run the `KokoroAlignment` graph, so it ignores `alignment`. The graph only
 repeats each token's `d` and `t_en` columns over its predicted frames, and
@@ -163,7 +167,8 @@ confirmed workaround. Physical-device validation remains outstanding for this op
 ## Legacy seven-stage runtime
 
 Splits Kokoro 82M into seven Core ML stages. The legacy default requests
-CPU+ANE for Albert, PostAlbert, Alignment, Prosody and Vocoder. Noise/Tail request
+CPU+ANE for Albert, Alignment, Prosody and Vocoder, and CPU-only for PostAlbert
+(#1200). Noise/Tail request
 CPU+GPU on older OS versions and CPU-only on OS 27+. Core ML decides placement;
 these policies do not imply that every eligible stage runs on ANE. See the
 [historical benchmark results](Benchmarks.md#historical-corpus-benchmark-setup).
@@ -426,7 +431,7 @@ Japanese:  text → MeCab (unidic-lite) → Cutlet rules → Kokoro IPA → voca
 | Stage        | Input               | Output                       | Compute units            |
 |--------------|---------------------|------------------------------|--------------------------|
 | Albert       | input_ids           | albert hidden states         | `cpuAndNeuralEngine`     |
-| PostAlbert   | albert + style_s    | duration + d_en              | `cpuAndNeuralEngine`     |
+| PostAlbert   | albert + style_s    | duration + d_en              | `cpuOnly`                |
 | Alignment    | duration            | en (T_a frames)              | `cpuAndNeuralEngine`     |
 | Prosody      | en + style_s        | F0, N (fp16)                 | `all`                    |
 | Noise        | F0, N + style_timbre| har, noise (fp32)            | `all`                    |

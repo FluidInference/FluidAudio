@@ -30,7 +30,8 @@ public struct KokoroAneComputeUnits: Sendable, Equatable {
 
     public init(
         albert: MLComputeUnits = .cpuAndNeuralEngine,
-        postAlbert: MLComputeUnits = .cpuAndNeuralEngine,
+        // `.cpuOnly`, like the shipped presets: see the PostAlbert note on `aneTailGpu`.
+        postAlbert: MLComputeUnits = .cpuOnly,
         alignment: MLComputeUnits = .cpuAndNeuralEngine,
         prosody: MLComputeUnits = .cpuAndNeuralEngine,
         // Noise defaults to GPU: the stage is all-fp32 (its sin(cumsum)
@@ -111,8 +112,8 @@ public struct KokoroAneComputeUnits: Sendable, Equatable {
     /// PostAlbert is `.cpuOnly` in both presets. Under `.cpuAndNeuralEngine`
     /// the compute plan already puts 100% of it on the CPU (#1135), but as a
     /// CPU fallback inside an ANE program, and that path fails on the second
-    /// and later calls at 48 tokens ("Tile: Shape deduction failed as
-    /// reps[0]=<garbage>", or a workspace allocation of hundreds of GB):
+    /// and later calls at 48 tokens (`Tile: Shape deduction failed as
+    /// reps[0]=<garbage>`, or a workspace allocation of hundreds of GB):
     /// #1155 and #1200 on iOS 27.2, and reproduced on an M2 Pro / macOS
     /// 26.3 (first call fine, every later one fails). 48 is the graph's
     /// default flexible shape (`input_ids [1, 48]`), the same trigger as the
