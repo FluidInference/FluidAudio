@@ -82,6 +82,8 @@ public struct KokoroAneComputeUnits: Sendable, Equatable {
     /// Force every stage onto `.cpuAndNeuralEngine`. Stages that hit
     /// ANE-incompatible ops will fall back to CPU silently — included
     /// for the benchmark sweep (efficiency vs. latency comparison).
+    /// PostAlbert included: on some devices its second and later 48-token
+    /// calls fail there (#1200), which the shipped routings avoid with `.cpuOnly`.
     public static let allAne = KokoroAneComputeUnits(
         albert: .cpuAndNeuralEngine, postAlbert: .cpuAndNeuralEngine,
         alignment: .cpuAndNeuralEngine, prosody: .cpuAndNeuralEngine,

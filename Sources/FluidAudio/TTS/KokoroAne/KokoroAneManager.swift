@@ -83,13 +83,17 @@ public actor KokoroAneManager {
 
     // MARK: - Lifecycle
 
-    /// Download (if missing), load the selected runtime + vocab + default voice
-    /// pack. Optionally pre-warm additional voice packs.
+    /// Download (if missing), load the selected runtime + vocab + this manager's
+    /// default voice pack. Optionally pre-warm additional voice packs.
     public func initialize(preloadVoices: Set<String>? = nil) async throws {
         if let advisory = Self.osAdvisory(for: ProcessInfo.processInfo.operatingSystemVersion) {
             logger.warning(advisory)
         }
         try await store.loadIfNeeded()
+        // The store loads the variant's default voice. Load the one this manager speaks
+        // with too, so an unknown name fails here with the variant's voice list instead
+        // of on the first synthesis.
+        _ = try await store.voicePack(defaultVoice)
         // English G2P CoreML assets live in the kokoro repo under
         // `<models root>/kokoro/`. The Mandarin variant routes through the
         // in-process MandarinG2P pipeline (loaded by store.loadIfNeeded())

@@ -64,7 +64,7 @@ by **measured precision**, not preference.
 | Model | Compute Units | Why |
 |-------|---------------|-----|
 | Parakeet TDT (ASR) | `.cpuAndNeuralEngine` | TDT blank-skipping is FP32-tolerant; ANE wins on throughput |
-| KokoroAne (7-stage split) | Per-stage tuning | Albert/Alignment/Vocoder on ANE; Prosody/Noise/Tail on `.all` |
+| KokoroAne (7-stage split) | Per-stage, OS-dependent | Albert/Prosody/Vocoder on `.cpuAndNeuralEngine`; PostAlbert `.cpuOnly` and Alignment in Swift (48-token BNNS bug, #1172/#1200); Noise/Tail on GPU through OS 26, CPU from OS 27 (MPSGraph aborts, #843) |
 | PocketTTS (4 models) | `.cpuAndGPU` (forced) | Mimi decoder's streaming state feedback loop is FP16-sensitive; ANE introduces audible artifacts |
 | StyleTTS2 | `.cpuAndNeuralEngine` | 8-stage CoreML graph; ANE-resident for the heavy encoders |
 | VAD (Silero) | `.cpuAndNeuralEngine` (default) | LSTM is small; ANE eliminates GPU contention |

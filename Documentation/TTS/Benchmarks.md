@@ -15,6 +15,8 @@ Albert / PostAlbert / Alignment / Prosody / masked decoder request
 `.cpuAndNeuralEngine`; the generator requests `.cpuAndGPU`; native source/STFT
 runs on CPU through Accelerate. The long-input fallback requests CPU+ANE for
 Vocoder and CPU+GPU for Noise/Tail. Core ML chooses placement within each policy.
+These runs predate v0.18.5, which moved PostAlbert to `.cpuOnly` (#1205) and
+Alignment to a Swift copy (#1198).
 
 | Policy applied to every Core ML model | English | Japanese | Mandarin |
 | --- | ---: | ---: | ---: |

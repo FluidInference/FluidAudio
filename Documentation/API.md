@@ -346,43 +346,49 @@ NVIDIA Nemotron streaming ASR with encoder cache for low-latency processing.
 ## Text-to-Speech (TTS)
 
 ### KokoroAneManager
-ANE-resident Kokoro 82M — splits the graph into 7 CoreML stages so the
-ANE-friendly layers stay resident on the Neural Engine. **3-11× RTFx** on
-Apple Silicon. See [KokoroAne](TTS/KokoroAne.md) for the full pipeline.
+Kokoro 82M on Core ML, as a seven-stage chain (`.legacy`, the default) or the
+static-bucket pipeline (`.v3`, macOS 15 / iOS 18+). See
+[KokoroAne](TTS/KokoroAne.md) for the pipeline, routing and known OS issues.
 
-**Key Methods:**
-- `init(defaultVoice:directory:computeUnits:modelStore:)`
-  - Defaults: `defaultVoice = "af_heart"`, `computeUnits = .default`
-    (per-stage assignment matching the laishere upstream)
+**Init:** `KokoroAneManager(variant:defaultVoice:directory:computeUnits:modelStore:version:vocoderPrecision:)`
+- `variant`: `.english` (default), `.mandarin`, `.japanese`, `.spanish`, `.french`
+- `defaultVoice`: defaults to the variant's (`af_heart`, `zf_001`, `jf_alpha`,
+  `ef_dora`, `ff_siwis`); other Kokoro-82M v1.0 voices download on first use
+- `directory`: optional root for the model cache and the text-frontend assets
+- `computeUnits`: `KokoroAneComputeUnits` (per-stage `MLComputeUnits`). `.default`
+  depends on the OS: `.aneTailGpu` on OS 26 and earlier, `.aneTailCpu` (no Metal)
+  on OS 27+. Also `.cpuOnly`, `.cpuAndGpu`, and `.allAne` for benchmarks (its
+  PostAlbert routing can fail at 48 tokens, #1200)
+- `version`: `.legacy` (default) or `.v3`
+- `vocoderPrecision`: `.float16` (default) or `.float32` for robotic onsets on
+  SME chips (#1135); legacy only
+- `modelStore`: share one loaded `KokoroAneModelStore` between managers
+
+**Methods:**
 - `initialize(preloadVoices:) async throws`
-  - Download (if missing) and load all 7 `.mlmodelc` bundles + `vocab.json`
-    + `af_heart.bin`
+  - Download (if missing) and load the runtime, the vocab and this manager's
+    default voice, so an unknown voice fails here rather than on the first
+    synthesis. Optionally pre-warm more voices
 - `synthesize(text:voice:speed:) async throws -> Data`
   - One-shot text → 24 kHz mono 16-bit PCM WAV
 - `synthesizeDetailed(text:voice:speed:) async throws -> KokoroAneSynthesisResult`
   - Returns samples + per-stage timings, plus `normalizedText` / `phonemes`
     (the frontend output actually spoken) and `inputIds` / `predictedDurations`
     for word-level timing
-- `synthesizeFromPhonemes(_:voice:speed:) async throws -> Data`
-  - Bypass G2P; feed an already-IPA phoneme string directly
-- `synthesizeFromPhonemesDetailed(_:voice:speed:) async throws -> KokoroAneSynthesisResult`
-- `setDefaultVoice(_:)` — override default voice for subsequent calls
-- `isAvailable() async -> Bool`
-- `cleanup() async` — drop loaded mlmodelcs + voice packs
-
-**Configuration:**
-- `defaultVoice`: voice id (default `"af_heart"` — only voice currently shipped)
-- `directory`: optional cache directory override
-- `computeUnits`: `KokoroAneComputeUnits` (per-stage `MLComputeUnits`)
-  - `.default` — Albert/PostAlbert/Alignment/Vocoder on `cpuAndNeuralEngine`,
-    Prosody/Noise/Tail on `.all`
-  - `.cpuAndGpu` — skip ANE entirely (debug baseline)
-- `speed`: speech rate multiplier (default `1.0`)
+- `synthesizeFromPhonemes(_:voice:speed:)` / `synthesizeFromPhonemesDetailed(_:voice:speed:)`
+  - Bypass G2P with a phoneme string in the variant's vocab
+- `phonemes(for:) async throws -> String` — the phoneme string `synthesize` would use
+- `englishPhonemes(for:) async throws -> String` — English text as phonemes in
+  this variant's vocab, for mixing English into Mandarin or Japanese input;
+  `prepareEnglishFrontend()` fetches its assets up front
+- `setEnglishCustomLexicon(_:)` / `setMandarinCustomLexicon(_:)` — pronunciation overrides
+- `setPunctuationPauses(_:)` — fixed pause lengths per punctuation mark
+- `setDefaultVoice(_:)`, `isAvailable() async -> Bool`, `cleanup() async`
 
 **Limits:**
-- ≤ 510 IPA phonemes per call (no built-in chunker)
-- Single voice (`af_heart`)
-- No SSML / custom lexicon / markdown overrides
+- Each pass takes up to 510 phonemes and 2,000 acoustic frames (50 s); longer
+  text is split into passes automatically
+- No SSML
 
 **Usage:**
 ```swift
