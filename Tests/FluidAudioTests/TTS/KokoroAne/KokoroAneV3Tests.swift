@@ -278,10 +278,11 @@ final class KokoroAneV3Tests: XCTestCase {
         let japanese = KokoroAneManager(
             variant: .japanese, directory: directory, computeUnits: Self.routing, version: .v3)
         let ja = "koɲɲiʨiβa, sekai."
-        try check(try await japanese.synthesizeFromPhonemesDetailed(ja), fast: true)
-        try check(try await japanese.synthesizeFromPhonemesDetailed(ja, voice: "jm_kumo"), fast: true)
+        try check(try await japanese.synthesizeFromPhonemesDetailed(ja), fast: true, variant: .japanese)
+        try check(
+            try await japanese.synthesizeFromPhonemesDetailed(ja, voice: "jm_kumo"), fast: true, variant: .japanese)
         let japaneseText = try await japanese.synthesizeDetailed(text: "こんにちは、世界。")
-        try check(japaneseText, fast: true)
+        try check(japaneseText, fast: true, variant: .japanese)
         XCTAssertFalse(japaneseText.phonemes.isEmpty)
         XCTAssertEqual(japaneseText.normalizedText, "こんにちは、世界。")
         await japanese.cleanup()
@@ -289,18 +290,19 @@ final class KokoroAneV3Tests: XCTestCase {
         let mandarin = KokoroAneManager(
             variant: .mandarin, directory: directory, computeUnits: Self.routing, version: .v3)
         let zh = "ㄋㄧ2ㄏㄠ3/ㄕ十4ㄐㄝ4."
-        try check(try await mandarin.synthesizeFromPhonemesDetailed(zh), fast: true)
-        try check(try await mandarin.synthesizeFromPhonemesDetailed(zh, voice: "zm_010"), fast: true)
+        try check(try await mandarin.synthesizeFromPhonemesDetailed(zh), fast: true, variant: .mandarin)
+        try check(
+            try await mandarin.synthesizeFromPhonemesDetailed(zh, voice: "zm_010"), fast: true, variant: .mandarin)
         // Exercise the published Mandarin Noise_v2 compiled fallback too.
         try check(
             try await mandarin.synthesizeFromPhonemesDetailed(
                 Array(repeating: zh, count: 4).joined(separator: " "), speed: 0.7),
-            fast: false)
-        try check(try await mandarin.synthesizeDetailed(text: "你好世界。"), fast: true)
+            fast: false, variant: .mandarin)
+        try check(try await mandarin.synthesizeDetailed(text: "你好世界。"), fast: true, variant: .mandarin)
         // A punctuation pause rewrites the 、 cluster (`,` + ` `) and silences it.
         await mandarin.setPunctuationPauses(["、": .milliseconds(400)])
         let paused = try await mandarin.synthesizeDetailed(text: "你好、世界。")
-        try check(paused, fast: true)
+        try check(paused, fast: true, variant: .mandarin)
         let comma = try XCTUnwrap(paused.inputIds.firstIndex(of: 3))
         XCTAssertEqual(paused.predictedDurations[comma] + paused.predictedDurations[comma + 1], 16)
         let start = (Int(paused.predictedDurations[..<comma].reduce(0, +)) + 1) * 600
@@ -315,9 +317,9 @@ final class KokoroAneV3Tests: XCTestCase {
             let manager = KokoroAneManager(
                 variant: variant, directory: directory, computeUnits: Self.routing, version: .v3)
             let result = try await manager.synthesizeDetailed(text: text)
-            try check(result, fast: true)
+            try check(result, fast: true, variant: variant)
             XCTAssertFalse(result.phonemes.isEmpty)
-            try check(try await manager.synthesizeDetailed(text: text, voice: voice), fast: true)
+            try check(try await manager.synthesizeDetailed(text: text, voice: voice), fast: true, variant: variant)
             await manager.cleanup()
         }
     }
@@ -333,7 +335,9 @@ final class KokoroAneV3Tests: XCTestCase {
             "Needs the GPU route, which aborts on some macOS 27.0.1 Macs (#1103)")
         let directory = ProcessInfo.processInfo.environment["KOKORO_V3_TEST_CACHE"].map { URL(fileURLWithPath: $0) }
         let fast = KokoroAneManager(directory: directory, computeUnits: .aneTailGpu, version: .v3)
-        let base = KokoroAneManager(directory: directory, computeUnits: .aneTailCpu, version: .v3)
+        // The base chain, not the folded ANE generator the Metal-free route runs when its packages are present.
+        let base = KokoroAneManager(
+            directory: directory, computeUnits: .aneTailCpu, version: .v3, foldedGenerator: false)
         let text = "The river was quiet that morning, and nobody spoke until the boats came in."
         let fastResult = try await fast.synthesizeDetailed(text: text)
         let baseResult = try await base.synthesizeDetailed(text: text)
@@ -367,10 +371,25 @@ final class KokoroAneV3Tests: XCTestCase {
         return units
     }
 
+    /// The Metal-free route runs the folded ANE generator when its packages are present
+    /// (`FLUIDAUDIO_KOKORO_FOLD_DIR` or `<v3 root>/fold`, English assets), else the base chain.
+    private static func foldedGeneratorAvailable(_ variant: KokoroAneVariant) -> Bool {
+        let directory = ProcessInfo.processInfo.environment["KOKORO_V3_TEST_CACHE"].map { URL(fileURLWithPath: $0) }
+        guard let root = try? KokoroAneV3Assets.cacheDirectory(variant: variant, directory: directory) else {
+            return false
+        }
+        return KokoroAneV3Pipeline.usesFoldedGenerator(
+            routing, foldDirectory: KokoroAneV3FoldedGenerator.directory(v3Root: root, variant: variant))
+    }
+
     /// `fast`: the request fits a decoder bucket. The fast vocoder runs only
-    /// when the routing also allows it.
-    private func check(_ result: KokoroAneSynthesisResult, fast: Bool) throws {
-        let fast = fast && KokoroAneV3Pipeline.usesFastVocoder(Self.routing)
+    /// when the routing also allows it: the GPU SourceGenerator, or the folded
+    /// ANE generator on a Metal-free routing with its packages present.
+    private func check(
+        _ result: KokoroAneSynthesisResult, fast: Bool, variant: KokoroAneVariant = .english
+    ) throws {
+        let fast =
+            fast && (KokoroAneV3Pipeline.usesFastVocoder(Self.routing) || Self.foldedGeneratorAvailable(variant))
         XCTAssertEqual(result.inputIds.count, result.encoderTokens)
         XCTAssertEqual(result.predictedDurations.count, result.inputIds.count)
         XCTAssertEqual(result.predictedDurations.reduce(0) { $0 + Int($1) }, result.acousticFrames)

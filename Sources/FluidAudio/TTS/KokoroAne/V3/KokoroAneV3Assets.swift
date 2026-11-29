@@ -166,13 +166,30 @@ enum KokoroAneV3Assets {
 
     /// Assets only the fast vocoder uses: the masked decoder buckets, the
     /// SourceGenerator package and its native-source parameters. A Metal-free
-    /// routing never loads them (#1103), so it neither fetches nor re-hashes them.
+    /// routing without the folded generator never loads them (#1103), so it
+    /// neither fetches nor re-hashes them.
     static func isFastVocoderFile(_ path: String) -> Bool {
-        path.hasPrefix("decoder/") || path.hasPrefix("fast/KokoroSourceGenerator.mlpackage/")
-            || path == "fast/native-source.json"
+        isDecoderFile(path) || isSourceGeneratorFile(path)
     }
 
-    static func selectedFiles(_ manifest: Manifest, fastVocoder: Bool) throws -> [File] {
+    /// The masked decoder buckets and the native-source parameters, which the
+    /// fast vocoder (GPU route) and the folded ANE generator (Metal-free route) share.
+    static func isDecoderFile(_ path: String) -> Bool {
+        path.hasPrefix("decoder/") || path == "fast/native-source.json"
+    }
+
+    /// The SourceGenerator package: the fast vocoder's dynamic-shape GPU generator,
+    /// which the folded generator replaces on a Metal-free routing.
+    static func isSourceGeneratorFile(_ path: String) -> Bool {
+        path.hasPrefix("fast/KokoroSourceGenerator.mlpackage/")
+    }
+
+    /// Manifest files a routing needs: `fastVocoder` (GPU route) takes everything,
+    /// `foldedGenerator` (Metal-free route with the fold packages) skips the
+    /// SourceGenerator, and the base chain takes neither the decoders nor it.
+    // TODO(kokoro-ane-fold): once `fold/KokoroGeneratorFold_{120,200}` are published and pinned in
+    // the v3 manifest, select them here for `foldedGenerator` so they are fetched and verified too.
+    static func selectedFiles(_ manifest: Manifest, fastVocoder: Bool, foldedGenerator: Bool = false) throws -> [File] {
         guard manifest.schemaVersion == 1 else { throw KokoroAneError.downloadFailed("Unsupported v3 manifest") }
         for file in manifest.files { try validatePath(file.path) }
         let selected = manifest.files.filter {
@@ -188,13 +205,15 @@ enum KokoroAneV3Assets {
             selected.contains(where: { $0.path == "fast/native-source.json" }),
             packages.allSatisfy({ name in selected.contains(where: { $0.path == name + ".mlpackage/Manifest.json" }) })
         else { throw KokoroAneError.downloadFailed("Incomplete v3 manifest") }
-        return fastVocoder ? selected : selected.filter { !isFastVocoderFile($0.path) }
+        if fastVocoder { return selected }
+        return selected.filter { foldedGenerator ? !isSourceGeneratorFile($0.path) : !isFastVocoderFile($0.path) }
     }
 
     /// `fp32Vocoder` adds the published `KokoroVocoder_v2` compiled bundle, from
     /// ``vocoderFloat32Revision``, to the base stages (``KokoroAneVocoderPrecision``).
     static func ensure(
-        variant: KokoroAneVariant, directory: URL?, fastVocoder: Bool, fp32Vocoder: Bool = false
+        variant: KokoroAneVariant, directory: URL?, fastVocoder: Bool, foldedGenerator: Bool = false,
+        fp32Vocoder: Bool = false
     ) async throws -> URL {
         let assets = assetVariant(variant)
         let root = try cacheDirectory(variant: variant, directory: directory)
@@ -220,7 +239,7 @@ enum KokoroAneV3Assets {
             manifest.base.directory == (assets == .mandarin ? "ANE-zh" : "ANE"),
             Set(manifest.base.models) == originalBaseModels
         else { throw KokoroAneError.downloadFailed("Unexpected v3 checkpoint dependencies") }
-        for file in try selectedFiles(manifest, fastVocoder: fastVocoder) {
+        for file in try selectedFiles(manifest, fastVocoder: fastVocoder, foldedGenerator: foldedGenerator) {
             try await ensureFile(
                 file.path, root: root,
                 fetch: { try await fetch("\(prefix(assets))/\(file.path)", revision: revision) },

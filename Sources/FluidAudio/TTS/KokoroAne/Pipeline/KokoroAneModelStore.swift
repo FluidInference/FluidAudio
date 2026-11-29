@@ -215,6 +215,7 @@ public actor KokoroAneModelStore {
     private let computeUnits: KokoroAneComputeUnits
     private let variant: KokoroAneVariant
     private let vocoderPrecision: KokoroAneVocoderPrecision
+    private let foldedGenerator: Bool
 
     /// `vocoderPrecision`: ``KokoroAneVocoderPrecision/automatic`` (the default) decides per pass when
     /// `computeUnits.vocoder` is `.cpuOnly` or `.cpuAndNeuralEngine`, where the flexible fp16 Vocoder runs
@@ -222,18 +223,26 @@ public actor KokoroAneModelStore {
     /// `KokoroVocoder` below ``KokoroAneVocoderPrecision/float32Frames`` acoustic frames, the fp32
     /// `KokoroVocoder_v2` from there on, loaded by the first such pass; the fp16 Vocoder on every pass
     /// of a GPU route. `.float16` and `.float32` force one bundle on every pass. Both runtimes.
+    ///
+    /// `foldedGenerator` (ANE-v3 only): on a Metal-free routing, run the masked decoder and the
+    /// all-ANE `KokoroGeneratorFold_<bucket>` packages instead of the base Noise/Vocoder/Tail
+    /// chain for requests up to 200 acoustic frames, when the packages are present under
+    /// `<v3 root>/fold/` or `FLUIDAUDIO_KOKORO_FOLD_DIR`. `false`, or
+    /// `FLUIDAUDIO_KOKORO_FOLDED_GENERATOR=0` in the environment, keeps the base chain.
     public init(
         directory: URL? = nil,
         computeUnits: KokoroAneComputeUnits = .default,
         variant: KokoroAneVariant = .english,
         version: KokoroAneVersion = .legacy,
-        vocoderPrecision: KokoroAneVocoderPrecision = .automatic
+        vocoderPrecision: KokoroAneVocoderPrecision = .automatic,
+        foldedGenerator: Bool = true
     ) {
         self.version = version
         self.directory = directory
         self.computeUnits = computeUnits
         self.variant = variant
         self.vocoderPrecision = vocoderPrecision
+        self.foldedGenerator = foldedGenerator
     }
 
     /// Bundle a stage loads with the chain: the Vocoder is `vocoderPrecision`'s preloaded bundle
@@ -277,9 +286,16 @@ public actor KokoroAneModelStore {
                 throw KokoroAneError.inputProcessingFailed(
                     "ANE-v3 cannot run Prosody on the GPU: its RNN aborts the process in MPSGraph")
             }
+            // The fold packages are local for now (see `KokoroAneV3FoldedGenerator.directory`),
+            // so the route is decided before the download and the decoders are fetched for it.
+            let foldDirectory = KokoroAneV3FoldedGenerator.directory(
+                v3Root: try KokoroAneV3Assets.cacheDirectory(variant: variant, directory: directory),
+                variant: variant, enabled: foldedGenerator)
+            let usesFolded = KokoroAneV3Pipeline.usesFoldedGenerator(computeUnits, foldDirectory: foldDirectory)
             let root = try await KokoroAneV3Assets.ensure(
                 variant: variant, directory: directory,
-                fastVocoder: KokoroAneV3Pipeline.usesFastVocoder(computeUnits), fp32Vocoder: fetchesFloat32)
+                fastVocoder: KokoroAneV3Pipeline.usesFastVocoder(computeUnits), foldedGenerator: usesFolded,
+                fp32Vocoder: fetchesFloat32)
             let loadedVocab = try KokoroAneVocab.load(from: root.appendingPathComponent("vocab.json"))
             let voiceURL = try await KokoroAneV3Assets.ensureVoice(variant.defaultVoice, variant: variant, root: root)
             let defaultPack = try KokoroAneVoicePack.load(from: voiceURL)
@@ -287,7 +303,13 @@ public actor KokoroAneModelStore {
                 baseDirectory: root.appendingPathComponent("base"),
                 fastDirectory: root.appendingPathComponent("fast"),
                 decoderDirectory: root.appendingPathComponent("decoder"),
+                foldDirectory: usesFolded ? foldDirectory : nil,
                 computeUnits: computeUnits, vocoderPrecision: vocoderPrecision)
+            if usesFolded, let foldDirectory {
+                logger.info(
+                    "ANE-v3 folded generator on: buckets "
+                        + "\(KokoroAneV3FoldedGenerator.buckets(in: foldDirectory)) from \(foldDirectory.path)")
+            }
             try Task.checkCancellation()
             v3Pipeline = pipeline
             vocab = loadedVocab
@@ -444,7 +466,10 @@ public actor KokoroAneModelStore {
         timings.tail = stages["Tail", default: 0]
         timings.nativeSource = stages["NativeSource", default: 0]
         timings.decoder = stages.filter { $0.key.hasPrefix("Decoder_") }.values.reduce(0, +)
-        timings.generator = stages["SourceGenerator", default: 0]
+        // Folded route: input folding, the ANE package and the host iSTFT tail together.
+        timings.generator =
+            stages["SourceGenerator", default: 0] + stages["FoldedInputs", default: 0]
+            + stages["FoldedGenerator", default: 0] + stages["FoldedTail", default: 0]
         return KokoroAneSynthesisResult(
             samples: result.samples, sampleRate: KokoroAneConstants.sampleRate,
             encoderTokens: inputIds.count, acousticFrames: result.acousticFrames, timings: timings,

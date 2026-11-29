@@ -69,6 +69,8 @@ public actor KokoroAneManager {
     /// ``KokoroAneVocoderPrecision/float32Frames`` acoustic frames or more runs the fp32 `KokoroVocoder_v2`,
     /// which fixes the robotic, quiet onsets of long passes on SME chips (#1135), and a shorter pass
     /// keeps the fp16 Vocoder's speed; `.float16` opts out, `.float32` forces fp32 on every pass and route.
+    /// `foldedGenerator: false` keeps v3's Metal-free routing on the base chain instead of the
+    /// all-ANE folded generator (see ``KokoroAneModelStore/init(directory:computeUnits:variant:version:vocoderPrecision:foldedGenerator:)``).
     public init(
         variant: KokoroAneVariant = .english,
         defaultVoice: String? = nil,
@@ -76,7 +78,8 @@ public actor KokoroAneManager {
         computeUnits: KokoroAneComputeUnits = .default,
         modelStore: KokoroAneModelStore? = nil,
         version: KokoroAneVersion = .legacy,
-        vocoderPrecision: KokoroAneVocoderPrecision = .automatic
+        vocoderPrecision: KokoroAneVocoderPrecision = .automatic,
+        foldedGenerator: Bool = true
     ) {
         self.variant = variant
         self.defaultVoice = defaultVoice ?? variant.defaultVoice
@@ -84,7 +87,7 @@ public actor KokoroAneManager {
             modelStore
             ?? KokoroAneModelStore(
                 directory: directory, computeUnits: computeUnits, variant: variant, version: version,
-                vocoderPrecision: vocoderPrecision)
+                vocoderPrecision: vocoderPrecision, foldedGenerator: foldedGenerator)
         self.store = store
         self.englishG2P = G2PModel.shared(directory: store.directory)
     }

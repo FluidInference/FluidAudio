@@ -15,7 +15,8 @@ public struct KokoroAneStageTimings: Sendable, Equatable {
     public var nativeSource: Double = 0
     /// ANE-v3 masked decoder time; zero on the original vocoder path.
     public var decoder: Double = 0
-    /// ANE-v3 fused generator/iSTFT time; zero on the original vocoder path.
+    /// ANE-v3 generator time: the fused GPU SourceGenerator, or the folded ANE generator with its
+    /// input folding and host iSTFT tail; zero on the original vocoder path.
     public var generator: Double = 0
 
     /// Sum of all stages, in milliseconds.
@@ -84,7 +85,8 @@ public struct KokoroAneSynthesisResult: Sendable {
     /// Per-stage timings.
     public let timings: KokoroAneStageTimings
 
-    /// True when every synthesized chunk used the ANE-v3 fast vocoder.
+    /// True when every synthesized chunk used the ANE-v3 fast vocoder: the masked decoder with the
+    /// GPU SourceGenerator, or, on a Metal-free routing, with the folded ANE generator.
     public let usedFastVocoder: Bool
 
     /// Convenience: audio duration in seconds.

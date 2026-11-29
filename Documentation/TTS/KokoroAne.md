@@ -5,8 +5,10 @@
 Available in **FluidAudio v0.17.6**. Opt in with `version: .v3`. Existing callers continue to use `.legacy`.
 ANE-v3 requires macOS 15 or iOS 18 and uses a hybrid pipeline: static
 Albert and masked decoder graphs on CPU/ANE, native Accelerate source/STFT
-processing, and a CPU/GPU generator adapted from
-[mattmireles/kokoro-coreml](https://github.com/mattmireles/kokoro-coreml).
+processing, and a generator adapted from
+[mattmireles/kokoro-coreml](https://github.com/mattmireles/kokoro-coreml): a
+CPU/GPU graph on the Metal route, an all-ANE folded graph on the Metal-free
+route (see [Folded ANE generator](#folded-ane-generator-metal-free-route)).
 Core ML chooses hardware within each requested compute-unit policy; this
 is not an ANE-only runtime. V3 accepts the default compute policy,
 `.aneTailGpu` or `.aneTailCpu`, and follows the same OS-dependent default as
@@ -21,16 +23,20 @@ frontends, as they share the English bundle in the legacy chain.
 | Albert, Prosody | `.cpuAndNeuralEngine` | `.cpuAndNeuralEngine` |
 | PostAlbert | `.cpuOnly` | `.cpuOnly` |
 | Alignment | native Swift copy | native Swift copy |
-| Masked decoder, native source/STFT, fast generator | ANE / Accelerate / `.cpuAndGPU` | not downloaded or loaded |
-| Vocoder (`KokoroVocoder`, fp16; `KokoroVocoder_v2`, fp32, from 640 frames by default on this route; see [Vocoder precision](#vocoder-precision)) | `.cpuAndNeuralEngine`, above 200 frames | `.cpuAndNeuralEngine`, every length |
-| Noise, Tail | `.cpuAndGPU`, above 200 frames | `.cpuOnly`, every length |
+| Masked decoder, native source/STFT | ANE / Accelerate, up to 200 frames | ANE / Accelerate, up to 200 frames with the folded generator packages; otherwise not downloaded or loaded |
+| Fast generator (`KokoroSourceGenerator`) | `.cpuAndGPU`, up to 200 frames | not downloaded or loaded |
+| Folded generator (`KokoroGeneratorFold_<bucket>`) + host iSTFT | not loaded | `.cpuAndNeuralEngine` + Accelerate, up to 200 frames when its packages are present |
+| Vocoder (`KokoroVocoder`, fp16; `KokoroVocoder_v2`, fp32, from 640 frames by default on this route; see [Vocoder precision](#vocoder-precision)) | `.cpuAndNeuralEngine`, above 200 frames | `.cpuAndNeuralEngine`, above 200 frames (every length without the fold packages) |
+| Noise, Tail | `.cpuAndGPU`, above 200 frames | `.cpuOnly`, above 200 frames (every length without the fold packages) |
 
 The fast generator is a dynamic-shape fp32 graph that only pays off on the
 GPU. On a macOS 27.0.1 Mac16,5, v3 aborted inside MPSGraph on its first
 synthesis while the legacy `.aneTailCpu` chain ran (#1103), so OS 27 keeps v3
 off Metal. Without Metal the fast generator would run on CPU at about 4× the
-cost of the base chain, so `.aneTailCpu` uses the Vocoder/Noise/Tail chain at
-every length. Warm model time on M5 Pro / macOS 27.0, English, `af_heart`:
+cost of the base chain, so `.aneTailCpu` used the Vocoder/Noise/Tail chain at
+every length; with the folded generator packages it runs the masked decoder
+and an all-ANE generator up to 200 frames instead (below). Warm model time on
+M5 Pro / macOS 27.0, English, `af_heart`, base chain on `.aneTailCpu`:
 
 | Audio | `.aneTailGpu` | `.aneTailCpu` | Fast generator forced to CPU |
 | --- | --- | --- | --- |
@@ -42,6 +48,71 @@ Twenty Harvard sentences round-trip through Parakeet at 0% WER on both
 routes. Both routes speak at the legacy chain's level, which matches the
 PyTorch reference: the fast generator used to be 1.5x louder (+3.5 dB, #1182). Pass `computeUnits: .aneTailGpu`
 to keep the GPU route on OS 27.
+
+### Folded ANE generator (Metal-free route)
+
+`KokoroGeneratorFold_120` and `KokoroGeneratorFold_200` are the iSTFTNet
+generator (the stage after `KokoroDecoderPre_<bucket>`) with its time axis
+folded into rows of at most 240 x_pre frames, so no tensor axis exceeds the
+Neural Engine's 16,384 limit and every op runs there (1641 / 1642 ops, none on
+the CPU or GPU). Rows ride the batch axis with a 10-frame halo of real
+neighbour data on each side, and two masks give the AdaIN layers the exact
+whole-utterance statistics and the unfolded run's zero padding. The graph stops
+at the `conv_post` logits; `KokoroAneV3FoldedGenerator` folds the inputs
+(`x_pre` rows, `har` rows, the space-to-depth `har_s2d` copy the stride-6 noise
+conv reads, the `sm`/`zm` masks), unfolds the logits and runs the exp / sin /
+inverse-STFT tail (n_fft 20, hop 5, periodic Hann, normalised like
+`KokoroTail_v2`, so no `generatorColaGain`) in Accelerate. Export, geometry and
+parity checks: model-lab `models/kokoro-ane-fold` (adapted from
+mattmireles/kokoro-coreml `scripts/probe_generator_ane_fold.py`, Apache-2.0).
+
+On a Metal-free routing (`tail` not `.cpuAndGPU`) with the packages present,
+requests up to 200 frames run Decoder + native source + folded generator and
+report `usedFastVocoder == true`; `timings.generator` holds the input folding,
+the ANE call and the host tail. The GPU route is unchanged. The packages are not
+published yet: they are loaded, without a hash check, from
+`<v3 root>/fold/KokoroGeneratorFold_<bucket>.mlmodelc` or the directory in
+`FLUIDAUDIO_KOKORO_FOLD_DIR` (a pinned manifest entry is the open TODO in
+`KokoroAneV3FoldedGenerator.directory`). When they are present the decoder
+buckets and `native-source.json` are downloaded on this route too. Mandarin
+never uses them (they hold the Kokoro-82M v1.0 generator; Mandarin runs
+v1.1-zh). Opt out per store or process-wide:
+
+```swift
+let base = KokoroAneManager(version: .v3, foldedGenerator: false)   // base chain on the Metal-free route
+```
+
+```bash
+FLUIDAUDIO_KOKORO_FOLDED_GENERATOR=0 swift run -c release fluidaudiocli tts ... --kokoro-version v3
+```
+
+Parity: on six captured sentences the packages score 45.0-45.5 dB SNR against
+fp32 PyTorch on the M5 Pro ANE (level within 0.01 dB), and the Swift tail
+reproduces the reference tail at 125 dB. Against the base chain on the same
+route the folded output correlates at 0.995-0.996 with the level within
+0.07 dB and the same sample count; Parakeet transcribes both verbatim. Warm
+model time (release build, median of 5, `.aneTailCpu`, `af_heart`, M5 Pro /
+macOS 27.0):
+
+| Text | Frames | Base chain | Folded generator |
+| --- | --- | --- | --- |
+| "Your next meeting is the design review at four." | 133 (3.33 s) | 98.9 ms (Noise 35.3, Vocoder 53.9, Tail 1.7) | 66.2 ms (decoder 2.6, source 2.2, fold inputs 0.6, generator 53.3, tail 0.4) |
+| "The river was quiet that morning, and nobody spoke until the boats came in." | 190 (4.75 s) | 165.2 ms (Noise 51.3, Vocoder 74.2, Tail 2.3) | 96.4 ms (decoder 2.6, source 3.2, fold inputs 0.6, generator 52.7, tail 0.6) |
+
+Both rows of the second sentence include 29 ms of dynamic Albert (above the
+64-token bucket). The 120 package runs in 31 ms and the 200 package in 53 ms;
+133 frames already need the 200 package. CLI peak footprint for one synthesis
+(`/usr/bin/time -l`) fell from 309 / 474 MB to 258 / 426 MB on the two
+sentences. The first load compiles the two packages for the ANE (about 10 s,
+once). Verified on M5 Pro / macOS 27.0 only: the packages use the native `sin`
+Snake; ANE generations without it (M1, M2, A14 per mattmireles) are untested
+and may need the `poly` export.
+
+The unit tests (`KokoroAneV3FoldedGeneratorTests`) cover the geometry, masks,
+space-to-depth, fold/unfold and tail; set `KOKORO_FOLD_FEEDS_DIR` to the
+model-lab `build/feeds` directory to compare them with the Python export and,
+with the packages present, run them on the ANE against the fp32 reference.
+`FLUIDAUDIO_RUN_KOKORO_V3=1` adds the folded-route-versus-base-chain check.
 
 Hybrid does not mean `.all`, and CPU+ANE still allows CPU fallback. Selected
 M5 Pro / macOS 27.0 runs on the `.aneTailGpu` route measured 49.45 / 35.85 / 53.97 ms median for the English /
@@ -116,14 +187,15 @@ Albert uses 32/64-token buckets, including boundary tokens, then the dynamic
 Albert model for longer requests. Decoder buckets cover 120/200 acoustic
 frames. Above 200 frames (five seconds of generated audio), synthesis uses
 the original vocoder and tail; on a Metal-free routing (the OS 27 default)
-every request does. The overall input limit remains 510 phonemes;
+every request does unless the folded generator packages are present. The
+overall input limit remains 510 phonemes;
 V3 also rejects requests exceeding 2,000 predicted acoustic frames.
 The text API keeps every pass inside those buckets by rendering a sentence or
 two at a time (next section); phoneme input is rendered as given.
 
 ```swift
 let result = try await english.synthesizeDetailed(text: "Hello world.")
-print(result.usedFastVocoder) // True only when every chunk used the fast vocoder (never on `.aneTailCpu`).
+print(result.usedFastVocoder) // True only when every chunk used the fast vocoder (on `.aneTailCpu` only with the folded generator).
 print(result.timings.nativeSource, result.timings.decoder, result.timings.generator)
 print(result.timings.totalMs) // Sum of timed stages, excluding downloads and text processing.
 ```
@@ -142,9 +214,9 @@ swift run -c release fluidaudiocli tts "こんにちは、世界。" \
 V3 takes any `KokoroAneComputeUnits` except Prosody on the GPU (`.cpuAndGPU` or
 `.all`), which it rejects because that RNN aborts the process in MPSGraph (see
 [Benchmarks](Benchmarks.md)). Its base stages follow the routing per stage; the
-static Albert and decoder buckets always run on the ANE, and the fast vocoder runs
-only when `tail` is `.cpuAndGPU`. That lets an app move a single
-stage off a failing compute path:
+static Albert and decoder buckets always run on the ANE, the fast vocoder runs
+only when `tail` is `.cpuAndGPU`, and the folded generator only when it is not.
+That lets an app move a single stage off a failing compute path:
 
 ```swift
 var units = KokoroAneComputeUnits.default

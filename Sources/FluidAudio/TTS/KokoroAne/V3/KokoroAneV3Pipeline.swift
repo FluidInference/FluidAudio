@@ -6,7 +6,8 @@ import Foundation
 /// Supply the selected language's pinned base assets,
 /// export-fast-pipeline assets, and the masked split-decoder assets separately.
 /// Uses original models for requests outside available static buckets, and for
-/// every request on a Metal-free routing (see ``usesFastVocoder(_:)``).
+/// every request on a Metal-free routing without the folded generator packages
+/// (see ``usesFastVocoder(_:)`` and ``usesFoldedGenerator(_:foldDirectory:)``).
 /// A pipeline serializes calls; create separate instances for independent streams.
 final class KokoroAneV3Pipeline {
     struct Result: Sendable {
@@ -14,6 +15,8 @@ final class KokoroAneV3Pipeline {
         let acousticFrames: Int
         let durationFrames: [Int32]
         let stageMilliseconds: [String: Double]
+        /// The request fit a decoder bucket and ran the masked decoder with the
+        /// SourceGenerator (GPU route) or the folded ANE generator (Metal-free route).
         let usedFastVocoder: Bool
         /// The precision the base Vocoder ran with; `nil` when a decoder bucket served the request.
         let vocoderPrecision: KokoroAneVocoderPrecision?
@@ -27,37 +30,29 @@ final class KokoroAneV3Pipeline {
     /// `models["Vocoder"]` is the preloaded bundle. Read and written under `lock`.
     private var vocoderFloat32: MLModel?
     private let albertBuckets: [Int]
-    /// Empty when the fast vocoder is off.
+    /// Empty when neither the fast vocoder nor the folded generator is on.
     private let decoderBuckets: [Int]
     private let source: KokoroAneV3NativeSource?
     /// Folder of the pinned base stages, for the on-demand fp32 Vocoder.
     private let baseDirectory: URL
+    /// Set on the Metal-free route when the fold packages are present.
+    private let foldedGenerator: KokoroAneV3FoldedGenerator?
     private let lock = NSLock()
     private typealias Arrays = KokoroAneV3Arrays
 
+    /// `foldDirectory`: where the `KokoroGeneratorFold_<bucket>` packages are looked up on a
+    /// Metal-free routing; `nil` keeps the base chain there (see ``usesFoldedGenerator(_:foldDirectory:)``).
     /// `vocoderPrecision` picks the base Vocoder bundle loaded here (``baseModelName(_:vocoderPrecision:)``)
     /// and, under `.automatic` on `computeUnits.vocoder`'s CPU path, the one each pass runs; the store logs
     /// the policy.
     init(
-        baseDirectory: URL, fastDirectory: URL, decoderDirectory: URL,
+        baseDirectory: URL, fastDirectory: URL, decoderDirectory: URL, foldDirectory: URL? = nil,
         computeUnits: KokoroAneComputeUnits, vocoderPrecision: KokoroAneVocoderPrecision = .automatic
     ) throws {
         self.baseDirectory = baseDirectory
         self.vocoderPrecision = vocoderPrecision
         vocoderUnits = computeUnits.vocoder
-        func buckets(_ directory: URL, _ prefix: String) throws -> [Int] {
-            let names = try FileManager.default.contentsOfDirectory(at: directory, includingPropertiesForKeys: nil)
-            return Array(
-                Set(
-                    names.compactMap { url -> Int? in
-                        guard ["mlpackage", "mlmodelc"].contains(url.pathExtension),
-                            url.lastPathComponent.hasPrefix(prefix)
-                        else { return nil }
-                        return Int(url.deletingPathExtension().lastPathComponent.dropFirst(prefix.count))
-                    })
-            ).sorted()
-        }
-        albertBuckets = try buckets(fastDirectory, "KokoroAlbert_")
+        albertBuckets = try Self.buckets(in: fastDirectory, prefix: "KokoroAlbert_")
         guard !albertBuckets.isEmpty else { throw KokoroAneV3Error.missingModel("Static buckets") }
         var loaded: [String: MLModel] = [:]
         // Base stages follow the caller's routing, so the OS 27 default
@@ -72,21 +67,34 @@ final class KokoroAneV3Pipeline {
             loaded["Albert_\(bucket)"] = try Self.openModel(
                 in: fastDirectory, name: "KokoroAlbert_\(bucket)", units: .cpuAndNeuralEngine)
         }
-        if Self.usesFastVocoder(computeUnits) {
+        let fast = Self.usesFastVocoder(computeUnits)
+        var buckets: [Int] = []
+        var folded: KokoroAneV3FoldedGenerator?
+        if fast {
+            buckets = try Self.buckets(in: decoderDirectory, prefix: "KokoroDecoderPre_")
+            guard !buckets.isEmpty else { throw KokoroAneV3Error.missingModel("Static buckets") }
+            loaded["SourceGenerator"] = try Self.openModel(
+                in: fastDirectory, name: "KokoroSourceGenerator", units: computeUnits.tail)
+        } else if let foldDirectory, Self.usesFoldedGenerator(computeUnits, foldDirectory: foldDirectory) {
+            // Only buckets with both a masked decoder and a fold package; the base chain covers the rest.
+            let foldBuckets = KokoroAneV3FoldedGenerator.buckets(in: foldDirectory)
+            buckets = try Self.buckets(in: decoderDirectory, prefix: "KokoroDecoderPre_").filter(foldBuckets.contains)
+            if !buckets.isEmpty {
+                folded = try KokoroAneV3FoldedGenerator(directory: foldDirectory, buckets: buckets)
+            }
+        }
+        if buckets.isEmpty {
+            source = nil
+        } else {
             source = try KokoroAneV3NativeSource(
                 parametersURL: fastDirectory.appendingPathComponent("native-source.json"))
-            decoderBuckets = try buckets(decoderDirectory, "KokoroDecoderPre_")
-            guard !decoderBuckets.isEmpty else { throw KokoroAneV3Error.missingModel("Static buckets") }
-            for bucket in decoderBuckets {
+            for bucket in buckets {
                 loaded["Decoder_\(bucket)"] = try Self.openModel(
                     in: decoderDirectory, name: "KokoroDecoderPre_\(bucket)", units: .cpuAndNeuralEngine)
             }
-            loaded["SourceGenerator"] = try Self.openModel(
-                in: fastDirectory, name: "KokoroSourceGenerator", units: computeUnits.tail)
-        } else {
-            source = nil
-            decoderBuckets = []
         }
+        decoderBuckets = buckets
+        foldedGenerator = folded
         models = loaded
     }
 
@@ -108,7 +116,7 @@ final class KokoroAneV3Pipeline {
 
     /// Loads `<directory>/<name>.mlmodelc`, compiling it from the sibling `.mlpackage` first when
     /// the compiled bundle is missing or no longer loads.
-    private static func openModel(
+    static func openModel(
         in directory: URL, name: String, units: MLComputeUnits, lowPrecision: Bool = false
     ) throws -> MLModel {
         let compiled = directory.appendingPathComponent(name + ".mlmodelc")
@@ -148,12 +156,34 @@ final class KokoroAneV3Pipeline {
         return try MLModel(contentsOf: compiled, configuration: configuration)
     }
 
+    /// Bucket sizes of the `<prefix><bucket>.mlpackage` / `.mlmodelc` bundles in `directory`, ascending.
+    private static func buckets(in directory: URL, prefix: String) throws -> [Int] {
+        let names = try FileManager.default.contentsOfDirectory(at: directory, includingPropertiesForKeys: nil)
+        return Array(
+            Set(
+                names.compactMap { url -> Int? in
+                    guard ["mlpackage", "mlmodelc"].contains(url.pathExtension),
+                        url.lastPathComponent.hasPrefix(prefix)
+                    else { return nil }
+                    return Int(url.deletingPathExtension().lastPathComponent.dropFirst(prefix.count))
+                })
+        ).sorted()
+    }
+
     /// The fast vocoder (masked decoder + SourceGenerator) only pays off when
     /// SourceGenerator, a dynamic-shape fp32 graph, runs on the GPU. On CPU it
     /// is ~4x slower than the base Vocoder/Noise/Tail chain (M5 Pro, #1103),
-    /// so a Metal-free routing uses the base chain at every length.
+    /// so a Metal-free routing uses the base chain, or the folded ANE generator.
     static func usesFastVocoder(_ computeUnits: KokoroAneComputeUnits) -> Bool {
         computeUnits.tail == .cpuAndGPU
+    }
+
+    /// On a Metal-free routing the masked decoder feeds `KokoroGeneratorFold_<bucket>`, an all-ANE
+    /// generator, instead of the base chain, when `foldDirectory` holds at least one package.
+    /// The GPU route keeps the SourceGenerator.
+    static func usesFoldedGenerator(_ computeUnits: KokoroAneComputeUnits, foldDirectory: URL?) -> Bool {
+        guard let foldDirectory, !usesFastVocoder(computeUnits) else { return false }
+        return !KokoroAneV3FoldedGenerator.buckets(in: foldDirectory).isEmpty
     }
 
     func synthesize(
@@ -246,11 +276,11 @@ final class KokoroAneV3Pipeline {
         var xPre: MLMultiArray?
         var generatedAudio: MLMultiArray?
         var passPrecision: KokoroAneVocoderPrecision?
+        var foldedAudio: [Float]?
         let bucket = decoderBuckets.first(where: { $0 >= frames })
         if let bucket, let source {
             let start = time()
             let har = try source.build(f0: Arrays.readFloats(f0))
-            let spectrum = try Arrays.float32Array(shape: [1, 22, frames * 120 + 1], from: har)
             timings["NativeSource"] = time() - start
             let valid = (0..<bucket).map { Float($0 < frames ? 1 : 0) }
             let decoded = try predict(
@@ -261,37 +291,25 @@ final class KokoroAneV3Pipeline {
                     "mask": Arrays.float16Array(shape: [1, 1, bucket], from: valid),
                 ])
             let features = try Self.resizeTime(Self.array(decoded, "features"), to: frames * 2)
-            var feed = ["features": features, "har": spectrum, "style_timbre": timbre]
-            if models["SourceGenerator"]?.modelDescription.inputDescriptionsByName["ref_s"] != nil {
-                feed = [
-                    "x_pre": features, "har": spectrum,
-                    "ref_s": try Arrays.float32Array(shape: [1, 256], from: voice),
-                    "mask": try Arrays.float32Array(
-                        shape: [1, 1, frames * 2], from: [Float](repeating: 1, count: frames * 2)),
-                    "mask_x10": try Arrays.float32Array(
-                        shape: [1, 1, frames * 20], from: [Float](repeating: 1, count: frames * 20)),
-                    "mask_x60": try Arrays.float32Array(
-                        shape: [1, 1, frames * 120 + 1], from: [Float](repeating: 1, count: frames * 120 + 1)),
-                ]
-            }
-            if models["SourceGenerator"]?.modelDescription.inputDescriptionsByName["weights_x10"] != nil {
-                let rowWeights =
-                    models["SourceGenerator"]?.modelDescription.inputDescriptionsByName["weights_x10"]?
-                    .multiArrayConstraint?.shape[1].intValue == 1
-                feed["weights_x10"] = try Arrays.float16Array(
-                    shape: rowWeights ? [1, 1, frames * 20] : [1, frames * 20, 1],
-                    from: [Float](repeating: 1 / 1024, count: frames * 20))
-                feed["weights_x60"] = try Arrays.float16Array(
-                    shape: rowWeights ? [1, 1, frames * 120 + 1] : [1, frames * 120 + 1, 1],
-                    from: [Float](repeating: 1 / 1024, count: frames * 120 + 1))
-            }
-            let generated = try predict("SourceGenerator", feed)
-            if let waveform = generated.featureValue(for: "audio")?.multiArrayValue
-                ?? generated.featureValue(for: "waveform")?.multiArrayValue
-            {
-                generatedAudio = waveform
+            if let foldedGenerator, let geometry = foldedGenerator.geometry(for: bucket) {
+                // Metal-free route: the folded all-ANE generator, then the host tail.
+                let inputsStart = time()
+                let inputs = try KokoroAneV3FoldedGenerator.inputs(
+                    features: features, har: har, styleTimbre: Array(voice.prefix(128)), acousticFrames: frames,
+                    geometry: geometry)
+                timings["FoldedInputs"] = time() - inputsStart
+                let predictStart = time()
+                let logits = try foldedGenerator.predict(bucket: bucket, inputs: inputs)
+                timings["FoldedGenerator"] = time() - predictStart
+                let tailStart = time()
+                foldedAudio = KokoroAneV3FoldedGenerator.audio(
+                    logits: logits, acousticFrames: frames, geometry: geometry)
+                timings["FoldedTail"] = time() - tailStart
             } else {
-                xPre = try Self.array(generated, "x_pre")
+                try runSourceGenerator(
+                    features: features, har: har, voice: voice, timbre: timbre, frames: frames,
+                    predict: { try predict($0, $1) },
+                    xPre: &xPre, generatedAudio: &generatedAudio)
             }
         } else {
             let timbre32 = try Arrays.float32Array(shape: [1, 128], from: Array(voice.prefix(128)))
@@ -310,7 +328,10 @@ final class KokoroAneV3Pipeline {
             passPrecision = precision
         }
         let audio: [Float]
-        if let generatedAudio {
+        if let foldedAudio {
+            // Normalised inverse STFT (`KokoroAneV3FoldedGenerator.tail`): already at the base chain's level.
+            audio = foldedAudio
+        } else if let generatedAudio {
             // The generator's own iSTFT lacks the COLA correction `KokoroTail_v2` applies, so its
             // output was 1.5x the base chain and the PyTorch reference, +3.5 dB (#1182).
             audio = Arrays.readFloats(generatedAudio).map { $0 * Self.generatorColaGain }
@@ -360,6 +381,49 @@ final class KokoroAneV3Pipeline {
         vocoderFloat32 = model
         return model
     }
+
+    /// GPU route: the fused SourceGenerator (generator + iSTFT) on the decoder features and the
+    /// native source spectrum. Older exports return `x_pre` for the Tail stage instead of audio.
+    private func runSourceGenerator(
+        features: MLMultiArray, har: [Float], voice: [Float], timbre: MLMultiArray, frames: Int,
+        predict: (String, [String: MLMultiArray]) throws -> MLFeatureProvider,
+        xPre: inout MLMultiArray?, generatedAudio: inout MLMultiArray?
+    ) throws {
+        let spectrum = try Arrays.float32Array(shape: [1, 22, frames * 120 + 1], from: har)
+        var feed = ["features": features, "har": spectrum, "style_timbre": timbre]
+        if models["SourceGenerator"]?.modelDescription.inputDescriptionsByName["ref_s"] != nil {
+            feed = [
+                "x_pre": features, "har": spectrum,
+                "ref_s": try Arrays.float32Array(shape: [1, 256], from: voice),
+                "mask": try Arrays.float32Array(
+                    shape: [1, 1, frames * 2], from: [Float](repeating: 1, count: frames * 2)),
+                "mask_x10": try Arrays.float32Array(
+                    shape: [1, 1, frames * 20], from: [Float](repeating: 1, count: frames * 20)),
+                "mask_x60": try Arrays.float32Array(
+                    shape: [1, 1, frames * 120 + 1], from: [Float](repeating: 1, count: frames * 120 + 1)),
+            ]
+        }
+        if models["SourceGenerator"]?.modelDescription.inputDescriptionsByName["weights_x10"] != nil {
+            let rowWeights =
+                models["SourceGenerator"]?.modelDescription.inputDescriptionsByName["weights_x10"]?
+                .multiArrayConstraint?.shape[1].intValue == 1
+            feed["weights_x10"] = try Arrays.float16Array(
+                shape: rowWeights ? [1, 1, frames * 20] : [1, frames * 20, 1],
+                from: [Float](repeating: 1 / 1024, count: frames * 20))
+            feed["weights_x60"] = try Arrays.float16Array(
+                shape: rowWeights ? [1, 1, frames * 120 + 1] : [1, frames * 120 + 1, 1],
+                from: [Float](repeating: 1 / 1024, count: frames * 120 + 1))
+        }
+        let generated = try predict("SourceGenerator", feed)
+        if let waveform = generated.featureValue(for: "audio")?.multiArrayValue
+            ?? generated.featureValue(for: "waveform")?.multiArrayValue
+        {
+            generatedAudio = waveform
+        } else {
+            xPre = try Self.array(generated, "x_pre")
+        }
+    }
+
     /// `KokoroTail_v2`'s COLA correction: a Hann window's squared overlap sums to 1.5 at
     /// n_fft 20 and hop 5.
     static let generatorColaGain: Float = 2 / 3
