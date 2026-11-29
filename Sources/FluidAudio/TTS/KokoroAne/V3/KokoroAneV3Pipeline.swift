@@ -15,58 +15,36 @@ final class KokoroAneV3Pipeline {
         let durationFrames: [Int32]
         let stageMilliseconds: [String: Double]
         let usedFastVocoder: Bool
+        /// The precision the base Vocoder ran with; `nil` when a decoder bucket served the request.
+        let vocoderPrecision: KokoroAneVocoderPrecision?
     }
+    private let logger = AppLogger(category: "KokoroAneV3Pipeline")
     private let models: [String: MLModel]
+    private let vocoderPrecision: KokoroAneVocoderPrecision
+    private let vocoderUnits: MLComputeUnits
+    /// The fp32 Vocoder loaded on demand by the first pass of ``KokoroAneVocoderPrecision/float32Frames``
+    /// frames or more under `.automatic` on the CPU path (``vocoderModel(_:acousticFrames:timings:)``);
+    /// `models["Vocoder"]` is the preloaded bundle. Read and written under `lock`.
+    private var vocoderFloat32: MLModel?
     private let albertBuckets: [Int]
     /// Empty when the fast vocoder is off.
     private let decoderBuckets: [Int]
     private let source: KokoroAneV3NativeSource?
+    /// Folder of the pinned base stages, for the on-demand fp32 Vocoder.
+    private let baseDirectory: URL
     private let lock = NSLock()
     private typealias Arrays = KokoroAneV3Arrays
 
+    /// `vocoderPrecision` picks the base Vocoder bundle loaded here (``baseModelName(_:vocoderPrecision:)``)
+    /// and, under `.automatic` on `computeUnits.vocoder`'s CPU path, the one each pass runs; the store logs
+    /// the policy.
     init(
         baseDirectory: URL, fastDirectory: URL, decoderDirectory: URL,
-        computeUnits: KokoroAneComputeUnits
+        computeUnits: KokoroAneComputeUnits, vocoderPrecision: KokoroAneVocoderPrecision = .automatic
     ) throws {
-        func open(
-            _ directory: URL, _ name: String, _ units: MLComputeUnits, lowPrecision: Bool = false
-        ) throws -> MLModel {
-            let compiled = directory.appendingPathComponent(name + ".mlmodelc")
-            let package = directory.appendingPathComponent(name + ".mlpackage")
-            let configuration = MLModelConfiguration()
-            configuration.computeUnits = units
-            configuration.allowLowPrecisionAccumulationOnGPU = lowPrecision
-            // Same "compiled" test KokoroAneV3Assets.ensure uses to skip the
-            // source package (#1043), so the two never disagree about a bundle.
-            if KokoroAneV3Assets.isCompiledBundle(at: compiled) {
-                do {
-                    return try MLModel(contentsOf: compiled, configuration: configuration)
-                } catch {
-                    // Corrupt or no-longer-loadable compiled bundle. Drop it so
-                    // the verified source is recompiled now, or, when the app
-                    // deleted the source, re-fetched by the next ensure().
-                    try? FileManager.default.removeItem(at: compiled)
-                    guard FileManager.default.fileExists(atPath: package.path) else { throw error }
-                }
-            } else if FileManager.default.fileExists(atPath: compiled.path) {
-                // Directory without coremldata.bin: never loadable, recompile.
-                try? FileManager.default.removeItem(at: compiled)
-            }
-            guard FileManager.default.fileExists(atPath: package.path) else {
-                throw KokoroAneV3Error.missingModel(name)
-            }
-            let temporary = try MLModel.compileModel(at: package)
-            defer { try? FileManager.default.removeItem(at: temporary) }
-            let staging = compiled.appendingPathExtension(UUID().uuidString)
-            defer { try? FileManager.default.removeItem(at: staging) }
-            try FileManager.default.copyItem(at: temporary, to: staging)
-            do {
-                try FileManager.default.moveItem(at: staging, to: compiled)
-            } catch {
-                guard FileManager.default.fileExists(atPath: compiled.path) else { throw error }
-            }
-            return try MLModel(contentsOf: compiled, configuration: configuration)
-        }
+        self.baseDirectory = baseDirectory
+        self.vocoderPrecision = vocoderPrecision
+        vocoderUnits = computeUnits.vocoder
         func buckets(_ directory: URL, _ prefix: String) throws -> [Int] {
             let names = try FileManager.default.contentsOfDirectory(at: directory, includingPropertiesForKeys: nil)
             return Array(
@@ -86,13 +64,13 @@ final class KokoroAneV3Pipeline {
         // (`aneTailCpu`) keeps Noise and Tail off Metal like the legacy chain (#1103).
         // Alignment runs natively (`KokoroAneV3Alignment`, #1172), so its graph is not loaded.
         for stage in KokoroAneStage.allCases where stage != .alignment {
-            let name = stage.rawValue.prefix(1).uppercased() + stage.rawValue.dropFirst()
-            let suffix = [.noise, .prosody, .tail].contains(stage) ? "_v2" : ""
-            loaded[name] = try open(
-                baseDirectory, "Kokoro" + name + suffix, computeUnits.units(for: stage), lowPrecision: true)
+            loaded[Self.baseStageName(stage)] = try Self.openModel(
+                in: baseDirectory, name: Self.baseModelName(stage, vocoderPrecision: vocoderPrecision),
+                units: computeUnits.units(for: stage), lowPrecision: true)
         }
         for bucket in albertBuckets {
-            loaded["Albert_\(bucket)"] = try open(fastDirectory, "KokoroAlbert_\(bucket)", .cpuAndNeuralEngine)
+            loaded["Albert_\(bucket)"] = try Self.openModel(
+                in: fastDirectory, name: "KokoroAlbert_\(bucket)", units: .cpuAndNeuralEngine)
         }
         if Self.usesFastVocoder(computeUnits) {
             source = try KokoroAneV3NativeSource(
@@ -100,15 +78,74 @@ final class KokoroAneV3Pipeline {
             decoderBuckets = try buckets(decoderDirectory, "KokoroDecoderPre_")
             guard !decoderBuckets.isEmpty else { throw KokoroAneV3Error.missingModel("Static buckets") }
             for bucket in decoderBuckets {
-                loaded["Decoder_\(bucket)"] = try open(
-                    decoderDirectory, "KokoroDecoderPre_\(bucket)", .cpuAndNeuralEngine)
+                loaded["Decoder_\(bucket)"] = try Self.openModel(
+                    in: decoderDirectory, name: "KokoroDecoderPre_\(bucket)", units: .cpuAndNeuralEngine)
             }
-            loaded["SourceGenerator"] = try open(fastDirectory, "KokoroSourceGenerator", computeUnits.tail)
+            loaded["SourceGenerator"] = try Self.openModel(
+                in: fastDirectory, name: "KokoroSourceGenerator", units: computeUnits.tail)
         } else {
             source = nil
             decoderBuckets = []
         }
         models = loaded
+    }
+
+    /// Stage key used in `models` and `Result.stageMilliseconds` (`PostAlbert`, `Noise`, ...).
+    private static func baseStageName(_ stage: KokoroAneStage) -> String {
+        stage.rawValue.prefix(1).uppercased() + stage.rawValue.dropFirst()
+    }
+
+    /// Bundle under `base/` a stage loads with the chain (`KokoroNoise_v2`, `KokoroVocoder`, ...): the
+    /// legacy chain's names without the extension, so the Vocoder follows the same precision (#1135).
+    static func baseModelName(_ stage: KokoroAneStage, vocoderPrecision: KokoroAneVocoderPrecision) -> String {
+        Self.baseName(KokoroAneModelStore.bundleName(for: stage, vocoderPrecision: vocoderPrecision))
+    }
+
+    /// `KokoroVocoder_v2.mlmodelc` -> `KokoroVocoder_v2`.
+    private static func baseName(_ bundle: String) -> String {
+        URL(fileURLWithPath: bundle).deletingPathExtension().lastPathComponent
+    }
+
+    /// Loads `<directory>/<name>.mlmodelc`, compiling it from the sibling `.mlpackage` first when
+    /// the compiled bundle is missing or no longer loads.
+    private static func openModel(
+        in directory: URL, name: String, units: MLComputeUnits, lowPrecision: Bool = false
+    ) throws -> MLModel {
+        let compiled = directory.appendingPathComponent(name + ".mlmodelc")
+        let package = directory.appendingPathComponent(name + ".mlpackage")
+        let configuration = MLModelConfiguration()
+        configuration.computeUnits = units
+        configuration.allowLowPrecisionAccumulationOnGPU = lowPrecision
+        // Same "compiled" test KokoroAneV3Assets.ensure uses to skip the
+        // source package (#1043), so the two never disagree about a bundle.
+        if KokoroAneV3Assets.isCompiledBundle(at: compiled) {
+            do {
+                return try MLModel(contentsOf: compiled, configuration: configuration)
+            } catch {
+                // Corrupt or no-longer-loadable compiled bundle. Drop it so
+                // the verified source is recompiled now, or, when the app
+                // deleted the source, re-fetched by the next ensure().
+                try? FileManager.default.removeItem(at: compiled)
+                guard FileManager.default.fileExists(atPath: package.path) else { throw error }
+            }
+        } else if FileManager.default.fileExists(atPath: compiled.path) {
+            // Directory without coremldata.bin: never loadable, recompile.
+            try? FileManager.default.removeItem(at: compiled)
+        }
+        guard FileManager.default.fileExists(atPath: package.path) else {
+            throw KokoroAneV3Error.missingModel(name)
+        }
+        let temporary = try MLModel.compileModel(at: package)
+        defer { try? FileManager.default.removeItem(at: temporary) }
+        let staging = compiled.appendingPathExtension(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: staging) }
+        try FileManager.default.copyItem(at: temporary, to: staging)
+        do {
+            try FileManager.default.moveItem(at: staging, to: compiled)
+        } catch {
+            guard FileManager.default.fileExists(atPath: compiled.path) else { throw error }
+        }
+        return try MLModel(contentsOf: compiled, configuration: configuration)
     }
 
     /// The fast vocoder (masked decoder + SourceGenerator) only pays off when
@@ -138,9 +175,12 @@ final class KokoroAneV3Pipeline {
         inputIds: [Int32], style voice: [Float], speed: Float, pauses: [KokoroAnePauses.Span]
     ) throws -> Result {
         var timings: [String: Double] = [:]
-        func time() -> Double { Double(DispatchTime.now().uptimeNanoseconds) / 1e6 }
-        func predict(_ stage: String, _ input: [String: MLMultiArray]) throws -> MLFeatureProvider {
-            guard let model = models[stage] else { throw KokoroAneV3Error.missingModel(stage) }
+        func time() -> Double { Self.milliseconds() }
+        /// `model` overrides the stage's loaded model (the per-pass Vocoder).
+        func predict(
+            _ stage: String, _ input: [String: MLMultiArray], model override: MLModel? = nil
+        ) throws -> MLFeatureProvider {
+            guard let model = override ?? models[stage] else { throw KokoroAneV3Error.missingModel(stage) }
             let start = time()
             var prepared = input
             for (name, value) in input {
@@ -205,6 +245,7 @@ final class KokoroAneV3Pipeline {
         let n16 = try Self.half(noise)
         var xPre: MLMultiArray?
         var generatedAudio: MLMultiArray?
+        var passPrecision: KokoroAneVocoderPrecision?
         let bucket = decoderBuckets.first(where: { $0 >= frames })
         if let bucket, let source {
             let start = time()
@@ -255,14 +296,18 @@ final class KokoroAneV3Pipeline {
         } else {
             let timbre32 = try Arrays.float32Array(shape: [1, 128], from: Array(voice.prefix(128)))
             let source = try predict("Noise", ["F0_curve": Self.single(f0), "style_timbre": timbre32])
+            // The bundle follows the pass's frame count under `.automatic` on the CPU path (#1135).
+            let precision = vocoderPrecision.resolved(vocoderUnits: vocoderUnits, acousticFrames: frames)
+            let vocoder = try vocoderModel(precision, acousticFrames: frames, timings: &timings)
             let generated = try predict(
                 "Vocoder",
                 [
                     "asr": asr, "F0_curve": f16, "N_pred": n16, "style_timbre": timbre,
                     "x_source_0": Self.half(Self.array(source, "x_source_0")),
                     "x_source_1": Self.half(Self.array(source, "x_source_1")),
-                ])
+                ], model: vocoder)
             xPre = try Self.array(generated, "x_pre")
+            passPrecision = precision
         }
         let audio: [Float]
         if let generatedAudio {
@@ -280,7 +325,40 @@ final class KokoroAneV3Pipeline {
         }
         return Result(
             samples: audio, acousticFrames: frames, durationFrames: durations, stageMilliseconds: timings,
-            usedFastVocoder: bucket != nil)
+            usedFastVocoder: bucket != nil, vocoderPrecision: passPrecision)
+    }
+
+    private static func milliseconds() -> Double { Double(DispatchTime.now().uptimeNanoseconds) / 1e6 }
+
+    // MARK: - Vocoder precision per pass
+
+    /// The on-demand fp32 Vocoder is loaded (a pass of ``KokoroAneVocoderPrecision/float32Frames`` frames
+    /// or more ran the base chain under `.automatic` on the CPU path).
+    var isVocoderFloat32Loaded: Bool { lock.withLock { vocoderFloat32 != nil } }
+
+    /// The base Vocoder a pass runs with `precision`: the preloaded bundle, or, for `.float32` under
+    /// `.automatic`, the fp32 `KokoroVocoder_v2` next to it, loaded from `baseDirectory` by the first such
+    /// pass (the published compiled bundle, fetched with the chain by `KokoroAneV3Assets.ensure`) and
+    /// kept. Called under `lock`, so the load, charged to the pass as `VocoderLoad`, is never repeated.
+    private func vocoderModel(
+        _ precision: KokoroAneVocoderPrecision, acousticFrames: Int, timings: inout [String: Double]
+    ) throws -> MLModel {
+        guard precision == .float32, vocoderPrecision.loadsFloat32OnDemand(vocoderUnits: vocoderUnits) else {
+            guard let model = models["Vocoder"] else { throw KokoroAneV3Error.missingModel("Vocoder") }
+            return model
+        }
+        if let vocoderFloat32 { return vocoderFloat32 }
+        let start = Self.milliseconds()
+        let name = Self.baseModelName(.vocoder, vocoderPrecision: .float32)
+        let model = try Self.openModel(in: baseDirectory, name: name, units: vocoderUnits, lowPrecision: true)
+        let elapsed = Self.milliseconds() - start
+        timings["VocoderLoad", default: 0] += elapsed
+        logger.info(
+            "Loaded \(name) (fp32) in \(Int(elapsed)) ms for a \(acousticFrames)-frame pass: from "
+                + "\(KokoroAneVocoderPrecision.float32Frames) acoustic frames the fp16 Vocoder corrupts the opening "
+                + "on the Core ML CPU path (#1135)")
+        vocoderFloat32 = model
+        return model
     }
     /// `KokoroTail_v2`'s COLA correction: a Hann window's squared overlap sums to 1.5 at
     /// n_fft 20 and hop 5.

@@ -57,17 +57,27 @@ final class KokoroAneV3Tests: XCTestCase {
         }
     }
 
-    func testRejectsFp32VocoderBeforeDownloading() async throws {
-        // The fp32 Vocoder is legacy-only for now (#1135); v3 must not ignore it silently.
-        let store = KokoroAneModelStore(version: .v3, vocoderPrecision: .float32)
-        do {
-            try await store.loadIfNeeded()
-            XCTFail("fp32 vocoder request was silently ignored by v3")
-        } catch {
-            XCTAssertTrue(error.localizedDescription.contains("fp32 vocoder"))
+    // #1135: the fp32 `KokoroVocoder_v2` was published after the base checkpoint was pinned, so v3
+    // takes the compiled bundle from its own immutable revision, next to the other base stages,
+    // for the English (`ANE`, shared by ja/es/fr) and Mandarin (`ANE-zh`) directories alike.
+    func testFp32VocoderComesFromItsOwnPinnedRevision() throws {
+        XCTAssertNotEqual(KokoroAneV3Assets.vocoderFloat32Revision, KokoroAneV3Assets.baseRevision)
+        XCTAssertEqual(KokoroAneV3Assets.vocoderFloat32Revision.count, 40)
+        for (directory, manifest) in [("ANE", "en"), ("ANE-zh", "zh")] {
+            let json = """
+                {"schema_version": 1, "language": "\(manifest)", "files": [],
+                 "base": {"repo_id": "\(KokoroAneV3Assets.repository)", "revision": "\(KokoroAneV3Assets.baseRevision)",
+                          "directory": "\(directory)", "models": \(Array(KokoroAneV3Assets.originalBaseModels))}}
+                """
+            let decoded = try JSONDecoder().decode(KokoroAneV3Assets.Manifest.self, from: Data(json.utf8))
+            let prefix = KokoroAneV3Assets.vocoderFloat32Prefix(decoded)
+            XCTAssertEqual(prefix, "\(directory)/KokoroVocoder_v2.mlmodelc/")
+            XCTAssertTrue(prefix.hasSuffix(".mlmodelc/"), "published compiled bundle, like Prosody_v2 and Tail_v2")
+            // Not part of the base listing: it is only fetched when the resolved precision is fp32.
+            XCTAssertFalse(KokoroAneV3Assets.basePackagePrefixes(decoded).contains(prefix))
+            XCTAssertTrue(
+                KokoroAneV3Assets.basePackagePrefixes(decoded).contains("\(directory)/KokoroVocoder.mlpackage/"))
         }
-        let loaded = await store.isLoaded
-        XCTAssertFalse(loaded)
     }
 
     // #1103: a Metal-free routing (the OS 27 default) skips the fast vocoder,
@@ -120,6 +130,7 @@ final class KokoroAneV3Tests: XCTestCase {
         for path in [
             "vocab.json", "af_heart.bin", "fast/native-source.json",
             "base/KokoroProsody_v2.mlmodelc/model.mil", "base/KokoroTail_v2.mlmodelc/weights/weight.bin",
+            "base/KokoroVocoder_v2.mlmodelc/coremldata.bin",
         ] {
             XCTAssertNil(bundle(path), path)
             XCTAssertFalse(KokoroAneV3Assets.hasCompiledBundle(forSourceFile: path, root: root), path)
@@ -175,7 +186,8 @@ final class KokoroAneV3Tests: XCTestCase {
             bundles += try FileManager.default.contentsOfDirectory(at: directory, includingPropertiesForKeys: nil)
                 .filter {
                     $0.pathExtension == "mlmodelc" && KokoroAneV3Assets.isCompiledBundle(at: $0)
-                        && !["KokoroProsody_v2", "KokoroTail_v2"].contains($0.deletingPathExtension().lastPathComponent)
+                        && !["KokoroProsody_v2", "KokoroTail_v2", "KokoroVocoder_v2"].contains(
+                            $0.deletingPathExtension().lastPathComponent)
                 }
         }
         return bundles

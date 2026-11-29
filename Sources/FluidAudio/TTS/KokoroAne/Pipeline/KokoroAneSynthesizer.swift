@@ -138,12 +138,16 @@ public struct KokoroAneSynthesizer {
         )
 
         // ── 6: Vocoder (fp16 boundary) ───────────────────────────────
+        // The bundle follows the pass's frame count under `.automatic` on the CPU path (#1135).
         try Task.checkCancellation()
         let f0F16 = try KokoroAneArrays.float16Array(shape: f0Shape, from: f0Raw)
         let nF16 = try KokoroAneArrays.float16Array(shape: nShape, from: nRaw)
         let xs0F16 = try rebuild16(noiseOut, key: "x_source_0", stage: .noise)
         let xs1F16 = try rebuild16(noiseOut, key: "x_source_1", stage: .noise)
-        let vocoderModel = try await store.model(for: .vocoder)
+        // The first pass that needs the fp32 bundle loads it; that wait is charged to this stage.
+        let vocoderStart = clock.now
+        let vocoderModel = try await store.vocoderModel(acousticFrames: tA)
+        let vocoderLoad = milliseconds(vocoderStart.duration(to: clock.now))
         let vocOut = try await predict(
             stage: .vocoder, model: vocoderModel,
             inputs: [
@@ -156,6 +160,7 @@ public struct KokoroAneSynthesizer {
             ],
             timing: &timings.vocoder
         )
+        timings.vocoder += vocoderLoad
 
         // ── 7: Tail (fp32 iSTFT) ─────────────────────────────────────
         // Discard "anchor"; use only "x_pre".

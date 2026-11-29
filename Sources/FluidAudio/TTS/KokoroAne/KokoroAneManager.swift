@@ -61,7 +61,11 @@ public actor KokoroAneManager {
 
     /// Select `.v3` for the pinned static-bucket pipeline (macOS 15 / iOS 18+).
     /// A supplied model store owns the runtime version and compute policy.
-    /// Pass `vocoderPrecision: .float32` to fix robotic onsets on SME chips (#1135).
+    /// `vocoderPrecision` defaults to ``KokoroAneVocoderPrecision/automatic``: where the Vocoder's route
+    /// runs it on the Core ML CPU path (every shipped routing but `.cpuAndGpu`), a pass of
+    /// ``KokoroAneVocoderPrecision/float32Frames`` acoustic frames or more runs the fp32 `KokoroVocoder_v2`,
+    /// which fixes the robotic, quiet onsets of long passes on SME chips (#1135), and a shorter pass
+    /// keeps the fp16 Vocoder's speed; `.float16` opts out, `.float32` forces fp32 on every pass and route.
     public init(
         variant: KokoroAneVariant = .english,
         defaultVoice: String? = nil,
@@ -69,7 +73,7 @@ public actor KokoroAneManager {
         computeUnits: KokoroAneComputeUnits = .default,
         modelStore: KokoroAneModelStore? = nil,
         version: KokoroAneVersion = .legacy,
-        vocoderPrecision: KokoroAneVocoderPrecision = .float16
+        vocoderPrecision: KokoroAneVocoderPrecision = .automatic
     ) {
         self.variant = variant
         self.defaultVoice = defaultVoice ?? variant.defaultVoice
