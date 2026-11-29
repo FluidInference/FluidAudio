@@ -128,7 +128,9 @@ test below); in Python the chain scores 43-44 dB on three 134-158-frame
 captures (model-lab `reports/check-report-160.json`).
 
 Both rows of the second sentence include 29 ms of dynamic Albert (above the
-64-token bucket). The 120 package runs in 31 ms and the 200 package in 53 ms;
+64-token bucket); with a `KokoroAlbert_128` bundle in `fast/` that stage is
+1.9 ms and the folded row is 69.0 ms (96.1 ms before, interleaved medians of
+5, same predicted durations). The 120 package runs in 31 ms and the 200 package in 53 ms;
 133 frames already need the 200 package. CLI peak footprint for one synthesis
 (`/usr/bin/time -l`) fell from 309 / 474 MB to 258 / 426 MB on the two
 sentences. The first load compiles the two packages for the ANE (about 10 s,
@@ -227,6 +229,12 @@ All downloaded model files are verified against the pinned tree's content hashes
 Albert uses 32/64-token buckets, including boundary tokens, then the dynamic
 Albert model for longer requests. That model is loaded on the first request
 that needs one, not by `initialize()` (see [Startup and prewarm](#startup-and-prewarm)).
+The pipeline discovers any `fast/KokoroAlbert_<N>.mlmodelc` beside the pinned
+two; a `KokoroAlbert_128` bundle (model-lab `models/kokoro-ane-fold/albert`,
+the published materialize recipe at 128 tokens, byte-identical weights; not
+yet in the manifest) keeps 65–128-token sentences on the ANE: 1.9 ms where
+the dynamic Albert takes 29 ms for an 80-token sentence, with the same
+predicted durations.
 Decoder buckets cover 120/200 acoustic
 frames. Above 200 frames (five seconds of generated audio), synthesis uses
 the original vocoder and tail; on a Metal-free routing (the OS 27 default)
@@ -235,8 +243,8 @@ overall input limit remains 510 phonemes;
 V3 also rejects requests exceeding 2,000 predicted acoustic frames.
 The text API keeps most passes inside those buckets by packing whole sentences
 (next section); a sentence longer than 62 phonemes runs whole, through the
-dynamic Albert and, past 200 frames, the original vocoder. Phoneme input is
-rendered as given.
+128-token bucket where that bundle is present, else the dynamic Albert, and,
+past 200 frames, the original vocoder. Phoneme input is rendered as given.
 
 ```swift
 let result = try await english.synthesizeDetailed(text: "Hello world.")
@@ -289,8 +297,14 @@ less BOS/EOS). A sentence longer than that is never cut at a clause or a word,
 which would reset its prosody and insert a pause mid-sentence: it is emitted
 whole, as its own pass, up to the 510-phoneme chain cap (only past that does
 `PhonemeChunker` cut it, at whitespace or punctuation). Such a pass runs the
-flexible base Albert, loaded on demand (see [Startup and prewarm](#startup-and-prewarm)),
-and, above 200 frames, the base vocoder chain. Every chunk cut after a mark
+`KokoroAlbert_128` bucket when that bundle is present and the sentence fits it,
+else the flexible base Albert, loaded on demand (see [Startup and prewarm](#startup-and-prewarm)),
+and, above 200 frames, the base vocoder chain. The cap stays at 62 phonemes
+with the 128 bucket: a chunk also has to fit the 200-frame decoder bucket,
+and sentences packed past 62 phonemes usually do not (two sentences packed to
+94 phonemes made 251 frames and fell to the base chain, 178 ms against 109 ms
+for two folded passes; packing only won while the pair stayed under 200
+frames). Every chunk cut after a mark
 ends with that mark, so Kokoro predicts its pause inside the chunk;
 `setPunctuationPauses` and the Mandarin `、`/`，` sources apply per chunk. The
 legacy runtime keeps its 510-phoneme pieces.
@@ -404,7 +418,8 @@ process, that first launch took 1.69 s end to end against 0.66 s after.
 
 - `.stages` runs one discarded prediction through each Core ML stage the
   routing serves, at the shapes the static buckets produce: `Albert_32` and
-  `Albert_64`, PostAlbert, Prosody, then `Decoder_120`/`Decoder_200` and the
+  `Albert_64` (and `Albert_128` where that bundle is present, paired with the
+  last decoder bucket), PostAlbert, Prosody, then `Decoder_120`/`Decoder_200` and the
   SourceGenerator on a GPU routing, the decoders and the folded ANE generator
   on a Metal-free routing with its packages, or Noise/Vocoder/Tail at 120 and
   200 frames on one without. The passes use BOS tokens and even durations;

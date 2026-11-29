@@ -201,6 +201,9 @@ enum KokoroAneV3Assets {
         // `models/kokoro-ane-fold/decoder`, the published 120/200 recipe at 160 frames) with the fold
         // packages and pin it here, so the 121-160-frame bucket is fetched and verified like the others.
         // Until then `KokoroAneV3Pipeline` discovers it by scanning `decoder/` for `KokoroDecoderPre_*`.
+        // TODO(kokoro-ane-fold): publish `fast/KokoroAlbert_128` (model-lab `models/kokoro-ane-fold/albert`,
+        // the published materialize recipe at 128 tokens) and pin it here, so 65-128-token sentences stay
+        // on the ANE buckets on every install; until then the pipeline discovers it by scanning `fast/`.
         let packages = [
             "fast/KokoroAlbert_32", "fast/KokoroAlbert_64", "fast/KokoroSourceGenerator",
             "decoder/KokoroDecoderPre_120", "decoder/KokoroDecoderPre_200",

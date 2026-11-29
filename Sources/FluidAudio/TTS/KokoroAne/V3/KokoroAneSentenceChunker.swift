@@ -3,9 +3,10 @@ import Foundation
 
 /// Sentence-sized chunking for the ANE-v3 runtime (``KokoroAneVersion/v3``).
 ///
-/// The static Albert buckets take 32 and 64 tokens including BOS/EOS, so a chunk of at
+/// The pinned static Albert buckets take 32 and 64 tokens including BOS/EOS, so a chunk of at
 /// most ``v3MaxPhonemes`` phonemes runs Albert on the ANE buckets and never through the
-/// flexible base graph. The base Vocoder/Noise/Tail chain also scales worse than
+/// flexible base graph (a `KokoroAlbert_128` bundle, where present, keeps a single sentence of
+/// up to 126 phonemes there too). The base Vocoder/Noise/Tail chain also scales worse than
 /// linearly with length, and the decoder buckets only serve passes of 200 frames or
 /// fewer, so one pass per sentence or two is faster than one pass per paragraph and
 /// holds a fraction of the peak memory.
@@ -25,7 +26,14 @@ import Foundation
 /// forms are already spelled out, so a `.` is never a decimal point here.
 enum KokoroAneSentenceChunker {
 
-    /// The largest static Albert bucket, 64 tokens, less BOS and EOS.
+    /// The 64-token static Albert bucket less BOS and EOS. Not raised to 126 where a
+    /// `KokoroAlbert_128` bucket is present: the chunk also has to fit the 200-frame decoder
+    /// bucket, and a chunk above 62 phonemes usually does not. Two sentences packed to 94
+    /// phonemes made 251 frames and fell to the base chain (178 ms) where two folded passes took
+    /// 109 ms; three short sentences at 95 phonemes, 171 ms against 119 ms. Packing only won
+    /// while the pair stayed under 200 frames (68 phonemes: 69 ms against 93 ms). The 128
+    /// bucket serves the single sentence longer than this cap, which runs whole either way
+    /// (M5 Pro, `.aneTailCpu`, folded generator, medians of 5).
     static let v3MaxPhonemes = 62
 
     /// Marks that end a sentence.
