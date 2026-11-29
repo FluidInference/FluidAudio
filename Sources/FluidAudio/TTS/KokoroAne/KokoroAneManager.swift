@@ -44,9 +44,10 @@ public actor KokoroAneManager {
     private var defaultVoice: String
 
     /// English frontend: Misaki lexicon + custom overrides + punctuation
-    /// pass-through. Built lazily (needs the chain vocab + lexicon asset);
-    /// cached only after a successful lexicon load so a transient download
-    /// failure doesn't pin the degraded G2P-only path for the session.
+    /// pass-through. Built in ``initialize(preloadVoices:)`` for the English
+    /// variant, otherwise on first use (needs the chain vocab + lexicon
+    /// asset); cached only after a successful lexicon load so a transient
+    /// download failure doesn't pin the degraded G2P-only path for the session.
     private var englishPhonemizer: KokoroAneEnglishPhonemizer?
     private var englishCustomLexicon: [String: String] = [:]
     private let englishLexiconCache = LexiconAssetCache()
@@ -101,6 +102,11 @@ public actor KokoroAneManager {
         // would just be wasted bandwidth + memory.
         if variant == .english {
             try await prepareEnglishFrontend()
+            // Build the frontend now, so the lexicon load (~50 ms from the
+            // derived cache, ~470 ms from the JSON on the first launch) is paid
+            // here and not by the first request. Never throws: without the
+            // lexicon it yields the G2P-only frontend and retries on first use.
+            _ = await ensureEnglishPhonemizer()
         }
         switch variant {
         case .french:
@@ -170,6 +176,12 @@ public actor KokoroAneManager {
     /// `true` once the 7 mlmodelcs + vocab are resident.
     public func isAvailable() async -> Bool {
         await store.isLoaded
+    }
+
+    /// `true` once the English frontend is built with the Misaki lexicon, so
+    /// the next text request skips the lexicon load.
+    var isEnglishPhonemizerReady: Bool {
+        englishPhonemizer != nil
     }
 
     /// Override the voice used by default.
