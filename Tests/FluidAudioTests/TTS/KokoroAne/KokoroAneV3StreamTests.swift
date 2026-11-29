@@ -111,8 +111,9 @@ final class KokoroAneV3StreamTests: XCTestCase {
         // Over 200 frames (10 s of speech): the base chain on every route.
         XCTAssertGreaterThan(storm.acousticFrames, 200)
         XCTAssertFalse(storm.usedFastVocoder)
-        // A sentence past the 64-token bucket but within 200 frames (76 tokens, ~190 frames)
-        // is one pass too: the base Albert, then the decoder bucket where the route has one.
+        // A sentence past the 64-token bucket but within 200 frames (80 tokens, ~190 frames)
+        // is one pass too: the 128-token bucket where present, else the base Albert, then the
+        // decoder bucket where the route has one.
         let river = "The river was quiet that morning, and nobody spoke until the boats came in."
         var riverParts: [KokoroAneSynthesisResult] = []
         for try await part in manager.synthesizeStreaming(text: river) {

@@ -121,9 +121,33 @@ final class KokoroAneV3PrewarmTests: XCTestCase {
         default: return .default
         }
     }
-    /// 78 phonemes: above the 64-token bucket, so phoneme input takes the base Albert.
-    private static let longPhonemes =
-        "ðə ɹˈɪvəɹ wʌz kwˈaɪət ðˈæt mˈɔɹnɪŋ. nˈoʊbədi spˈoʊk ʌntˈɪl ðə bˈoʊts kˈeɪm ˈɪn."
+    /// 175 phonemes, one sentence: above every static Albert bucket (the pinned 64 and a
+    /// `KokoroAlbert_128` where present), so phoneme input takes the base Albert.
+    private static let longPhonemes = KokoroAneSentenceChunkerTests.storm
+
+    /// `<stage>_<bucket>` for every `<bundle><bucket>` bundle in a folder of the cache, as the
+    /// pipeline discovers them: `Albert_32`/`Albert_64` in `fast/` (plus `Albert_128` where that
+    /// bundle is present), `Decoder_120`/`Decoder_200` in `decoder/` (plus `Decoder_160`).
+    private static func bucketStages(_ stage: String, bundle: String, in folder: String) throws -> Set<String> {
+        let directory = try KokoroAneV3Assets.cacheDirectory(variant: .english, directory: cacheRoot)
+            .appendingPathComponent(folder)
+        let names = try FileManager.default.contentsOfDirectory(at: directory, includingPropertiesForKeys: nil)
+            .filter { ["mlmodelc", "mlpackage"].contains($0.pathExtension) }
+            .map(\.lastPathComponent).filter { $0.hasPrefix(bundle) }
+        return Set(names.map { "\(stage)_" + $0.split(separator: ".")[0].dropFirst(bundle.count) })
+    }
+
+    private static func albertStages() throws -> Set<String> {
+        let stages = try bucketStages("Albert", bundle: "KokoroAlbert_", in: "fast")
+        XCTAssertTrue(stages.isSuperset(of: ["Albert_32", "Albert_64"]), "\(stages)")
+        return stages
+    }
+
+    private static func decoderStages() throws -> Set<String> {
+        let stages = try bucketStages("Decoder", bundle: "KokoroDecoderPre_", in: "decoder")
+        XCTAssertTrue(stages.isSuperset(of: ["Decoder_120", "Decoder_200"]), "\(stages)")
+        return stages
+    }
 
     func testPrewarmRunsEveryStaticStageAndLeavesTheBaseAlbertAlone() async throws {
         try XCTSkipUnless(Self.enabled, "Explicitly enable the bounded real-model integration check")
@@ -133,14 +157,14 @@ final class KokoroAneV3PrewarmTests: XCTestCase {
         var warmed = await store.isPrewarmed
         XCTAssertFalse(warmed)
         let timings = try await store.prewarm()
-        var expected: Set<String> = ["Albert_32", "Albert_64", "PostAlbert", "Alignment", "Prosody"]
+        var expected: Set<String> = try Self.albertStages().union(["PostAlbert", "Alignment", "Prosody"])
         let folded = await store.isFoldedGeneratorActive
         if KokoroAneV3Pipeline.usesFastVocoder(Self.routing) {
-            expected.formUnion(["NativeSource", "Decoder_120", "Decoder_200", "SourceGenerator"])
+            expected.formUnion(try Self.decoderStages().union(["NativeSource", "SourceGenerator"]))
         } else if folded {
             // Metal-free route with the fold packages: the masked decoder feeds the folded generator.
             expected.formUnion(
-                ["NativeSource", "Decoder_120", "Decoder_200", "FoldedInputs", "FoldedGenerator", "FoldedTail"])
+                try Self.decoderStages().union(["NativeSource", "FoldedInputs", "FoldedGenerator", "FoldedTail"]))
         } else {
             expected.formUnion(["Noise", "Vocoder", "Tail"])
         }
@@ -207,11 +231,11 @@ final class KokoroAneV3PrewarmTests: XCTestCase {
         _ = try await manager.synthesizeDetailed(text: KokoroAneV3StreamTests.paragraph)
         loaded = await store.isBaseAlbertLoaded
         XCTAssertFalse(loaded)
-        // Phoneme input above 64 tokens loads it on demand, once, even when two requests race.
+        // Phoneme input above every static bucket loads it on demand, once, even when two requests race.
         async let first = manager.synthesizeFromPhonemesDetailed(Self.longPhonemes)
         async let second = manager.synthesizeFromPhonemesDetailed(Self.longPhonemes)
         let (a, b) = try await (first, second)
-        XCTAssertGreaterThan(a.encoderTokens, 64)
+        XCTAssertGreaterThan(a.encoderTokens, 128)
         XCTAssertEqual(a.samples.count, a.acousticFrames * 600)
         XCTAssertEqual(a.inputIds, b.inputIds)
         loaded = await store.isBaseAlbertLoaded
