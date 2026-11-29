@@ -24,9 +24,10 @@ final class KokoroAneEnglishPhonemesTests: XCTestCase {
 
     func testEnglishPhonemesOnTheMandarinVariant() async throws {
         let (manager, _) = try mandarinManager()
-        // NeMo normalization reads the time; the lexicon gives weak forms.
+        // NeMo normalization reads the time; the lexicon gives weak forms, and the
+        // flap is misaki's `T` (#999).
         let phonemes = try await manager.englishPhonemes(for: "It's 7:30 already.")
-        XCTAssertEqual(phonemes, "ɪts sˈɛvən θˈɜɹɾi ˌɔlɹˈɛdi.")
+        XCTAssertEqual(phonemes, "ɪts sˈɛvən θˈɜɹTi ˌɔlɹˈɛdi.")
     }
 
     func testEnglishPhonemesStayInTheMandarinVocab() async throws {
