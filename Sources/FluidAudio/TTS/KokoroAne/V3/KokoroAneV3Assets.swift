@@ -197,6 +197,10 @@ enum KokoroAneV3Assets {
                 || $0.path == "fast/native-source.json" || $0.path == "vocab.json"
                 || (!$0.path.contains("/") && $0.path.hasSuffix(".bin"))
         }
+        // TODO(kokoro-ane-fold): publish `decoder/KokoroDecoderPre_160` (model-lab
+        // `models/kokoro-ane-fold/decoder`, the published 120/200 recipe at 160 frames) with the fold
+        // packages and pin it here, so the 121-160-frame bucket is fetched and verified like the others.
+        // Until then `KokoroAneV3Pipeline` discovers it by scanning `decoder/` for `KokoroDecoderPre_*`.
         let packages = [
             "fast/KokoroAlbert_32", "fast/KokoroAlbert_64", "fast/KokoroSourceGenerator",
             "decoder/KokoroDecoderPre_120", "decoder/KokoroDecoderPre_200",

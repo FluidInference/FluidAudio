@@ -25,13 +25,63 @@ final class KokoroAneV3FoldedGeneratorTests: XCTestCase {
         XCTAssertEqual(wide, Fold.Geometry(rows: 2, core: 200, halo: 10))
         XCTAssertEqual(
             [wide.width0, wide.width1, wide.width2, wide.depthColumns, wide.capacity], [220, 2200, 13205, 2203, 400])
+        // 160: 320 x_pre frames need two rows; the halves are 160 wide, so a 134-frame reply (the
+        // typical short answer, 268 x_pre frames) no longer runs the 200 package.
+        let middle = try XCTUnwrap(Fold.Geometry.forBucket(160))
+        XCTAssertEqual(middle, Fold.Geometry(rows: 2, core: 160, halo: 10))
+        XCTAssertEqual(
+            [middle.width0, middle.width1, middle.width2, middle.depthColumns, middle.capacity],
+            [180, 1800, 10805, 1803, 320])
+        XCTAssertEqual(middle.rowStart(1), 150)
+        XCTAssertEqual([0, 159, 160, 319, 400].map(middle.owner(ofFrame:)), [0, 0, 1, 1, 1])
         XCTAssertEqual(Fold.spaceToDepthTotal(15605), 15618)
+        XCTAssertEqual(Fold.spaceToDepthTotal(10805), 10818)
         XCTAssertEqual(Fold.spaceToDepthTotal(13205), 13218)
         XCTAssertNil(Fold.Geometry.forBucket(0))
         XCTAssertEqual(wide.rowStart(0), -10)
         XCTAssertEqual(wide.rowStart(1), 190)
         XCTAssertEqual([-3, 0, 199, 200, 1000].map(wide.owner(ofFrame:)), [0, 0, 0, 1, 1])
-        XCTAssertLessThanOrEqual(narrow.width2, Fold.aneAxisLimit)
+        for geometry in [narrow, middle, wide] {
+            XCTAssertLessThanOrEqual(geometry.width2, Fold.aneAxisLimit)
+        }
+    }
+
+    /// The fold packages are discovered by name in their directory, ascending and once per bucket,
+    /// compiled bundles only when they hold `coremldata.bin`; the pipeline then serves a request from
+    /// the first bucket that holds its frames, so 121-160 frames go to the 160 package, not the 200.
+    func testBucketDiscoveryPicksTheSmallestFittingBucket() throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(
+            "kokoro-fold-buckets-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        for compiled in ["KokoroGeneratorFold_200", "KokoroGeneratorFold_160", "KokoroGeneratorFold_120"] {
+            let bundle = directory.appendingPathComponent(compiled + ".mlmodelc", isDirectory: true)
+            try FileManager.default.createDirectory(at: bundle, withIntermediateDirectories: true)
+            try Data().write(to: bundle.appendingPathComponent("coremldata.bin"))
+        }
+        // A source package counts once with its compiled sibling; a bundle still being compiled (no
+        // marker), another prefix and a stray file do not.
+        for ignored in [
+            "KokoroGeneratorFold_120.mlpackage", "KokoroGeneratorFold_240.mlmodelc", "KokoroDecoderPre_160.mlmodelc",
+        ] {
+            try FileManager.default.createDirectory(
+                at: directory.appendingPathComponent(ignored, isDirectory: true), withIntermediateDirectories: true)
+        }
+        try Data().write(to: directory.appendingPathComponent("placement-cache.json"))
+        let buckets = Fold.buckets(in: directory)
+        XCTAssertEqual(buckets, [120, 160, 200])
+        for bucket in buckets {
+            let geometry = try XCTUnwrap(Fold.Geometry.forBucket(bucket), "\(bucket)")
+            XCTAssertEqual(geometry.capacity, 2 * bucket)
+            XCTAssertEqual(geometry.halo, 10)
+            XCTAssertLessThanOrEqual(geometry.core, 240)
+        }
+        // `KokoroAneV3Pipeline.decode` takes `decoderBuckets.first(where: { $0 >= frames })` over the
+        // ascending buckets that have both a masked decoder and a fold package.
+        func bucket(for frames: Int) -> Int? { buckets.first(where: { $0 >= frames }) }
+        XCTAssertEqual([2, 95, 120].map(bucket(for:)), [120, 120, 120])
+        XCTAssertEqual([121, 134, 151, 160].map(bucket(for:)), [160, 160, 160, 160])
+        XCTAssertEqual([161, 184, 200].map(bucket(for:)), [200, 200, 200])
+        XCTAssertNil(bucket(for: 201), "above every bucket the base chain runs")
     }
 
     /// Zero mask: the index is valid. Stats mask: valid and owned by the row, so the AdaIN
@@ -534,6 +584,74 @@ final class KokoroAneV3FoldedGeneratorTests: XCTestCase {
         }
         await folded.cleanup()
         await base.cleanup()
+    }
+
+    /// With the 160 packages present, a 121-160-frame reply runs `KokoroDecoderPre_160` and
+    /// `KokoroGeneratorFold_160` (both discovered on disk, the fold package through the placement gate)
+    /// and speaks like the same request rendered through the 200 bucket.
+    func testMiddleBucketMatchesTheWideBucket() async throws {
+        try XCTSkipUnless(
+            ProcessInfo.processInfo.environment["FLUIDAUDIO_RUN_KOKORO_V3"] == "1",
+            "Explicitly enable the bounded real-model integration check")
+        let directory = ProcessInfo.processInfo.environment["KOKORO_V3_TEST_CACHE"].map { URL(fileURLWithPath: $0) }
+        let root = try await KokoroAneV3Assets.ensure(
+            variant: .english, directory: directory, fastVocoder: false, foldedGenerator: true)
+        let packages = try XCTUnwrap(Fold.directory(v3Root: root), "folded generator disabled by the environment")
+        let decoders = root.appendingPathComponent("decoder", isDirectory: true)
+        try XCTSkipUnless(
+            Fold.buckets(in: packages).contains(160)
+                && KokoroAneV3Assets.isCompiledBundle(
+                    at: decoders.appendingPathComponent("KokoroDecoderPre_160.mlmodelc")),
+            "No 160 fold package and decoder in \(root.path)")
+        // Real token ids from the English frontend, and the voice row that goes with them.
+        let manager = KokoroAneManager(directory: directory, computeUnits: .aneTailCpu, version: .v3)
+        let reference = try await manager.synthesizeDetailed(text: "Your next meeting is the design review at four.")
+        await manager.cleanup()
+        try XCTSkipUnless((121...160).contains(reference.acousticFrames), "\(reference.acousticFrames) frames")
+        let voice = KokoroAneVariant.english.defaultVoice
+        let pack = try KokoroAneVoicePack.load(
+            from: try await KokoroAneV3Assets.ensureVoice(voice, variant: .english, root: root))
+        let (styleS, styleTimbre) = pack.slice(for: KokoroAneVocab.phonemeLength(reference.phonemes))
+        let style = styleTimbre + styleS
+        // A decoder directory without the 160 bucket: the request then runs the 200 bucket, as before.
+        let wideOnly = FileManager.default.temporaryDirectory.appendingPathComponent(
+            "kokoro-decoder-wide-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: wideOnly, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: wideOnly) }
+        for name in ["KokoroDecoderPre_120.mlmodelc", "KokoroDecoderPre_200.mlmodelc"] {
+            try FileManager.default.createSymbolicLink(
+                at: wideOnly.appendingPathComponent(name), withDestinationURL: decoders.appendingPathComponent(name))
+        }
+        func pipeline(decoderDirectory: URL) async throws -> KokoroAneV3Pipeline {
+            try await KokoroAneV3Pipeline(
+                baseDirectory: root.appendingPathComponent("base"), fastDirectory: root.appendingPathComponent("fast"),
+                decoderDirectory: decoderDirectory, foldDirectory: packages, computeUnits: .aneTailCpu)
+        }
+        let middle = try await pipeline(decoderDirectory: decoders)
+        try XCTSkipIf(middle.foldedBuckets.isEmpty, "The compute plan refused the packages on this Neural Engine")
+        XCTAssertEqual(middle.foldedBuckets, [120, 160, 200], "every bucket with a decoder and a fold package")
+        let wide = try await pipeline(decoderDirectory: wideOnly)
+        XCTAssertEqual(wide.foldedBuckets, [120, 200])
+
+        let narrowResult = try middle.synthesize(inputIds: reference.inputIds, style: style)
+        let wideResult = try wide.synthesize(inputIds: reference.inputIds, style: style)
+        XCTAssertEqual(narrowResult.acousticFrames, reference.acousticFrames)
+        XCTAssertEqual(wideResult.acousticFrames, reference.acousticFrames)
+        XCTAssertTrue(narrowResult.usedFastVocoder)
+        XCTAssertTrue(wideResult.usedFastVocoder)
+        XCTAssertNotNil(narrowResult.stageMilliseconds["Decoder_160"], "the 160 bucket serves 121-160 frames")
+        XCTAssertNil(narrowResult.stageMilliseconds["Decoder_200"])
+        XCTAssertNotNil(wideResult.stageMilliseconds["Decoder_200"], "without a 160 decoder the 200 bucket does")
+        XCTAssertNil(wideResult.stageMilliseconds["Decoder_160"])
+        XCTAssertEqual(narrowResult.samples.count, wideResult.samples.count)
+        XCTAssertGreaterThan(Self.correlation(narrowResult.samples, wideResult.samples), 0.99)
+        XCTAssertEqual(
+            20 * log10(Self.rms(narrowResult.samples) / Self.rms(wideResult.samples)), 0, accuracy: 0.25)
+        print(
+            "160 bucket: \(reference.acousticFrames) frames, correlation "
+                + "\(String(format: "%.5f", Self.correlation(narrowResult.samples, wideResult.samples))) with the 200 "
+                + "bucket; generator \(String(format: "%.1f", narrowResult.stageMilliseconds["FoldedGenerator", default: 0])) "
+                + "vs \(String(format: "%.1f", wideResult.stageMilliseconds["FoldedGenerator", default: 0])) ms")
     }
 
     /// A folded predict that throws disables the folded generator for the pipeline's life. That request

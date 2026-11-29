@@ -51,11 +51,12 @@ to keep the GPU route on OS 27.
 
 ### Folded ANE generator (Metal-free route)
 
-`KokoroGeneratorFold_120` and `KokoroGeneratorFold_200` are the iSTFTNet
-generator (the stage after `KokoroDecoderPre_<bucket>`) with its time axis
-folded into rows of at most 240 x_pre frames, so no tensor axis exceeds the
-Neural Engine's 16,384 limit and every op runs there (1641 / 1642 ops, none on
-the CPU or GPU). Rows ride the batch axis with a 10-frame halo of real
+`KokoroGeneratorFold_120`, `KokoroGeneratorFold_160` and `KokoroGeneratorFold_200`
+are the iSTFTNet generator (the stage after `KokoroDecoderPre_<bucket>`) with its
+time axis folded into rows of at most 240 x_pre frames (one row of 240, two of
+160, two of 200), so no tensor axis exceeds the Neural Engine's 16,384 limit and
+every op runs there (1641 / 1642 / 1642 ops, none on the CPU or GPU). Rows ride
+the batch axis with a 10-frame halo of real
 neighbour data on each side, and two masks give the AdaIN layers the exact
 whole-utterance statistics and the unfolded run's zero padding. The graph stops
 at the `conv_post` logits; `KokoroAneV3FoldedGenerator` folds the inputs
@@ -73,7 +74,15 @@ the ANE call and the host tail. The GPU route is unchanged. The packages are not
 published yet: they are loaded, without a hash check, from
 `<v3 root>/fold/KokoroGeneratorFold_<bucket>.mlmodelc` or the directory in
 `FLUIDAUDIO_KOKORO_FOLD_DIR` (a pinned manifest entry is the open TODO in
-`KokoroAneV3FoldedGenerator.directory`). When they are present the decoder
+`KokoroAneV3FoldedGenerator.directory`). The 160 bucket also needs
+`decoder/KokoroDecoderPre_160.mlmodelc`, which the pinned manifest does not know
+either (the TODO in `KokoroAneV3Assets.selectedFiles`): the pipeline discovers
+every `KokoroDecoderPre_<bucket>` in `decoder/`, keeps the buckets that also have
+a fold package, and serves a request from the smallest one that holds its
+frames, so 121-160 frames run the 160 pair once both bundles are in place
+(model-lab `models/kokoro-ane-fold/decoder`: the published 120/200 recipe at 160
+frames, 258 / 258 ops on the Neural Engine, 44 dB against the fp32 features like
+the published packages). When they are present the decoder
 buckets and `native-source.json` are downloaded on this route too. Mandarin
 never uses them (they hold the Kokoro-82M v1.0 generator; Mandarin runs
 v1.1-zh). Opt out per store or process-wide:
@@ -99,6 +108,25 @@ macOS 27.0):
 | "Your next meeting is the design review at four." | 133 (3.33 s) | 98.9 ms (Noise 35.3, Vocoder 53.9, Tail 1.7) | 66.2 ms (decoder 2.6, source 2.2, fold inputs 0.6, generator 53.3, tail 0.4) |
 | "The river was quiet that morning, and nobody spoke until the boats came in." | 190 (4.75 s) | 165.2 ms (Noise 51.3, Vocoder 74.2, Tail 2.3) | 96.4 ms (decoder 2.6, source 3.2, fold inputs 0.6, generator 52.7, tail 0.6) |
 
+The 160 bucket (`KokoroGeneratorFold_160` with `KokoroDecoderPre_160`) takes the
+121-160-frame requests, the first row above included, off the 200 package.
+Optimized build, `.aneTailCpu`, `af_heart`, M5 Pro / macOS 27.0, before and after
+interleaved, five processes per side, each the median of 5 warm passes; stage
+time is the sum of the timed stages, wall time the whole `synthesizeDetailed`
+call:
+
+| Text | Frames | Buckets 120/200 | Buckets 120/160/200 |
+| --- | --- | --- | --- |
+| "Your next meeting is the design review at four." | 133 (3.33 s) | 65.4 ms stage, 69.7 wall (decoder 2.6, source 2.2, generator 54.0) | 54.2 ms stage, 58.6 wall (decoder 2.2, source 2.2, generator 43.1) |
+| "The ferry leaves the harbor every hour until the light fades." | 153 (3.83 s) | 66.1 ms stage, 71.1 wall (generator 53.8) | 55.4 ms stage, 60.4 wall (generator 43.4) |
+| "The river was quiet that morning, and nobody spoke until the boats came in." | 190 (4.75 s) | 68.9 ms stage, 76.2 wall (generator 54.1; a static Albert bucket served its 80 tokens in this session) | 69.0 ms stage, 75.8 wall (generator 54.3): the 200 package, unchanged |
+
+Warm package time alone (FoldBench, median of 20): 30.5 ms for 120, 42.0 ms for
+160, 52.6 ms for 200. Against the same request rendered through the 200 bucket
+the 160 route correlates at 0.99997 with the level within 0.005 dB (the gated
+test below); in Python the chain scores 43-44 dB on three 134-158-frame
+captures (model-lab `reports/check-report-160.json`).
+
 Both rows of the second sentence include 29 ms of dynamic Albert (above the
 64-token bucket). The 120 package runs in 31 ms and the 200 package in 53 ms;
 133 frames already need the 200 package. CLI peak footprint for one synthesis
@@ -118,11 +146,14 @@ Verified on M5 Pro / macOS 27.0 only: the packages use the native `sin`
 Snake; ANE generations without it (M1, M2, A14 per mattmireles) are untested
 and may need the `poly` export.
 
-The unit tests (`KokoroAneV3FoldedGeneratorTests`) cover the geometry, masks,
+The unit tests (`KokoroAneV3FoldedGeneratorTests`) cover the geometry (120, 160
+and 200), the bucket discovery and choice (121-160 frames go to 160), masks,
 space-to-depth, fold/unfold and tail; set `KOKORO_FOLD_FEEDS_DIR` to the
 model-lab `build/feeds` directory to compare them with the Python export and,
 with the packages present, run them on the ANE against the fp32 reference.
-`FLUIDAUDIO_RUN_KOKORO_V3=1` adds the folded-route-versus-base-chain check.
+`FLUIDAUDIO_RUN_KOKORO_V3=1` adds the folded-route-versus-base-chain check and,
+with the 160 bundles present, the 160-versus-200-bucket rendering check
+(`Decoder_160` served the pass, correlation above 0.99, level within 0.25 dB).
 
 Hybrid does not mean `.all`, and CPU+ANE still allows CPU fallback. Selected
 M5 Pro / macOS 27.0 runs on the `.aneTailGpu` route measured 49.45 / 35.85 / 53.97 ms median for the English /

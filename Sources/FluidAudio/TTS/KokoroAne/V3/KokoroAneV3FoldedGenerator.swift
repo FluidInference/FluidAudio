@@ -82,8 +82,9 @@ struct KokoroAneV3FoldedGenerator {
         /// Row that owns global x_pre frame `frame` (the last row also owns the frames past the end).
         func owner(ofFrame frame: Int) -> Int { min(max(frame, 0) / core, rows - 1) }
 
-        /// Geometry of the package for a masked-decoder bucket (acoustic frames): rows of at most
-        /// 240 x_pre frames with a halo of 10. 120 → one row of 240; 200 → two rows of 200.
+        /// Geometry of the package for a masked-decoder bucket (acoustic frames): the fewest rows of at
+        /// most 240 x_pre frames, with a halo of 10. 120 → one row of 240; 160 → two rows of 160;
+        /// 200 → two rows of 200. The model-lab export (`fold_generator.BUCKETS`) uses the same table.
         static func forBucket(_ bucket: Int) -> Geometry? {
             let capacity = bucket * 2
             guard capacity > 0 else { return nil }
@@ -332,7 +333,7 @@ struct KokoroAneV3FoldedGenerator {
     /// otherwise `<v3 root>/fold`. `nil` when the folded generator is off (`enabled` false or the
     /// environment opt-out), and for Mandarin: the packages hold the Kokoro-82M v1.0 generator,
     /// which English, Spanish, French and Japanese share, while Mandarin runs v1.1-zh.
-    // TODO(kokoro-ane-fold): publish `fold/KokoroGeneratorFold_{120,200}` to
+    // TODO(kokoro-ane-fold): publish `fold/KokoroGeneratorFold_{120,160,200}` to
     // FluidInference/kokoro-82m-coreml and add them to the pinned v3 manifest (schema bump +
     // hashes) so `KokoroAneV3Assets.ensure` fetches and verifies them like the decoder buckets.
     // Until then the packages are loaded from this directory without a hash check.
