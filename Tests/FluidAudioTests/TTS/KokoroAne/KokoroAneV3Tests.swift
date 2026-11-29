@@ -295,6 +295,31 @@ final class KokoroAneV3Tests: XCTestCase {
         await mandarin.cleanup()
     }
 
+    /// #1182: the fast generator spoke 1.5x (+3.5 dB) louder than the base chain, whose level
+    /// matches the PyTorch reference. Both routes must now match.
+    func testFastGeneratorMatchesTheBaseChainLevel() async throws {
+        try XCTSkipUnless(
+            ProcessInfo.processInfo.environment["FLUIDAUDIO_RUN_KOKORO_V3"] == "1",
+            "Explicitly enable the bounded real-model integration check")
+        try XCTSkipIf(
+            ProcessInfo.processInfo.environment["KOKORO_V3_TEST_UNITS"] == "aneTailCpu",
+            "Needs the GPU route, which aborts on some macOS 27.0.1 Macs (#1103)")
+        let directory = ProcessInfo.processInfo.environment["KOKORO_V3_TEST_CACHE"].map { URL(fileURLWithPath: $0) }
+        let fast = KokoroAneManager(directory: directory, computeUnits: .aneTailGpu, version: .v3)
+        let base = KokoroAneManager(directory: directory, computeUnits: .aneTailCpu, version: .v3)
+        let text = "The river was quiet that morning, and nobody spoke until the boats came in."
+        let fastResult = try await fast.synthesizeDetailed(text: text)
+        let baseResult = try await base.synthesizeDetailed(text: text)
+        XCTAssertTrue(fastResult.usedFastVocoder)
+        XCTAssertFalse(baseResult.usedFastVocoder)
+        func rms(_ samples: [Float]) -> Double {
+            (samples.reduce(0) { $0 + Double($1) * Double($1) } / Double(samples.count)).squareRoot()
+        }
+        XCTAssertEqual(20 * log10(rms(fastResult.samples) / rms(baseResult.samples)), 0, accuracy: 0.25)
+        await fast.cleanup()
+        await base.cleanup()
+    }
+
     /// The real-model test runs the OS default routing. Set
     /// `KOKORO_V3_TEST_UNITS=aneTailGpu` or `aneTailCpu` to run the other one;
     /// the GPU route aborts on some macOS 27.0.1 Macs (#1103). `cpuStages` runs
