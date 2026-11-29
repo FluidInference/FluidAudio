@@ -116,6 +116,43 @@ public struct KokoroAneSynthesisResult: Sendable {
         self.usedFastVocoder = usedFastVocoder
     }
 
+    /// This result less its leading silent acoustic frames (frame RMS below
+    /// `threshold`, -60 dBFS by default), at most the BOS token's frames.
+    ///
+    /// Every pass starts with Kokoro's utterance-initial silence: 12–13 of the
+    /// 13–16 BOS frames (about 300 ms) hold nothing above -60 dBFS, and the first
+    /// word starts inside the last one to three. A single pass has no such gap
+    /// between sentences, so when v3 renders a text one sentence per pass the
+    /// joins carried 790 ms of pause against the single pass's 360–485 ms. Dropping
+    /// the silence brings them to 455–495 ms. The frames come off the BOS duration, so
+    /// `samples`, `acousticFrames` and `predictedDurations` stay consistent. The
+    /// first frame is dropped whenever the second is silent: the CPU-route iSTFT
+    /// sometimes writes a faint burst (-48 dBFS) into its first hop.
+    func droppingLeadingSilence(threshold: Float = 1e-3) -> KokoroAneSynthesisResult {
+        guard acousticFrames > 0, samples.count % acousticFrames == 0, let bos = predictedDurations.first else {
+            return self
+        }
+        let samplesPerFrame = samples.count / acousticFrames
+        let cap = min(Int(bos), acousticFrames)
+        func silent(_ frame: Int) -> Bool {
+            let start = frame * samplesPerFrame
+            let energy = samples[start..<(start + samplesPerFrame)].reduce(Float(0)) { $0 + $1 * $1 }
+            return (energy / Float(samplesPerFrame)).squareRoot() < threshold
+        }
+        var dropped = 0
+        while dropped < cap, (dropped == 0 && cap > 1) ? (silent(0) || silent(1)) : silent(dropped) {
+            dropped += 1
+        }
+        guard dropped > 0 else { return self }
+        var durations = predictedDurations
+        durations[0] -= Int32(dropped)
+        return KokoroAneSynthesisResult(
+            samples: Array(samples[(dropped * samplesPerFrame)...]), sampleRate: sampleRate,
+            encoderTokens: encoderTokens, acousticFrames: acousticFrames - dropped, timings: timings,
+            inputIds: inputIds, predictedDurations: durations, normalizedText: normalizedText, phonemes: phonemes,
+            usedFastVocoder: usedFastVocoder)
+    }
+
     /// Join per-chunk results in order: samples, ids and durations are
     /// concatenated; token/frame counts and stage timings are summed. Level is
     /// left untouched (no per-chunk normalization). Text fields are left empty

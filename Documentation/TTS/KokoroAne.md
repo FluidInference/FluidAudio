@@ -118,7 +118,8 @@ frames. Above 200 frames (five seconds of generated audio), synthesis uses
 the original vocoder and tail; on a Metal-free routing (the OS 27 default)
 every request does. The overall input limit remains 510 phonemes;
 V3 also rejects requests exceeding 2,000 predicted acoustic frames.
-On the GPU routing, chunk longer speech upstream to benefit from the fast path.
+The text API keeps every pass inside those buckets by rendering a sentence or
+two at a time (next section); phoneme input is rendered as given.
 
 ```swift
 let result = try await english.synthesizeDetailed(text: "Hello world.")
@@ -160,6 +161,60 @@ repeats each token's `d` and `t_en` columns over its predicted frames, and
 the graph trapped in BNNS (`EXC_BREAKPOINT` in `BNNSGraphContextExecute_v2`) whenever
 a chunk had exactly 48 tokens, the graph's default shape: about one English sentence
 in twenty (#1172, M5 on macOS 26.7.2 and 27.2.1).
+
+### Sentence chunking and streaming
+
+On v3 the text API renders one or more whole sentences per pass. After
+normalization and G2P, `KokoroAneSentenceChunker` cuts the phoneme string
+after sentence punctuation (`.` `!` `?`, with closing marks such as `”`
+attached), merges consecutive sentences while they fit 62 phonemes (the
+64-token Albert bucket less BOS/EOS), and only splits a sentence longer than
+that, first at clause marks (`,` `;` `:` `…` `—`), then at whitespace. Every
+chunk ends with the mark it was cut after, so Kokoro predicts that mark's
+pause inside the chunk; `setPunctuationPauses` and the Mandarin `、`/`，`
+sources apply per chunk. The legacy runtime keeps its 510-phoneme pieces.
+
+Each chunk runs Albert on the static buckets, so the flexible base Albert is
+never used for text input, and on the GPU route every chunk fits a decoder
+bucket, so a paragraph takes the fast vocoder that one pass over it could not.
+Chunks are joined by concatenation. Each pass ends in the silence Kokoro
+predicts for its final mark and starts from silence, and the seams measured no
+step (max |x[n]-x[n-1]| within 5 ms of a join ≤ 0.001, against a file median of
+0.021 per 10 ms window), so there is no crossfade. Each pass also opens with
+Kokoro's utterance-initial silence, 12–13 frames below -60 dBFS, which a
+single pass does not have between sentences: with it the inter-sentence pause
+was 790 ms against the single pass's 360–485 ms, so every chunk after the
+first drops those frames off its BOS duration (`droppingLeadingSilence`), and
+the pause is 455–495 ms. Short utterances are spoken a little faster than a
+long one, so the eight sentences come out 3.7% shorter than the single pass
+(20.2 s against 21.0 s); two sentences come out the same length.
+
+`synthesizeStream` delivers each chunk as it is synthesized, so playback can
+start after the first sentence:
+
+```swift
+let manager = KokoroAneManager(version: .v3)
+try await manager.initialize()
+for try await chunk in manager.synthesizeStream(text: paragraph) {
+    player.enqueue(chunk.samples)  // 24 kHz mono Float32; chunk.phonemes is this chunk's string
+}
+```
+
+Concatenating the elements (samples, ids, durations in order) gives
+`synthesizeDetailed`'s result. Leaving the loop or cancelling the task stops
+synthesis before the next chunk. Eight Harvard sentences (21 s of audio), M5
+Pro, macOS 27.0, warm, text frontend included, median of five:
+
+| Route | One 838-frame pass (before) | Eight chunks, total | First chunk | Peak footprint (before → after) |
+| --- | --- | --- | --- | --- |
+| `.aneTailCpu` | 877 ms | 699–720 ms | 118–120 ms | 1102 → 359 MB in the test process; 910 → 310 MB for the release CLI |
+| `.aneTailGpu` | 1189 ms (base chain) | 294–321 ms (fast vocoder) | 68–76 ms | 2396 → 526 MB in the test process |
+
+Two sentences (4.7 s): 174 → 161 ms on `.aneTailCpu`, 85 → 69 ms on
+`.aneTailGpu`, first chunk 80 and 37 ms. Parakeet transcribes the chunked
+paragraph at 1.56% WER (one word) against 3.12% for the single pass on both
+routes; the two-sentence text is 0% either way.
+The real-model check is `FLUIDAUDIO_RUN_KOKORO_V3=1 swift test --filter KokoroAneV3StreamTests`.
 
 The bounded real-model integration test is opt-in with
 `FLUIDAUDIO_RUN_KOKORO_V3=1 swift test --filter KokoroAneV3Tests`.
@@ -693,9 +748,9 @@ abbreviated. In French, CharsiuG2P reads `pH` as a word.
 
 ## Limits
 
-- **Phonemes:** ≤ 510 IPA / Bopomofo chars per call (ALBERT context = 512
-  incl. BOS/EOS). No built-in chunker — split upstream if you need longer
-  inputs.
+- **Phonemes:** ≤ 510 IPA / Bopomofo chars per pass (ALBERT context = 512
+  incl. BOS/EOS). The text API chunks longer input itself (v3: a sentence or
+  two per pass, see above); `synthesizeFromPhonemes` is strict.
 - **Voices:** any pack in the variant's catalog (`KokoroAneVariant.knownVoices`): 54 English (converted on first use), 103 Mandarin, 5 Japanese, 3 Spanish, 1 French. See "Voice packs" above.
 - **Custom lexicon / SSML / Markdown overrides:** not supported. The pipeline
   goes `text → G2P → phonemes → token ids` with no interception point.

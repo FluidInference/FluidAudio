@@ -19,7 +19,10 @@ import Foundation
 ///   * IPA input capped at 512 tokens. The high-level text API
 ///     (``synthesize(text:voice:speed:)`` / ``synthesizeDetailed(text:voice:speed:)``)
 ///     auto-chunks longer prompts at whitespace / pause punctuation (#712, #940);
-///     the low-level ``synthesizeFromPhonemes(_:voice:speed:)`` stays strict
+///     ``KokoroAneVersion/v3`` renders one or more whole sentences per pass
+///     (``KokoroAneSentenceChunker``), and ``synthesizeStream(text:voice:speed:)``
+///     delivers each chunk as it is synthesized. The low-level
+///     ``synthesizeFromPhonemes(_:voice:speed:)`` stays strict
 ///     and throws ``KokoroAneError/phonemeSequenceTooLong(_:)`` past the cap.
 ///   * Loads from HF path `kokoro-82m-coreml/ANE/` (English, Spanish,
 ///     French), `ANE-zh/` (Mandarin) or `ANE-ja/` (Japanese).
@@ -319,22 +322,13 @@ public actor KokoroAneManager {
         voice: String? = nil,
         speed: Float = KokoroAneConstants.defaultSpeed
     ) async throws -> KokoroAneSynthesisResult {
-        let frontend = try await resolveFrontend(for: text)
-        // Chunk after normalization / G2P so written forms are never split; the
-        // cap is in Unicode scalars, as the vocab encoder counts it (#712, #940).
-        let chunks = Self.chunks(of: frontend.phonemes, sources: frontend.punctuationSources)
-        guard chunks.count > 1 else {
-            return try await runChain(
-                phonemes: frontend.phonemes, normalizedText: frontend.normalizedText, voice: voice, speed: speed,
-                punctuationSources: frontend.punctuationSources)
-        }
         var parts: [KokoroAneSynthesisResult] = []
-        for chunk in chunks {
-            try Task.checkCancellation()
-            parts.append(
-                try await runChain(
-                    phonemes: chunk.phonemes, normalizedText: nil, voice: voice, speed: speed,
-                    punctuationSources: chunk.sources))
+        let frontend = try await synthesizeChunks(text: text, voice: voice, speed: speed) { parts.append($0) }
+        guard parts.count > 1 else {
+            guard let only = parts.first else {
+                throw KokoroAneError.inputProcessingFailed("No phonemes to synthesize for '\(text)'.")
+            }
+            return only
         }
         var result = KokoroAneSynthesisResult.concatenating(parts)
         result.normalizedText = frontend.normalizedText
@@ -342,15 +336,91 @@ public actor KokoroAneManager {
         return result
     }
 
-    /// `phonemes` split to the per-pass cap, each chunk with the
-    /// `sources` inside it rebased to the chunk.
+    /// Text → one ``KokoroAneSynthesisResult`` per chunk, delivered as each chunk
+    /// is synthesized, so playback can start before the whole text is rendered.
+    ///
+    /// The chunks are the ones ``synthesizeDetailed(text:voice:speed:)`` renders:
+    /// on ``KokoroAneVersion/v3`` one or more whole sentences of at most 62
+    /// phonemes (``KokoroAneSentenceChunker``), on the legacy runtime pieces of up
+    /// to 510 phonemes; a short text is a single chunk. Concatenating the elements
+    /// (samples, ids, durations in order) gives the detailed result's audio. Each
+    /// element carries its own `phonemes` and the full `normalizedText`.
+    ///
+    /// Synthesis runs ahead of the consumer and buffers finished chunks. Cancelling
+    /// the consuming task, or leaving the `for await` loop, cancels synthesis: no
+    /// further chunk starts, and the chunk in flight is abandoned at its next stage
+    /// boundary without being delivered. Errors end the stream after the chunks
+    /// already delivered. The manager stays usable afterwards.
+    public nonisolated func synthesizeStream(
+        text: String,
+        voice: String? = nil,
+        speed: Float = KokoroAneConstants.defaultSpeed
+    ) -> AsyncThrowingStream<KokoroAneSynthesisResult, Error> {
+        AsyncThrowingStream { continuation in
+            let task = Task {
+                do {
+                    _ = try await self.synthesizeChunks(text: text, voice: voice, speed: speed) {
+                        continuation.yield($0)
+                    }
+                    continuation.finish()
+                } catch {
+                    continuation.finish(throwing: error)
+                }
+            }
+            continuation.onTermination = { _ in task.cancel() }
+        }
+    }
+
+    /// Frontend, chunking and one chain pass per chunk, handing each chunk's result
+    /// to `deliver` in order. Returns the resolved frontend output. Checks for
+    /// cancellation before every chunk.
+    private func synthesizeChunks(
+        text: String, voice: String?, speed: Float, deliver: (KokoroAneSynthesisResult) -> Void
+    ) async throws -> (normalizedText: String?, phonemes: String) {
+        let frontend = try await resolveFrontend(for: text)
+        // Chunk after normalization / G2P so written forms are never split; the
+        // cap is in Unicode scalars, as the vocab encoder counts it (#712, #940).
+        let chunks = Self.chunks(of: frontend.phonemes, sources: frontend.punctuationSources, version: store.version)
+        guard chunks.count > 1 else {
+            deliver(
+                try await runChain(
+                    phonemes: frontend.phonemes, normalizedText: frontend.normalizedText, voice: voice, speed: speed,
+                    punctuationSources: frontend.punctuationSources))
+            return (frontend.normalizedText, frontend.phonemes)
+        }
+        for (index, chunk) in chunks.enumerated() {
+            try Task.checkCancellation()
+            var part = try await runChain(
+                phonemes: chunk.phonemes, normalizedText: frontend.normalizedText, voice: voice, speed: speed,
+                punctuationSources: chunk.sources)
+            // Joins are plain concatenation: each chunk ends in the silence Kokoro
+            // predicts for its final mark and starts from silence, with no step at
+            // the seam (measured below the file's median sample-to-sample change).
+            // The next chunk's utterance-initial silence is dropped so the pause
+            // between sentences matches a single pass (see `droppingLeadingSilence`).
+            if index > 0, store.version == .v3 { part = part.droppingLeadingSilence() }
+            deliver(part)
+        }
+        return (frontend.normalizedText, frontend.phonemes)
+    }
+
+    /// `phonemes` split for one chain pass each, every chunk with the `sources`
+    /// inside it rebased to the chunk. The legacy chain takes pieces up to the
+    /// 510-phoneme cap; v3 takes sentences packed to its 64-token static Albert
+    /// bucket (``KokoroAneSentenceChunker``), which keeps every pass on the ANE
+    /// buckets and the short vocoder path.
     static func chunks(
-        of phonemes: String, sources: [Int: Character]?
+        of phonemes: String, sources: [Int: Character]?, version: KokoroAneVersion
     ) -> [(phonemes: String, sources: [Int: Character]?)] {
         let scalars = phonemes.unicodeScalars.map(Character.init)
-        return PhonemeChunker.chunkRanges(scalars, maxLength: KokoroAneConstants.maxPhonemeLength).map {
-            KokoroAnePauses.piece(of: scalars, $0, sources: sources)
+        let ranges: [Range<Int>]
+        switch version {
+        case .v3:
+            ranges = KokoroAneSentenceChunker.chunkRanges(scalars, maxLength: KokoroAneSentenceChunker.v3MaxPhonemes)
+        case .legacy:
+            ranges = PhonemeChunker.chunkRanges(scalars, maxLength: KokoroAneConstants.maxPhonemeLength)
         }
+        return ranges.map { KokoroAnePauses.piece(of: scalars, $0, sources: sources) }
     }
 
     /// Resolve the exact phoneme string ``synthesize(text:voice:speed:)``
