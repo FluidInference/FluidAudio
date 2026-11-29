@@ -142,9 +142,9 @@ enum KokoroAneArrays {
                 munmap(base, mappedBytes)
                 throw KokoroAneError.inputProcessingFailed("guard-page mprotect failed")
             }
-            // Anonymous pages are already zeroed.
-            let start = Int(bitPattern: guardStart) - dataBytes
-            buffer = UnsafeMutableRawPointer(bitPattern: start & ~63)!
+            // Anonymous pages are already zeroed. `base` is page-aligned, so rounding the
+            // offset down to 64 bytes keeps the start 64-byte aligned.
+            buffer = base + ((dataPages * page - dataBytes) & ~63)
             deallocator = { _ in munmap(base, mappedBytes) }
         }
         let array = try MLMultiArray(
@@ -159,17 +159,24 @@ enum KokoroAneArrays {
 
     // MARK: - Overread-safety tag
 
-    nonisolated(unsafe) private static var overreadSafeKey: UInt8 = 0
+    /// Its address is the associated-object key: stable for the process, with no mutable state.
+    private final class OverreadSafeKey: Sendable {
+        static let shared = OverreadSafeKey()
+    }
+
+    private static var overreadSafeKey: UnsafeRawPointer {
+        UnsafeRawPointer(Unmanaged.passUnretained(OverreadSafeKey.shared).toOpaque())
+    }
 
     private static func markOverreadSafe(_ array: MLMultiArray) {
-        objc_setAssociatedObject(array, &overreadSafeKey, true, .OBJC_ASSOCIATION_RETAIN_NONATOMIC)
+        objc_setAssociatedObject(array, overreadSafeKey, true, .OBJC_ASSOCIATION_RETAIN_NONATOMIC)
     }
 
     /// True when `array` came from ``makeArray(shape:dataType:allocation:)``
     /// with slack or a guard page, so a BNNS overread past its end is
     /// harmless (slack) or caught at once (guard).
     static func isOverreadSafe(_ array: MLMultiArray) -> Bool {
-        (objc_getAssociatedObject(array, &overreadSafeKey) as? Bool) == true
+        (objc_getAssociatedObject(array, overreadSafeKey) as? Bool) == true
     }
 
     /// Debug check run before every chain prediction: each input must be
@@ -178,12 +185,14 @@ enum KokoroAneArrays {
     /// bring back the OS 27 libBNNS overread crash (#889, #950) or its NaN
     /// variant (#1037, where the v3 builders dropped the slack).
     static func assertOverreadSafe(_ inputs: [String: MLMultiArray], stage: String) {
+        #if DEBUG
         guard InputAllocation.current != .exact else { return }
         for (name, array) in inputs where !isOverreadSafe(array) {
             assertionFailure(
                 "Kokoro ANE \(stage) input '\(name)' was not built by KokoroAneArrays.makeArray; "
                     + "an unpadded input can segfault in libBNNS on OS 27 (#889)")
         }
+        #endif
     }
 
     // MARK: - Float16 (UInt16-backed) builders

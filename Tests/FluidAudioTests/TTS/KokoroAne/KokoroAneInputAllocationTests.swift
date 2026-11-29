@@ -13,6 +13,7 @@ final class KokoroAneInputAllocationTests: XCTestCase {
     // MARK: - Every builder tags its output
 
     func testLegacyBuildersAreOverreadSafe() throws {
+        try XCTSkipIf(KokoroAneArrays.InputAllocation.current == .exact, "Exact allocation does not tag arrays")
         let shape = [1, 256, 20 * 416]  // Vocoder x_source_0 at T = 416: whole 16 KB pages
         let total = shape.reduce(1, *)
         let source = try MLMultiArray(shape: shape.map(NSNumber.init), dataType: .float32)
@@ -30,6 +31,7 @@ final class KokoroAneInputAllocationTests: XCTestCase {
     }
 
     func testV3BuildersAreOverreadSafe() throws {
+        try XCTSkipIf(KokoroAneArrays.InputAllocation.current == .exact, "Exact allocation does not tag arrays")
         let shape = [1, 2, 3]
         let source = try KokoroAneV3Arrays.float16Array(shape: shape, from: [1, 2, 3, 4, 5, 6])
         let arrays: [MLMultiArray] = [

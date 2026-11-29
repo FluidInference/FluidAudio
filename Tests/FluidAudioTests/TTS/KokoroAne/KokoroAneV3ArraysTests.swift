@@ -9,6 +9,9 @@ final class KokoroAneV3ArraysTests: XCTestCase {
     /// overread reads zeros instead of stale bytes (#1037: Vocoder `x_source_1`
     /// at T = 233 came back all-NaN without it).
     func testBuildersCarryZeroedTailSlack() throws {
+        try XCTSkipUnless(
+            KokoroAneArrays.InputAllocation.current == .tailSlack,
+            "Tail slack exists only in the default input allocation")
         let shape = [1, 128, 120 * 233 + 1]
         let total = shape.reduce(1, *)
         let source = try MLMultiArray(shape: shape.map(NSNumber.init), dataType: .float32)
