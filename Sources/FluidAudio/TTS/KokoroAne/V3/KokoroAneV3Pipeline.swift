@@ -266,7 +266,9 @@ final class KokoroAneV3Pipeline {
         }
         let audio: [Float]
         if let generatedAudio {
-            audio = Arrays.readFloats(generatedAudio)
+            // The generator's own iSTFT lacks the COLA correction `KokoroTail_v2` applies, so its
+            // output was 1.5x the base chain and the PyTorch reference, +3.5 dB (#1182).
+            audio = Arrays.readFloats(generatedAudio).map { $0 * Self.generatorColaGain }
         } else if let xPre {
             let tail = try predict("Tail", ["x_pre": Self.single(xPre)])
             audio = try Arrays.readFloats(Self.array(tail, "audio"))
@@ -280,6 +282,10 @@ final class KokoroAneV3Pipeline {
             samples: audio, acousticFrames: frames, durationFrames: durations, stageMilliseconds: timings,
             usedFastVocoder: bucket != nil)
     }
+    /// `KokoroTail_v2`'s COLA correction: a Hann window's squared overlap sums to 1.5 at
+    /// n_fft 20 and hop 5.
+    static let generatorColaGain: Float = 2 / 3
+
     private static func array(_ output: MLFeatureProvider, _ name: String) throws -> MLMultiArray {
         guard let value = output.featureValue(for: name)?.multiArrayValue else {
             throw KokoroAneV3Error.missingOutput(name)

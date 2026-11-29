@@ -39,8 +39,8 @@ every length. Warm model time on M5 Pro / macOS 27.0, English, `af_heart`:
 | 13.05 s (base chain on both) | 691.6 ms | 537.6 ms | n/a |
 
 Twenty Harvard sentences round-trip through Parakeet at 0% WER on both
-routes. `.aneTailCpu` output matches the legacy chain's level; the fast
-generator's output is about 3.5 dB louder. Pass `computeUnits: .aneTailGpu`
+routes. Both routes speak at the legacy chain's level, which matches the
+PyTorch reference: the fast generator used to be 1.5x louder (+3.5 dB, #1182). Pass `computeUnits: .aneTailGpu`
 to keep the GPU route on OS 27.
 
 Hybrid does not mean `.all`, and CPU+ANE still allows CPU fallback. Selected
