@@ -167,11 +167,15 @@ confirmed workaround. Physical-device validation remains outstanding for this op
 ## Legacy seven-stage runtime
 
 Splits Kokoro 82M into seven Core ML stages. The legacy default requests
-CPU+ANE for Albert, Alignment, Prosody and Vocoder, and CPU-only for PostAlbert
-(#1200). Noise/Tail request
-CPU+GPU on older OS versions and CPU-only on OS 27+. Core ML decides placement;
+CPU+ANE for Albert, Prosody and Vocoder, and CPU-only for PostAlbert (#1200).
+Noise/Tail request CPU+GPU on older OS versions and CPU-only on OS 27+. Core ML decides placement;
 these policies do not imply that every eligible stage runs on ANE. See the
 [historical benchmark results](Benchmarks.md#historical-corpus-benchmark-setup).
+
+Alignment runs as the same native copy as v3, bit for bit with the graph: under
+`.cpuAndNeuralEngine` the `KokoroAlignment` graph trapped in BNNS on 48-token
+chunks (#1172, #1201). The graph is still downloaded and loaded but never run, so
+`alignment` has no effect on synthesis.
 
 Derived from [laishere/kokoro-coreml](https://github.com/laishere/kokoro-coreml),
 used with the author's permission. Conversion lives in
@@ -417,7 +421,7 @@ Japanese:  text → MeCab (unidic-lite) → Cutlet rules → Kokoro IPA → voca
         ┌─────────────────────────────────────────────────────────────────┘
         ▼
   ┌──────────┐  ┌────────────┐  ┌───────────┐
-  │  Albert  │→ │ PostAlbert │→ │ Alignment │      ANE
+  │  Albert  │→ │ PostAlbert │→ │ Alignment │      ANE (Alignment: Swift copy)
   └──────────┘  └────────────┘  └───────────┘
                                        │
         ┌──────────────────────────────┘
@@ -432,7 +436,7 @@ Japanese:  text → MeCab (unidic-lite) → Cutlet rules → Kokoro IPA → voca
 |--------------|---------------------|------------------------------|--------------------------|
 | Albert       | input_ids           | albert hidden states         | `cpuAndNeuralEngine`     |
 | PostAlbert   | albert + style_s    | duration + d_en              | `cpuOnly`                |
-| Alignment    | duration            | en (T_a frames)              | `cpuAndNeuralEngine`     |
+| Alignment    | duration            | en (T_a frames)              | native Swift copy        |
 | Prosody      | en + style_s        | F0, N (fp16)                 | `all`                    |
 | Noise        | F0, N + style_timbre| har, noise (fp32)            | `all`                    |
 | Vocoder      | har, noise + timbre | x_pre (fp16)                 | `cpuAndNeuralEngine`     |

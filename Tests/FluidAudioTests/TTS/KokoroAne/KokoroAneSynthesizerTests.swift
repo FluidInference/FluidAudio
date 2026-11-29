@@ -201,6 +201,24 @@ final class KokoroAneSynthesizerTests: XCTestCase {
         XCTAssertGreaterThan(peak, 0.001, "Synth produced silence")
     }
 
+    /// #1201: these sentences come to 48 tokens, where the `KokoroAlignment` graph traps in
+    /// BNNS under `.cpuAndNeuralEngine` (#1172). The legacy chain now copies Alignment natively.
+    func testSynthesizesSentencesOfFortyEightTokens() async throws {
+        try XCTSkipUnless(
+            shouldRunHeavy,
+            "Set FLUIDAUDIO_RUN_KOKOROANE_E2E=1 to run end-to-end Kokoro-ANE synth tests."
+        )
+
+        let manager = KokoroAneManager()
+        for text in [
+            "Your next meeting is the design review at four.", "Lunch with Sam moves to three, so plan ahead.",
+        ] {
+            let result = try await manager.synthesizeDetailed(text: text)
+            XCTAssertEqual(result.encoderTokens, 48, text)
+            XCTAssertFalse(result.samples.isEmpty, text)
+        }
+    }
+
     func testSynthesizeProducesWavData() async throws {
         try XCTSkipUnless(
             shouldRunHeavy,

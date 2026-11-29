@@ -93,21 +93,18 @@ public struct KokoroAneSynthesizer {
                 have: tA, cap: KokoroAneConstants.maxAcousticFrames)
         }
 
-        let predDurArr = try KokoroAneArrays.int32Array(
-            shape: [1, predDur.count], from: predDur)
         let dArr = try rebuild16(postOut, key: "d", stage: .postAlbert)
         let tEnArr = try rebuild16(postOut, key: "t_en", stage: .postAlbert)
 
         // ── 3: Alignment ─────────────────────────────────────────────
+        // Copied natively, like v3 (#1198): the `KokoroAlignment` graph traps in BNNS
+        // under `.cpuAndNeuralEngine` whenever a chunk has exactly 48 tokens (#1172,
+        // #1201). The copy gives the graph's output bit for bit.
         try Task.checkCancellation()
-        let alignModel = try await store.model(for: .alignment)
-        let alignOut = try await predict(
-            stage: .alignment, model: alignModel,
-            inputs: ["pred_dur": predDurArr, "d": dArr, "t_en": tEnArr],
-            timing: &timings.alignment
-        )
-        let enArr = try rebuild16(alignOut, key: "en", stage: .alignment)
-        let asrArr = try rebuild16(alignOut, key: "asr", stage: .alignment)
+        let clock = ContinuousClock()
+        let alignStart = clock.now
+        let (enArr, asrArr) = try KokoroAneV3Alignment.expand(d: dArr, tEn: tEnArr, durations: predDur)
+        timings.alignment = milliseconds(alignStart.duration(to: clock.now))
 
         // ── 4: Prosody ───────────────────────────────────────────────
         try Task.checkCancellation()

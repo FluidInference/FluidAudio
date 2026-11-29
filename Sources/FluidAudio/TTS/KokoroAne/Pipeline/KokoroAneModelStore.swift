@@ -22,6 +22,8 @@ import Foundation
 public struct KokoroAneComputeUnits: Sendable, Equatable {
     public var albert: MLComputeUnits
     public var postAlbert: MLComputeUnits
+    /// Neither runtime runs the `KokoroAlignment` graph: both copy Alignment natively
+    /// (#1172, #1201). The legacy chain still loads it with these units.
     public var alignment: MLComputeUnits
     public var prosody: MLComputeUnits
     public var noise: MLComputeUnits
