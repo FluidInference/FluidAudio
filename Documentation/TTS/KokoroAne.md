@@ -349,9 +349,16 @@ while the Neural Engine holds the generator, and within a chunk the native
 source is built beside the decoder predict; results stay in order, each chunk
 is delivered as soon as its decode finishes, cancellation stops both stages at
 their next boundary, and a failed encode of chunk k+1 is reported after chunk
-k has been delivered. The output is the one a sequential pass produces (bit
-for bit on the CPU stages; the fp16 ANE stages vary run to run by about 1e-3
-either way, see `KokoroAneV3PipeliningTests`). Eight Harvard sentences (21 s of audio), M5
+k has been delivered. The output is the sequential build's, sample for sample
+(the eight-sentence paragraph and a short sentence were bit-identical on both
+routes; `KokoroAneV3PipeliningTests` checks the pipelined paragraph against one
+pass at a time). Measured on the M5 Pro, macOS 27.0, optimized build, five
+processes of each build interleaved, seven timed passes each, median of the
+per-process medians: the eight sentences 360 → 308 ms on `.aneTailCpu` with
+the folded generator and 289 → 237 ms on `.aneTailGpu`, two sentences 89 → 81
+and 73 → 65 ms, the first chunk unchanged (75 and 66 ms), and a single short
+sentence 59 → 56 and 41 → 39 ms from the native source running beside the
+decoder. Eight Harvard sentences (21 s of audio), M5
 Pro, macOS 27.0, warm, text frontend included, median of five:
 
 | Route | One 838-frame pass (before) | Eight chunks, total | First chunk | Peak footprint (before → after) |
