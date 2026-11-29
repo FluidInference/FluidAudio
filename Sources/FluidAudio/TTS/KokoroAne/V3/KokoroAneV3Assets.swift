@@ -7,6 +7,10 @@ import Foundation
 enum KokoroAneV3Assets {
     static let revision = "6c0750dd02ef9d981fb82f147d784a3f171755ee"
     static let baseRevision = "006395f65025af251858b1ab0a7178a6a1e73f9f"
+    /// The fp32 `KokoroVocoder_v2` (#1135) was published after ``baseRevision`` was pinned, so it is
+    /// fetched from its own immutable revision (the commit that added it to `ANE`, `ANE-ja` and
+    /// `ANE-zh`) into the same `base/` folder; see ``vocoderFloat32Prefix(_:)``.
+    static let vocoderFloat32Revision = "89102029b6d998c48a76a613805905a9704f1055"
     static let repository = "FluidInference/kokoro-82m-coreml"
 
     struct File: Codable, Sendable {
@@ -121,7 +125,7 @@ enum KokoroAneV3Assets {
     /// `base/KokoroAlbert.mlpackage/Data/...`), the sibling compiled bundle the
     /// pipeline writes (`<root>/fast/KokoroAlbert_32.mlmodelc`). `nil` for any
     /// file outside a `.mlpackage`: loose assets, and the published compiled
-    /// bundles (Prosody_v2, Tail_v2, zh Noise_v2) that have no source.
+    /// bundles (Prosody_v2, Tail_v2, zh Noise_v2, Vocoder_v2) that have no source.
     static func compiledBundleURL(forSourceFile path: String, root: URL) -> URL? {
         guard let range = path.range(of: ".mlpackage/") else { return nil }
         return root.appendingPathComponent(String(path[..<range.lowerBound]) + ".mlmodelc")
@@ -187,7 +191,11 @@ enum KokoroAneV3Assets {
         return fastVocoder ? selected : selected.filter { !isFastVocoderFile($0.path) }
     }
 
-    static func ensure(variant: KokoroAneVariant, directory: URL?, fastVocoder: Bool) async throws -> URL {
+    /// `fp32Vocoder` adds the published `KokoroVocoder_v2` compiled bundle, from
+    /// ``vocoderFloat32Revision``, to the base stages (``KokoroAneVocoderPrecision``).
+    static func ensure(
+        variant: KokoroAneVariant, directory: URL?, fastVocoder: Bool, fp32Vocoder: Bool = false
+    ) async throws -> URL {
         let assets = assetVariant(variant)
         let root = try cacheDirectory(variant: variant, directory: directory)
         try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
@@ -223,6 +231,17 @@ enum KokoroAneV3Assets {
                 "base/" + String(file.path.dropFirst(manifest.base.directory.count + 1)), root: root,
                 fetch: { try await fetch(file.path, revision: baseRevision) },
                 matches: { matches($0, treeFile: file) })
+        }
+        if fp32Vocoder {
+            let index = try await pinnedIndex(
+                directory: manifest.base.directory, revision: vocoderFloat32Revision,
+                prefixes: [vocoderFloat32Prefix(manifest)], cache: "vocoder-v2-index-v3.json", root: root)
+            for file in index {
+                try await ensureFile(
+                    "base/" + String(file.path.dropFirst(manifest.base.directory.count + 1)), root: root,
+                    fetch: { try await fetch(file.path, revision: vocoderFloat32Revision) },
+                    matches: { matches($0, treeFile: file) })
+            }
         }
         if assets == .english {
             let file = File(
@@ -270,8 +289,23 @@ enum KokoroAneV3Assets {
         }
     }
 
+    /// The published compiled fp32 Vocoder next to the variant's base stages, at ``vocoderFloat32Revision``.
+    static func vocoderFloat32Prefix(_ manifest: Manifest) -> String {
+        "\(manifest.base.directory)/KokoroVocoder_v2.mlmodelc/"
+    }
+
     private static func baseIndex(manifest: Manifest, root: URL) async throws -> [TreeFile] {
-        let cache = root.appendingPathComponent("base-index-v3.json")
+        try await pinnedIndex(
+            directory: manifest.base.directory, revision: baseRevision, prefixes: basePackagePrefixes(manifest),
+            cache: "base-index-v3.json", root: root)
+    }
+
+    /// The files under `prefixes` in the repository tree of `directory` at `revision`, listed once and
+    /// kept in `<root>/<cache>`; throws when a prefix lacks the files its bundle kind needs.
+    private static func pinnedIndex(
+        directory: String, revision: String, prefixes: [String], cache cacheName: String, root: URL
+    ) async throws -> [TreeFile] {
+        let cache = root.appendingPathComponent(cacheName)
         let all: [TreeFile]
         if let data = try? Data(contentsOf: cache), let cached = try? JSONDecoder().decode([TreeFile].self, from: data)
         {
@@ -279,7 +313,7 @@ enum KokoroAneV3Assets {
         } else {
             var items: [TreeFile] = []
             var next: URL? = try ModelRegistry.apiModels(
-                repository, "tree/\(baseRevision)/\(manifest.base.directory)?recursive=true&limit=1000")
+                repository, "tree/\(revision)/\(directory)?recursive=true&limit=1000")
             var visited = Set<URL>()
             while let url = next {
                 guard visited.insert(url).inserted else {
@@ -297,7 +331,6 @@ enum KokoroAneV3Assets {
             }
             all = items
         }
-        let prefixes = basePackagePrefixes(manifest)
         let selected = all.filter { item in item.type == "file" && prefixes.contains(where: { item.path.hasPrefix($0) })
         }
         for item in selected { try validatePath(item.path) }

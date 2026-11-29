@@ -22,7 +22,7 @@ frontends, as they share the English bundle in the legacy chain.
 | PostAlbert | `.cpuOnly` | `.cpuOnly` |
 | Alignment | native Swift copy | native Swift copy |
 | Masked decoder, native source/STFT, fast generator | ANE / Accelerate / `.cpuAndGPU` | not downloaded or loaded |
-| Vocoder | `.cpuAndNeuralEngine`, above 200 frames | `.cpuAndNeuralEngine`, every length |
+| Vocoder (`KokoroVocoder`, fp16; `KokoroVocoder_v2`, fp32, from 640 frames by default on this route; see [Vocoder precision](#vocoder-precision)) | `.cpuAndNeuralEngine`, above 200 frames | `.cpuAndNeuralEngine`, every length |
 | Noise, Tail | `.cpuAndGPU`, above 200 frames | `.cpuOnly`, every length |
 
 The fast generator is a dynamic-shape fp32 graph that only pays off on the
@@ -101,6 +101,15 @@ The SDK adopts `KokoroProsody_v2` (fp32 prosody) and `KokoroTail_v2`
 (COLA-corrected output level) from the pinned base revision instead of reverting
 those fixes when enabling v3. Those two stages, and Mandarin `KokoroNoise_v2`,
 use published compiled bundles because complete source packages are unavailable.
+The fp32 `KokoroVocoder_v2` (#1135), which the default
+[Vocoder precision](#vocoder-precision) runs for passes of 640 acoustic frames
+or more on every routing but the all-GPU one, was published after the base
+revision was pinned, so its compiled bundle is fetched from its own immutable
+revision
+([`89102029`](https://huggingface.co/FluidInference/kokoro-82m-coreml/tree/89102029b6d998c48a76a613805905a9704f1055),
+`ANE/` for English, Japanese, Spanish and French, `ANE-zh/` for Mandarin) into
+the same `base/` folder, alongside the fp16 `KokoroVocoder`, at load; it is
+loaded into memory by the first pass that needs it.
 All downloaded model files are verified against the pinned tree's content hashes.
 
 Albert uses 32/64-token buckets, including boundary tokens, then the dynamic
@@ -182,6 +191,49 @@ chunks (#1172, #1201). The graph is still downloaded and loaded but never run, s
 Derived from [laishere/kokoro-coreml](https://github.com/laishere/kokoro-coreml),
 used with the author's permission. Conversion lives in
 [mobius/models/tts/kokoro/laishere-coreml](https://github.com/FluidInference/mobius/tree/main/models/tts/kokoro/laishere-coreml).
+
+### Vocoder precision
+
+`KokoroAneManager(vocoderPrecision:)` picks the Vocoder bundle on both runtimes
+(the legacy chain, and the v3 base chain, which serves every pass above the
+decoder buckets: a pass over 200 frames on the GPU route, or any pass on a
+Metal-free routing). The default, `.automatic`,
+follows the Vocoder's route and, on the CPU path, the pass's acoustic frame
+count (`T_a`, the sum of the predicted durations, 40 per second of audio), and
+logs the policy at load:
+
+| `computeUnits.vocoder` | Routings | Pass | Bundle |
+| --- | --- | --- | --- |
+| `.cpuOnly`, `.cpuAndNeuralEngine` | `.default`, `.aneTailCpu`, `.aneTailGpu`, `.cpuOnly`, `.allAne` | below 640 frames (16 s) | `KokoroVocoder` (fp16) |
+| `.cpuOnly`, `.cpuAndNeuralEngine` | same | 640 frames or more | `KokoroVocoder_v2` (fp32, #1135) |
+| `.cpuAndGPU`, `.all` | `.cpuAndGpu` | any | `KokoroVocoder` (fp16) |
+
+Under `.cpuAndNeuralEngine` the flexible-shape fp16 Vocoder never reaches the
+Neural Engine: Core ML runs it on the CPU path, bit for bit the `.cpuOnly`
+output (M5 Pro, macOS 27.0). On SME chips that path corrupts the opening of
+long passes: from about 780 acoustic frames (19.5 s) the first second is 5 dB
+or more below PyTorch and partly unvoiced, and the leading BOS silence comes
+out as a burst of up to -25 dBFS at the start of the file (the Vocoder emits a
+near-zero `x_pre` over the silence; the Tail renders it faithfully). The defect
+follows the frame count alone, not the token count (324 tokens are clean at 540
+frames, 151 tokens fail at 847): the opening is clean up to ~620 frames,
+intermittent and mild between ~680 and ~770 (content dependent), consistent from
+~780, severe from 900. The threshold `KokoroAneVocoderPrecision.float32Frames`
+(640) sits just below the intermittent band, so every pass that could be
+corrupted runs fp32 and every shorter pass keeps the fp16 speed. The fp32
+Vocoder matches PyTorch at every length (opening level within 0.1 dB, file
+start at -150 dBFS), as does the fp16 one on the GPU. A compute plan at the
+bundle's default shape still prefers the ANE for 648 of 654 Vocoder ops, so it
+cannot detect the fallback; the route alone decides where the CPU path is.
+
+On the CPU path the fp16 Vocoder loads with the chain and the fp32 bundle is
+fetched with it but loaded into memory by the first pass of 640 frames or more
+(both runtimes), so a deployment that never makes such a pass never pays its
+footprint (47 MB on disk); that first pass pays the load once, charged to its
+Vocoder stage time. `.float16` opts out on any route (the pre-#1135 behaviour,
+one bundle), `.float32` forces fp32 on any route and length (one bundle), and v3
+accepts both. Cost on an M5 Pro / macOS 27.0 (release build, median of 5, warm):
+see [Performance](#performance).
 
 ## Constraints
 
@@ -673,6 +725,39 @@ MiniMax-English 100-phrase suite — including the longer paragraph
 phrases that pull the per-corpus aggregate down to ~5.2× — see
 [Benchmarks.md](Benchmarks.md).
 
+The fp32 Vocoder, which the default [Vocoder precision](#vocoder-precision)
+runs for passes of 640 acoustic frames or more on the CPU path, costs about
+twice the fp16 Vocoder's stage time there, and nothing where the Vocoder does
+not run (v3 passes inside the decoder buckets). M5 Pro / macOS 27.0, release
+build, phoneme input, warm, median of 5, `af_heart`, default routing; the first
+pair of columns was measured on an otherwise idle machine, the second with
+three unrelated 4-thread jobs saturating the CPU, which inflates every CPU
+stage. Below 640 frames the default keeps fp16, so the reply rows are what
+`.float32` would cost:
+
+| Pass | Frames | Vocoder fp16 → fp32 (idle) | Wall fp16 → fp32 (loaded) | Vocoder fp16 → fp32 (loaded) |
+| --- | --- | --- | --- | --- |
+| Legacy, 3.35 s reply | 134 | 70–81 → ~100 ms | 331 → 506 ms | 167 → 331 ms |
+| Legacy, 20.9 s Harvard paragraph (one pass) | 836 | 395–453 → 848–904 ms | 1989 → 3137 ms | 936 → 2095 ms |
+| v3, 20.9 s paragraph as one phoneme pass (base chain) | 836 | 395–453 → 848–904 ms | 1965 → 3052 ms | 939 → 2047 ms |
+
+Against a build that ran fp32 on every CPU-path pass, the per-pass decision
+gives (same machine, a training job loading it to a load average of 5–10,
+runs interleaved pairwise, median of 5 processes each the median of 5 warm
+passes; wall, then Vocoder stage): legacy 3.35 s reply 380 → 233 ms (232 → 93),
+4.75 s sentence (190 frames) 559 → 349 ms (356 → 160), 11 s sentence (443
+frames) 1466 → 977 ms (930 → 452); v3 11 s sentence (443 frames, base chain)
+1463 → 985 ms (929 → 419). The 836-frame paragraph keeps fp32 on both
+runtimes (legacy 2890 → 2914 ms, v3 3005 → 2847 ms, noise), and the first
+such pass also loads the fp32 bundle: 32–53 ms on this machine with the file
+cached. v3 text passes inside the decoder buckets never run the Vocoder and
+are unchanged.
+
+The text API splits text only at the 510-phoneme per-pass cap, so a paragraph
+of 640 acoustic frames (16 s) or more runs as one pass and takes the fp32
+Vocoder on the CPU path on both runtimes; shorter text and phoneme passes keep
+the fp16 Vocoder.
+
 ## Known OS issues
 
 The following OS/runtime constraints affect the 7-stage chain:
@@ -699,7 +784,7 @@ The following OS/runtime constraints affect the 7-stage chain:
 | MPSGraph abort (Metal route) | `SIGABRT` in MetalPerformanceShadersGraph while a GPU stage (noise / tail) runs under Core ML | iOS/iPadOS **27.0 through beta 8** (24A5430a), iPad17,2 and iPad16,2 | **Still live.** The default routing on OS 27 (`aneTailCpu`, #849) keeps Metal out of the chain. |
 | MPSGraph abort (v3 GPU route) | `SIGABRT` (`MTLReportFailure` in `GPURegionRuntime::allocateTensorDataForValue`, `ExpandDimsOp` reshape) on the first v3 synthesis, before any audio | macOS **27.0.1** (26A434), Mac16,5, every launch; not seen on M5 Pro / macOS 27.0 | **Avoided by default.** v3 now follows the OS 27 default (`aneTailCpu`) and skips the GPU-only fast generator (#1103). Passing `.aneTailGpu` re-arms it. |
 | BNNS input overread | `SIGSEGV` in `libBNNS` (`BnnsCpuInferenceOperation::ExecuteSync`) inside the Vocoder, or a full-scale (clipped) waveform when the overread does not fault | macOS **27.0**, M5 Pro, deterministic for certain lengths | **Fixed in FluidAudio.** A CPU kernel reads a few bytes past the end of the fp16 `x_source_0` input. That buffer (10,240·T bytes) fills whole 16 KB pages at T = 416, 440, … 584 (every 24 frames), so the overread hits an unmapped page, depending on heap layout. Chain inputs are now allocated with a zeroed one-page tail (`KokoroAneArrays.makeArray`), which turns the overread into a harmless read. Output is otherwise unchanged. |
-| Robotic onset (fp16 Vocoder on CPU) | First ~1 s of long sentences whispery, no harmonics; deterministic per sentence | SME chips (iPhone 17 Pro/Pro Max, iPhone 18 Pro, M5) on iOS/macOS 27; not M1 Max | **Opt-in fix:** `KokoroAneManager(vocoderPrecision: .float32)` loads `KokoroVocoder_v2` (fp32 compute, #1135). The default fp16 Vocoder on the Core ML CPU path was 25–65% off PyTorch over the first eighth of `x_pre` at 26 of 36 tested lengths; v2 is within 1.3% at all of them. Vocoder time on iPhone 17 Pro Max: 0.53 → 1.49 s for 23.6 s of audio. Legacy runtime only; `.v3` rejects `.float32`. |
+| Robotic onset (fp16 Vocoder on CPU) | First ~1 s of long sentences whispery, no harmonics, -5 dB or more from ~780 acoustic frames, plus a burst of up to -25 dBFS at the start of the file; deterministic per sentence | SME chips (iPhone 17 Pro/Pro Max, iPhone 18 Pro, M5) on iOS/macOS 27; not M1 Max | **Fixed by default where it matters.** `KokoroAneVocoderPrecision.automatic` (the default) runs `KokoroVocoder_v2` (fp32 compute, #1135) for every pass of 640 acoustic frames (16 s) or more whenever the Vocoder's route runs it on the Core ML CPU path, i.e. every shipped routing but `.cpuAndGpu`, on the legacy runtime and the v3 base chain alike, and keeps the fp16 Vocoder below that (the defect is clean up to ~620 frames, intermittent from ~680, consistent from ~780; see [Vocoder precision](#vocoder-precision)). The fp16 Vocoder on that path was 25–65% off PyTorch over the first eighth of `x_pre` at 26 of 36 tested lengths; v2 is within 1.3% at all of them. Vocoder time on iPhone 17 Pro Max: 0.53 → 1.49 s for 23.6 s of audio; M5 Pro numbers under [Performance](#performance). `.float16` opts out. |
 | BNNS `vadd_fp16_sme` segfault (Metal-free route) | `SIGSEGV` in `libBNNS` `vadd_fp16_sme_internal` on the OS-27 default route (noise + tail on CPU) | iOS **27.0** (24A5418b), iPhone18,1, ~54 min into a session | **Probably the input overread above; unverified on iOS 27.0** (#889). A debug build with `FLUIDAUDIO_KOKORO_INPUT_ALLOCATION=guard` ends every input against an unreadable page, so any overread faults on its first call: on iOS 27.2.1 (iPhone18,2) 180 syntheses never faulted, so 27.2 no longer overreads. Same shape on macOS 27: an fp16 binary-op kernel under `dispatch_apply`, faulting on a page-aligned address. The rare trigger (a bad frame count plus an unmapped next page) explains the long, variable time to crash. The model, phonemizer and voice packs are not at fault: the same Kokoro-82M v1.0 graph ran 2 h 34 min on ONNX Runtime's CPU provider on the same OS line. `initialize()` keeps the iOS 27 advisory until a device soak confirms the fix. |
 
 The BNNS segfault cannot be avoided by compute-unit routing — CoreML places

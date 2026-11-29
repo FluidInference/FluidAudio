@@ -1,3 +1,4 @@
+import CoreML
 import Foundation
 import XCTest
 
@@ -17,19 +18,109 @@ final class KokoroAneStageBundleNameTests: XCTestCase {
         XCTAssertEqual(ModelNames.KokoroAne.prosody, "KokoroProsody_v2.mlmodelc")
     }
 
-    func testFp32VocoderIsOptIn() {
-        // The fp16 Vocoder stays the default; `.float32` swaps in v2, which
-        // fixes robotic onsets on SME CPUs (#1135). Other stages are unaffected.
+    func testVocoderPrecisionFollowsTheRouteAndTheFrameCount() {
+        // `.automatic` (the default) decides per pass wherever the flexible fp16 graph would run on the
+        // Core ML CPU path, which corrupts long openings on SME CPUs (#1135): `.cpuOnly`, and
+        // `.cpuAndNeuralEngine`, where Core ML never places it on the ANE. There a pass of
+        // `float32Frames` acoustic frames or more runs the fp32 v2 Vocoder and a shorter one the fp16
+        // Vocoder. A GPU route keeps fp16 at every length. An explicit precision wins on every route and
+        // length. Other stages are unaffected.
         XCTAssertEqual(KokoroAneStage.vocoder.bundleName, "KokoroVocoder.mlmodelc")
         XCTAssertTrue(ModelNames.KokoroAne.requiredCoreMLModels.contains("KokoroVocoder.mlmodelc"))
         XCTAssertFalse(ModelNames.KokoroAne.requiredCoreMLModels.contains(ModelNames.KokoroAne.vocoderFloat32))
-        XCTAssertEqual(
-            KokoroAneModelStore.bundleName(for: .vocoder, vocoderPrecision: .float16), "KokoroVocoder.mlmodelc")
-        XCTAssertEqual(
-            KokoroAneModelStore.bundleName(for: .vocoder, vocoderPrecision: .float32), "KokoroVocoder_v2.mlmodelc")
-        for stage in KokoroAneStage.allCases where stage != .vocoder {
-            XCTAssertEqual(KokoroAneModelStore.bundleName(for: stage, vocoderPrecision: .float32), stage.bundleName)
+        let fp16 = "KokoroVocoder.mlmodelc"
+        let fp32 = "KokoroVocoder_v2.mlmodelc"
+        // 640 sits just below the measured intermittent band: clean up to ~620 frames, intermittent
+        // 680-770, consistently corrupt from ~780 (the 322-phoneme Harvard paragraph is 836).
+        let threshold = KokoroAneVocoderPrecision.float32Frames
+        XCTAssertEqual(threshold, 640)
+        XCTAssertGreaterThan(threshold, 620)
+        XCTAssertLessThan(threshold, 680)
+        let reply = 134
+        let storm = 443
+        let harvard = 836
+        let cpuPath: [MLComputeUnits] = [.cpuOnly, .cpuAndNeuralEngine]
+        let gpuPath: [MLComputeUnits] = [.cpuAndGPU, .all]
+        var expected: [(KokoroAneVocoderPrecision, MLComputeUnits, Int, String)] = []
+        for units in cpuPath {
+            expected += [
+                (.automatic, units, reply, fp16), (.automatic, units, storm, fp16),
+                (.automatic, units, 620, fp16), (.automatic, units, threshold - 1, fp16),
+                (.automatic, units, threshold, fp32), (.automatic, units, 680, fp32),
+                (.automatic, units, 780, fp32), (.automatic, units, harvard, fp32),
+            ]
         }
+        for units in gpuPath {
+            expected += [
+                (.automatic, units, reply, fp16), (.automatic, units, threshold, fp16),
+                (.automatic, units, harvard, fp16),
+            ]
+        }
+        for units in cpuPath + gpuPath {
+            expected += [
+                (.float16, units, reply, fp16), (.float16, units, harvard, fp16),
+                (.float32, units, reply, fp32), (.float32, units, harvard, fp32),
+            ]
+        }
+        for (precision, units, frames, bundle) in expected {
+            let resolved = precision.resolved(vocoderUnits: units, acousticFrames: frames)
+            XCTAssertEqual(resolved, bundle == fp32 ? .float32 : .float16, "\(precision) on \(units) at \(frames)")
+            XCTAssertNotEqual(resolved, .automatic)
+            XCTAssertEqual(resolved.bundleName, bundle, "\(precision) on \(units) at \(frames)")
+        }
+        // What loads with the chain: the fp16 bundle unless fp32 is forced. The v3 base chain loads the
+        // same bundles, without the extension. `.automatic` adds the fp32 bundle on demand on the CPU path
+        // only, where the store also fetches it; `.float32` fetches it everywhere; `.float16` never.
+        for precision in KokoroAneVocoderPrecision.allCases {
+            let preloaded = precision == .float32 ? fp32 : fp16
+            XCTAssertEqual(precision.preloaded, precision == .float32 ? .float32 : .float16)
+            XCTAssertEqual(precision.bundleName, preloaded)
+            XCTAssertEqual(KokoroAneModelStore.bundleName(for: .vocoder, vocoderPrecision: precision), preloaded)
+            XCTAssertEqual(
+                KokoroAneV3Pipeline.baseModelName(.vocoder, vocoderPrecision: precision),
+                String(preloaded.dropLast(".mlmodelc".count)))
+            for stage in KokoroAneStage.allCases where stage != .vocoder {
+                XCTAssertEqual(
+                    KokoroAneModelStore.bundleName(for: stage, vocoderPrecision: precision), stage.bundleName)
+            }
+            for units in cpuPath {
+                XCTAssertEqual(precision.loadsFloat32OnDemand(vocoderUnits: units), precision == .automatic)
+                XCTAssertEqual(precision.mayRunFloat32(vocoderUnits: units), precision != .float16)
+            }
+            for units in gpuPath {
+                XCTAssertFalse(precision.loadsFloat32OnDemand(vocoderUnits: units))
+                XCTAssertEqual(precision.mayRunFloat32(vocoderUnits: units), precision == .float32)
+            }
+        }
+        // Every shipped routing but the all-GPU one puts the default Vocoder on the CPU path.
+        for units in [
+            KokoroAneComputeUnits.default, .aneTailCpu, .aneTailGpu, .cpuOnly, .allAne, KokoroAneComputeUnits(),
+        ] {
+            XCTAssertTrue(KokoroAneVocoderPrecision.runsOnCpuPath(units.vocoder))
+            XCTAssertEqual(
+                KokoroAneVocoderPrecision.automatic.resolved(vocoderUnits: units.vocoder, acousticFrames: harvard),
+                .float32)
+            XCTAssertEqual(
+                KokoroAneVocoderPrecision.automatic.resolved(vocoderUnits: units.vocoder, acousticFrames: storm),
+                .float16)
+        }
+        XCTAssertFalse(KokoroAneVocoderPrecision.runsOnCpuPath(KokoroAneComputeUnits.cpuAndGpu.vocoder))
+        XCTAssertEqual(
+            KokoroAneVocoderPrecision.automatic.resolved(
+                vocoderUnits: KokoroAneComputeUnits.cpuAndGpu.vocoder, acousticFrames: harvard),
+            .float16)
+        XCTAssertEqual(KokoroAneV3Pipeline.baseModelName(.noise, vocoderPrecision: .automatic), "KokoroNoise_v2")
+        // The load log names both bundles, the threshold and the reason on the CPU path.
+        let log = KokoroAneVocoderPrecision.automatic.loadDescription(vocoderUnits: .cpuAndNeuralEngine)
+        for needle in ["float16", "float32", fp16, fp32, "\(threshold)", "#1135", "cpuAndNeuralEngine"] {
+            XCTAssertTrue(log.contains(needle), "\(needle) missing from: \(log)")
+        }
+        let gpuLog = KokoroAneVocoderPrecision.automatic.loadDescription(vocoderUnits: .cpuAndGPU)
+        XCTAssertTrue(gpuLog.contains("float16") && gpuLog.contains("GPU") && !gpuLog.contains(fp32), gpuLog)
+        XCTAssertTrue(
+            KokoroAneVocoderPrecision.float16.loadDescription(vocoderUnits: .cpuOnly).contains(
+                "requested by the caller"))
+        XCTAssertTrue(KokoroAneVocoderPrecision.float32.loadDescription(vocoderUnits: .all).contains(fp32))
     }
 }
 
