@@ -13,14 +13,16 @@ import Foundation
 enum KokoroAneChunkPipeline {
 
     /// Runs on the caller's isolation (an actor's, typically), so `decode` and `deliver` are the
-    /// caller's own closures; `encode` runs in a child task and must be `@Sendable`.
+    /// caller's own closures; `encode` runs in a child task and must be `@Sendable`. `Output` is
+    /// `Sendable` because Swift 6.0 and 6.1 treat the nonisolated async `decode` as leaving the
+    /// caller's isolation, so its result crosses back (6.4 no longer requires this).
     ///
     /// - Parameters:
     ///   - chunks: The request's chunks, in order.
     ///   - encode: Stage 1 of one chunk; runs for chunk k+1 while chunk k decodes.
     ///   - decode: Stage 2 of one chunk, given its index, the chunk and its encode.
     ///   - deliver: Called on the calling task with each chunk's index and output, in order.
-    static func run<Chunk: Sendable, Encoded: Sendable, Output>(
+    static func run<Chunk: Sendable, Encoded: Sendable, Output: Sendable>(
         _ chunks: [Chunk],
         encode: @escaping @Sendable (Chunk) async throws -> Encoded,
         decode: (Int, Chunk, Encoded) async throws -> Output,
