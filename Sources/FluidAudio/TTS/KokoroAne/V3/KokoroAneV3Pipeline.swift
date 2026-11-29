@@ -148,6 +148,7 @@ final class KokoroAneV3Pipeline {
                 if expected == .float32 && value.dataType != .float32 { prepared[name] = try Self.single(value) }
                 if expected == .float16 && value.dataType != .float16 { prepared[name] = try Self.half(value) }
             }
+            KokoroAneArrays.assertOverreadSafe(prepared, stage: stage)
             try Task.checkCancellation()
             let output = try model.prediction(
                 from: MLDictionaryFeatureProvider(dictionary: prepared.mapValues { MLFeatureValue(multiArray: $0) }))

@@ -73,9 +73,39 @@ enum KokoroAneArrays {
     /// full page covers any vector-width overread.
     static let tailSlackBytes = 16_384
 
+    /// How chain inputs are allocated.
+    ///
+    /// - `tailSlack` (default): ``tailSlackBytes`` of zeroed slack past the end.
+    /// - `guardPage`: diagnostic. The data ends flush against a `PROT_NONE`
+    ///   page, so any read past the end faults on the first prediction that
+    ///   does it, at every length, instead of only when heap layout happens to
+    ///   leave the next page unmapped (#889: ~54 min into a session). The start
+    ///   is 64-byte aligned, so the end is exactly flush when the byte count is
+    ///   a multiple of 64 (true for the Vocoder's `x_source_0`, 10,240·T bytes)
+    ///   and within 63 bytes otherwise.
+    /// - `exact`: diagnostic. No slack, plain heap allocation: the pre-#950
+    ///   behaviour, for A/B soaks.
+    ///
+    /// Set with the `FLUIDAUDIO_KOKORO_INPUT_ALLOCATION` environment variable
+    /// (`slack`, `guard`, `exact`), read once per process.
+    enum InputAllocation: String, Sendable {
+        case tailSlack = "slack"
+        case guardPage = "guard"
+        case exact = "exact"
+
+        static let environmentKey = "FLUIDAUDIO_KOKORO_INPUT_ALLOCATION"
+
+        static let current: InputAllocation = {
+            guard let raw = ProcessInfo.processInfo.environment[environmentKey] else { return .tailSlack }
+            return InputAllocation(rawValue: raw.lowercased()) ?? .tailSlack
+        }()
+    }
+
     /// Row-major MLMultiArray whose backing store carries ``tailSlackBytes``
-    /// of zeroed slack. Contents start zeroed.
-    static func makeArray(shape: [Int], dataType: MLMultiArrayDataType) throws -> MLMultiArray {
+    /// of zeroed slack (or follows `allocation`). Contents start zeroed.
+    static func makeArray(
+        shape: [Int], dataType: MLMultiArrayDataType, allocation: InputAllocation = .current
+    ) throws -> MLMultiArray {
         let elementSize: Int
         switch dataType {
         case .float16: elementSize = 2
@@ -84,19 +114,85 @@ enum KokoroAneArrays {
         default:
             return try MLMultiArray(shape: shape.map { NSNumber(value: $0) }, dataType: dataType)
         }
-        let byteCount = shape.reduce(1, *) * elementSize + tailSlackBytes
-        let buffer = UnsafeMutableRawPointer.allocate(byteCount: byteCount, alignment: 64)
-        buffer.initializeMemory(as: UInt8.self, repeating: 0, count: byteCount)
+        let dataBytes = shape.reduce(1, *) * elementSize
         var strides = [Int](repeating: 1, count: shape.count)
         for i in stride(from: shape.count - 2, through: 0, by: -1) {
             strides[i] = strides[i + 1] * shape[i + 1]
         }
-        return try MLMultiArray(
+
+        let buffer: UnsafeMutableRawPointer
+        let deallocator: (UnsafeMutableRawPointer) -> Void
+        switch allocation {
+        case .tailSlack, .exact:
+            let byteCount = max(dataBytes + (allocation == .tailSlack ? tailSlackBytes : 0), 1)
+            buffer = UnsafeMutableRawPointer.allocate(byteCount: byteCount, alignment: 64)
+            buffer.initializeMemory(as: UInt8.self, repeating: 0, count: byteCount)
+            deallocator = { $0.deallocate() }
+        case .guardPage:
+            let page = Int(getpagesize())
+            let dataPages = max((dataBytes + page - 1) / page, 1)
+            let mappedBytes = (dataPages + 1) * page
+            guard let base = mmap(nil, mappedBytes, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0),
+                base != MAP_FAILED
+            else {
+                throw KokoroAneError.inputProcessingFailed("guard-page mmap of \(mappedBytes) bytes failed")
+            }
+            let guardStart = base + dataPages * page
+            guard mprotect(guardStart, page, PROT_NONE) == 0 else {
+                munmap(base, mappedBytes)
+                throw KokoroAneError.inputProcessingFailed("guard-page mprotect failed")
+            }
+            // Anonymous pages are already zeroed. `base` is page-aligned, so rounding the
+            // offset down to 64 bytes keeps the start 64-byte aligned.
+            buffer = base + ((dataPages * page - dataBytes) & ~63)
+            deallocator = { _ in munmap(base, mappedBytes) }
+        }
+        let array = try MLMultiArray(
             dataPointer: buffer,
             shape: shape.map { NSNumber(value: $0) },
             dataType: dataType,
             strides: strides.map { NSNumber(value: $0) },
-            deallocator: { $0.deallocate() })
+            deallocator: deallocator)
+        if allocation != .exact { markOverreadSafe(array) }
+        return array
+    }
+
+    // MARK: - Overread-safety tag
+
+    /// Its address is the associated-object key: stable for the process, with no mutable state.
+    private final class OverreadSafeKey: Sendable {
+        static let shared = OverreadSafeKey()
+    }
+
+    private static var overreadSafeKey: UnsafeRawPointer {
+        UnsafeRawPointer(Unmanaged.passUnretained(OverreadSafeKey.shared).toOpaque())
+    }
+
+    private static func markOverreadSafe(_ array: MLMultiArray) {
+        objc_setAssociatedObject(array, overreadSafeKey, true, .OBJC_ASSOCIATION_RETAIN_NONATOMIC)
+    }
+
+    /// True when `array` came from ``makeArray(shape:dataType:allocation:)``
+    /// with slack or a guard page, so a BNNS overread past its end is
+    /// harmless (slack) or caught at once (guard).
+    static func isOverreadSafe(_ array: MLMultiArray) -> Bool {
+        (objc_getAssociatedObject(array, overreadSafeKey) as? Bool) == true
+    }
+
+    /// Debug check run before every chain prediction: each input must be
+    /// built by ``makeArray(shape:dataType:allocation:)``. A model output fed
+    /// straight into the next stage, or a plain `MLMultiArray(shape:)`, would
+    /// bring back the OS 27 libBNNS overread crash (#889, #950) or its NaN
+    /// variant (#1037, where the v3 builders dropped the slack).
+    static func assertOverreadSafe(_ inputs: [String: MLMultiArray], stage: String) {
+        #if DEBUG
+        guard InputAllocation.current != .exact else { return }
+        for (name, array) in inputs where !isOverreadSafe(array) {
+            assertionFailure(
+                "Kokoro ANE \(stage) input '\(name)' was not built by KokoroAneArrays.makeArray; "
+                    + "an unpadded input can segfault in libBNNS on OS 27 (#889)")
+        }
+        #endif
     }
 
     // MARK: - Float16 (UInt16-backed) builders

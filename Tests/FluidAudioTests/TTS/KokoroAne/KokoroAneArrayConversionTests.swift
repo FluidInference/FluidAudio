@@ -8,6 +8,9 @@ final class KokoroAneArrayConversionTests: XCTestCase {
     /// Chain inputs carry a zeroed page past their end so a BNNS CPU kernel's
     /// small overread cannot fault on an unmapped page (macOS 27, T = 512).
     func testInputArraysCarryZeroedTailSlack() throws {
+        try XCTSkipUnless(
+            KokoroAneArrays.InputAllocation.current == .tailSlack,
+            "Tail slack exists only in the default input allocation")
         // [1, 256, 20·512] fp16 is exactly 320 × 16 KB: the shape that faulted.
         let shape = [1, 256, 20 * 512]
         let total = shape.reduce(1, *)
