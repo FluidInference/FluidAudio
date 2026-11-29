@@ -28,7 +28,7 @@ final class KokoroAneV3Tests: XCTestCase {
         XCTAssertNoThrow(try KokoroAneV3Assets.validateVoice("zm_010", variant: .mandarin))
         XCTAssertThrowsError(try KokoroAneV3Assets.validateVoice("zf_001", variant: .japanese))
         XCTAssertThrowsError(try KokoroAneV3Assets.validateVoice("af_heart/../../", variant: .english))
-        XCTAssertThrowsError(try KokoroAneV3Assets.decodeEnglishVoice(Data("{}".utf8)))
+        XCTAssertThrowsError(try KokoroAneV3Assets.decodeVoiceRows(Data("{}".utf8)))
     }
 
     // #1155, #1172: v3 takes a custom routing, and the fast vocoder follows its tail.
@@ -132,18 +132,20 @@ final class KokoroAneV3Tests: XCTestCase {
                 forSourceFile: "fast/KokoroAlbert_32.mlpackage/Manifest.json", root: root))
     }
 
-    func testUnsupportedLanguagesFailBeforeDownloading() async throws {
+    /// Spanish and French run on the English assets, as in the legacy chain, with their own voices.
+    func testSpanishAndFrenchShareTheEnglishAssets() throws {
+        let directory = FileManager.default.temporaryDirectory
+        let english = try KokoroAneV3Assets.cacheDirectory(variant: .english, directory: directory)
         for variant in [KokoroAneVariant.spanish, .french] {
-            let store = KokoroAneModelStore(variant: variant, version: .v3)
-            do {
-                try await store.loadIfNeeded()
-                XCTFail("Unsupported variant unexpectedly loaded")
-            } catch {
-                XCTAssertTrue(error.localizedDescription.contains("English, Japanese and Mandarin"))
-            }
-            let loaded = await store.isLoaded
-            XCTAssertFalse(loaded)
+            XCTAssertEqual(KokoroAneV3Assets.assetVariant(variant), .english)
+            XCTAssertEqual(try KokoroAneV3Assets.cacheDirectory(variant: variant, directory: directory), english)
         }
+        for variant in KokoroAneVariant.allCases {
+            XCTAssertNoThrow(try KokoroAneV3Assets.validateVoice(variant.defaultVoice, variant: variant))
+        }
+        XCTAssertNoThrow(try KokoroAneV3Assets.validateVoice("em_santa", variant: .spanish))
+        XCTAssertThrowsError(try KokoroAneV3Assets.validateVoice("af_heart", variant: .spanish))
+        XCTAssertThrowsError(try KokoroAneV3Assets.validateVoice("ef_dora", variant: .french))
     }
 
     func testChunkTimingAccumulatesAllV3Stages() {
@@ -293,6 +295,19 @@ final class KokoroAneV3Tests: XCTestCase {
         let interior = paused.samples[start..<(start + 13 * 600)]
         XCTAssertLessThan(interior.map { abs($0) }.max() ?? 1, 0.001)
         await mandarin.cleanup()
+
+        for (variant, text, voice) in [
+            (KokoroAneVariant.spanish, "Hola, ¿cómo estás?", "em_alex"),
+            (.french, "Bonjour tout le monde.", "ff_siwis"),
+        ] {
+            let manager = KokoroAneManager(
+                variant: variant, directory: directory, computeUnits: Self.routing, version: .v3)
+            let result = try await manager.synthesizeDetailed(text: text)
+            try check(result, fast: true)
+            XCTAssertFalse(result.phonemes.isEmpty)
+            try check(try await manager.synthesizeDetailed(text: text, voice: voice), fast: true)
+            await manager.cleanup()
+        }
     }
 
     /// #1182: the fast generator spoke 1.5x (+3.5 dB) louder than the base chain, whose level

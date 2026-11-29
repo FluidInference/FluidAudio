@@ -43,9 +43,14 @@ enum KokoroAneV3Assets {
         let lfs: LFS?
     }
 
-    static func validateVariant(_ variant: KokoroAneVariant) throws {
-        guard [.english, .japanese, .mandarin].contains(variant) else {
-            throw KokoroAneError.inputProcessingFailed("ANE-v3 currently supports English, Japanese and Mandarin")
+    /// The checkpoint whose v3 assets a variant runs on. Spanish and French use the English
+    /// ones, as they share the English bundle in the legacy chain: the v3 manifests ship the
+    /// same packages for every Kokoro-82M v1.0 language (the Japanese one differs only in its
+    /// fixtures), so the two share the English download and cache and bring their own voices.
+    static func assetVariant(_ variant: KokoroAneVariant) -> KokoroAneVariant {
+        switch variant {
+        case .spanish, .french: return .english
+        case .english, .japanese, .mandarin: return variant
         }
     }
 
@@ -70,7 +75,7 @@ enum KokoroAneV3Assets {
 
     static func cacheDirectory(variant: KokoroAneVariant, directory: URL?) throws -> URL {
         let root = try directory ?? TtsCacheDirectory.ensure().appendingPathComponent("Models")
-        return root.appendingPathComponent("kokoro-82m-coreml/ANE-v3/\(revision)/\(language(variant))")
+        return root.appendingPathComponent("kokoro-82m-coreml/ANE-v3/\(revision)/\(language(assetVariant(variant)))")
     }
 
     static func validatePath(_ path: String) throws {
@@ -183,34 +188,34 @@ enum KokoroAneV3Assets {
     }
 
     static func ensure(variant: KokoroAneVariant, directory: URL?, fastVocoder: Bool) async throws -> URL {
-        try validateVariant(variant)
+        let assets = assetVariant(variant)
         let root = try cacheDirectory(variant: variant, directory: directory)
         try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
         let manifestURL = root.appendingPathComponent("manifest.json")
         let expectedHash: String
-        switch variant {
-        case .english: expectedHash = "445815d58ff6b3df588e154bc2ff72dd3cd1126d48d71d8050f683f1720259b6"
+        switch assets {
+        case .english, .spanish, .french:
+            expectedHash = "445815d58ff6b3df588e154bc2ff72dd3cd1126d48d71d8050f683f1720259b6"
         case .japanese: expectedHash = "588ef27b57d604b66f4b45a13f1ec2d03f42dbf2df64bae09574c586bf3a58db"
         case .mandarin: expectedHash = "b27d67089f99d4de1d965d349a619c04d08acf1a16e917223864ae479c0f9702"
-        case .spanish, .french: throw KokoroAneError.inputProcessingFailed("Unsupported ANE-v3 language")
         }
         var data = (try? Data(contentsOf: manifestURL)) ?? Data()
         if SHA256.hash(data: data).map({ String(format: "%02x", $0) }).joined() != expectedHash {
-            data = try await fetch("\(prefix(variant))/manifest.json", revision: revision)
+            data = try await fetch("\(prefix(assets))/manifest.json", revision: revision)
         }
         guard SHA256.hash(data: data).map({ String(format: "%02x", $0) }).joined() == expectedHash else {
             throw KokoroAneError.downloadFailed("Invalid pinned v3 manifest checksum")
         }
         let manifest = try JSONDecoder().decode(Manifest.self, from: data)
-        guard manifest.language == language(variant), manifest.base.repoId == repository,
+        guard manifest.language == language(assets), manifest.base.repoId == repository,
             manifest.base.revision == baseRevision,
-            manifest.base.directory == (variant == .mandarin ? "ANE-zh" : "ANE"),
+            manifest.base.directory == (assets == .mandarin ? "ANE-zh" : "ANE"),
             Set(manifest.base.models) == originalBaseModels
         else { throw KokoroAneError.downloadFailed("Unexpected v3 checkpoint dependencies") }
         for file in try selectedFiles(manifest, fastVocoder: fastVocoder) {
             try await ensureFile(
                 file.path, root: root,
-                fetch: { try await fetch("\(prefix(variant))/\(file.path)", revision: revision) },
+                fetch: { try await fetch("\(prefix(assets))/\(file.path)", revision: revision) },
                 matches: { matches($0, file: file) })
         }
         for file in try await baseIndex(manifest: manifest, root: root) {
@@ -219,7 +224,7 @@ enum KokoroAneV3Assets {
                 fetch: { try await fetch(file.path, revision: baseRevision) },
                 matches: { matches($0, treeFile: file) })
         }
-        if variant == .english {
+        if assets == .english {
             let file = File(
                 path: "vocab.json", bytes: 1416,
                 sha256: "8d65b0188b77eafc60751dac42bbac7ab5f5685074af44db91d1877b42dc1d7c")
@@ -320,7 +325,8 @@ enum KokoroAneV3Assets {
         case .english: prefixes = ["af_", "am_", "bf_", "bm_"]
         case .japanese: prefixes = ["jf_", "jm_"]
         case .mandarin: prefixes = ["zf_", "zm_"]
-        case .spanish, .french: throw KokoroAneError.invalidVoicePack("Unsupported ANE-v3 language")
+        case .spanish: prefixes = ["ef_", "em_"]
+        case .french: prefixes = ["ff_"]
         }
         guard prefixes.contains(where: voice.hasPrefix),
             voice.utf8.allSatisfy({ (48...57).contains($0) || (97...122).contains($0) || $0 == 95 })
@@ -329,14 +335,14 @@ enum KokoroAneV3Assets {
         }
     }
 
-    static func decodeEnglishVoice(_ json: Data) throws -> Data {
+    static func decodeVoiceRows(_ json: Data) throws -> Data {
         let rows = try JSONDecoder().decode([String: [Float]].self, from: json)
         var output = Data(capacity: 510 * 256 * 4)
         for index in 1...KokoroAneConstants.voicePackRows {
             guard let row = rows[String(index)], row.count == KokoroAneConstants.voicePackCols,
                 row.allSatisfy(\.isFinite)
             else {
-                throw KokoroAneError.invalidVoicePack("Invalid English voice row \(index)")
+                throw KokoroAneError.invalidVoicePack("Invalid voice row \(index)")
             }
             for value in row {
                 var bits = value.bitPattern.littleEndian
@@ -366,17 +372,16 @@ enum KokoroAneV3Assets {
         if let bytes = try? Data(contentsOf: local), validVoiceData(bytes) { return local }
         let folder: String
         switch variant {
-        case .english: folder = "ANE"
+        case .english, .spanish, .french: folder = "ANE"
         case .japanese: folder = "ANE-ja/voices"
         case .mandarin: folder = "ANE-zh/voices"
-        case .spanish, .french: throw KokoroAneError.invalidVoicePack("Unsupported ANE-v3 language")
         }
         let data: Data
-        if variant == .english && voice != variant.defaultVoice {
-            // The original English repository publishes additional voices as
-            // numbered JSON rows 1...510 (row 1 corresponds to phoneme length 1).
+        if assetVariant(variant) == .english && voice != KokoroAneVariant.english.defaultVoice {
+            // The original English repository publishes the other voices, Spanish and French
+            // included, as numbered JSON rows 1...510 (row 1 corresponds to phoneme length 1).
             let json = try await fetch("voices/\(voice).json", revision: baseRevision)
-            data = try decodeEnglishVoice(json)
+            data = try decodeVoiceRows(json)
         } else {
             data = try await fetch("\(folder)/\(voice).bin", revision: baseRevision)
         }

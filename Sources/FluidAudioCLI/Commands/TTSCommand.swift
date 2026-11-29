@@ -1821,7 +1821,7 @@ public struct TTS {
                                      word  @bopomofo1        (escape: @-prefixed,
                                                               bypasses tone sandhi)
                                    Ignored for KokoroAne English (no lexicon support yet).
-              --kokoro-version     Kokoro architecture: legacy (default) or v3 (en/ja/zh, macOS 15 / iOS 18+).
+              --kokoro-version     Kokoro architecture: legacy (default) or v3 (en/es/fr/ja/zh, macOS 15 / iOS 18+).
               --pause MARK=MS      KokoroAne pause at a punctuation mark, in milliseconds
                                    (repeatable, e.g. --pause 、=300 --pause ，=400).
               --variant            KokoroAne language (values: en,zh,ja,es,fr).
