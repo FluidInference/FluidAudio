@@ -5,8 +5,9 @@
 Available in **FluidAudio v0.17.6**. Opt in with `version: .v3`. Existing callers continue to use `.legacy`.
 ANE-v3 requires macOS 15 or iOS 18 and uses a hybrid pipeline: static
 Albert and masked decoder graphs on CPU/ANE, native Accelerate source/STFT
-processing, and a CPU/GPU generator adapted from
-[mattmireles/kokoro-coreml](https://github.com/mattmireles/kokoro-coreml).
+processing, and a generator in two forms: a CPU/GPU graph on the Metal route,
+an all-ANE folded graph on the Metal-free route (see
+[Folded ANE generator](#folded-ane-generator-metal-free-route)).
 Core ML chooses hardware within each requested compute-unit policy; this
 is not an ANE-only runtime. V3 accepts the default compute policy,
 `.aneTailGpu` or `.aneTailCpu`, and follows the same OS-dependent default as
@@ -21,16 +22,23 @@ frontends, as they share the English bundle in the legacy chain.
 | Albert, Prosody | `.cpuAndNeuralEngine` | `.cpuAndNeuralEngine` |
 | PostAlbert | `.cpuOnly` | `.cpuOnly` |
 | Alignment | native Swift copy | native Swift copy |
-| Masked decoder, native source/STFT, fast generator | ANE / Accelerate / `.cpuAndGPU` | not downloaded or loaded |
-| Vocoder (`KokoroVocoder`, fp16; `KokoroVocoder_v2`, fp32, from 640 frames by default on this route; see [Vocoder precision](#vocoder-precision)) | `.cpuAndNeuralEngine`, above 200 frames | `.cpuAndNeuralEngine`, every length |
-| Noise, Tail | `.cpuAndGPU`, above 200 frames | `.cpuOnly`, every length |
+| Masked decoder, native source/STFT | ANE / Accelerate, up to the largest decoder bucket (240 frames with the pinned pairs) | ANE / Accelerate, up to the largest bucket with the folded generator; not downloaded or loaded without it (`foldedGenerator: false`, Japanese, Mandarin) |
+| Fast generator (`KokoroSourceGenerator`) | `.cpuAndGPU`, up to the largest bucket | not downloaded or loaded |
+| Folded generator (`KokoroGeneratorFold_<bucket>`) + host iSTFT | not downloaded or loaded | `.cpuAndNeuralEngine` + Accelerate, up to the largest bucket (English assets: English, Spanish, French) |
+| Vocoder (`KokoroVocoder`, fp16; `KokoroVocoder_v2`, fp32, from 640 frames by default on this route; see [Vocoder precision](#vocoder-precision)) | `.cpuAndNeuralEngine`, above the buckets | `.cpuAndNeuralEngine`, above the buckets (every length without the folded generator) |
+| Noise, Tail | `.cpuAndGPU`, above the buckets | `.cpuOnly`, above the buckets (every length without the folded generator) |
+
+The decoder buckets and their fold packages are loaded on first use, not by
+`initialize()`; see [Decoder buckets, loaded on first use](#decoder-buckets-loaded-on-first-use).
 
 The fast generator is a dynamic-shape fp32 graph that only pays off on the
 GPU. On a macOS 27.0.1 Mac16,5, v3 aborted inside MPSGraph on its first
 synthesis while the legacy `.aneTailCpu` chain ran (#1103), so OS 27 keeps v3
 off Metal. Without Metal the fast generator would run on CPU at about 4× the
-cost of the base chain, so `.aneTailCpu` uses the Vocoder/Noise/Tail chain at
-every length. Warm model time on M5 Pro / macOS 27.0, English, `af_heart`:
+cost of the base chain, so `.aneTailCpu` used the Vocoder/Noise/Tail chain at
+every length; with the folded generator packages it runs the masked decoder
+and an all-ANE generator up to 200 frames instead (below). Warm model time on
+M5 Pro / macOS 27.0, English, `af_heart`, base chain on `.aneTailCpu`:
 
 | Audio | `.aneTailGpu` | `.aneTailCpu` | Fast generator forced to CPU |
 | --- | --- | --- | --- |
@@ -42,6 +50,167 @@ Twenty Harvard sentences round-trip through Parakeet at 0% WER on both
 routes. Both routes speak at the legacy chain's level, which matches the
 PyTorch reference: the fast generator used to be 1.5x louder (+3.5 dB, #1182). Pass `computeUnits: .aneTailGpu`
 to keep the GPU route on OS 27.
+
+### Folded ANE generator (Metal-free route)
+
+`KokoroGeneratorFold_<bucket>`, one per decoder bucket (`KokoroAneV3Assets.bucketPairs`:
+100, 120, 140, 160, 180, 200 and 240 frames), is the iSTFTNet generator (the
+stage after `KokoroDecoderPre_<bucket>`) with its time axis folded into rows of
+at most 240 x_pre frames (one row of 200 or 240 for the 100 and 120 buckets, two
+rows of 140-240 for the rest), so no tensor axis exceeds the Neural Engine's
+16,384 limit and every op runs there (1641 / 1642 ops, none on the CPU or GPU).
+The 120/160/200 pairs were published first
+(`7b391e2d`); the 100/140/180/240 pairs, exported with the same recipe, are
+pinned since `8707eee7`, so `ensure` fetches all seven on this route. The buckets
+step every 20 frames (0.5 s) from 100 to 200 and end at 240 (6 s), and the fold
+package runs in
+0.26 ms per bucket frame with no fixed cost (M5 Pro, warm, medians): 25.9 ms for
+100, 30.4 for 120, 36.9 for 140, 42.4 for 160, 46.8 for 180, 52.9 for 200, 61.9
+for 240; the masked decoder adds 1.2-2.8 ms. A request takes the smallest bucket
+that holds its frames. Rows ride
+the batch axis with a 10-frame halo of real
+neighbour data on each side, and two masks give the AdaIN layers the exact
+whole-utterance statistics and the unfolded run's zero padding. The graph stops
+at the `conv_post` logits; `KokoroAneV3FoldedGenerator` folds the inputs
+(`x_pre` rows, `har` rows, the space-to-depth `har_s2d` copy the stride-6 noise
+conv reads, the `sm`/`zm` masks), unfolds the logits and runs the exp / sin /
+inverse-STFT tail (n_fft 20, hop 5, periodic Hann, normalised like
+`KokoroTail_v2`, so no `generatorColaGain`) in Accelerate. Export, geometry and
+parity checks: model-lab `models/kokoro-ane-fold`.
+
+On a Metal-free routing (`tail` not `.cpuAndGPU`), requests up to 200 frames run
+Decoder + native source + folded generator and report `usedFastVocoder == true`;
+`timings.generator` holds the input folding, the ANE call and the host tail. The
+GPU route is unchanged. The packages are pinned in the English v3 manifest
+(release
+[`8707eee7`](https://huggingface.co/FluidInference/kokoro-82m-coreml/tree/8707eee7982d47e7d8010b20af482dff78ef3ca4/ANE-v3/fold),
+`fold/KokoroGeneratorFold_{100,120,140,160,180,200,240}.mlpackage`, 314 MB)
+together with `decoder/KokoroDecoderPre_{100,140,160,180,240}` (beside the
+120 and 200 of every language) and `fast/KokoroAlbert_128`: on this route
+`KokoroAneV3Assets.ensure` fetches and hash-checks them with the decoder buckets
+and `native-source.json` into `<v3 root>/fold/`, and the pipeline compiles each
+source package on first load and keeps the `.mlmodelc` beside it, as for every
+other stage. The pipeline pairs every `KokoroDecoderPre_<bucket>` in `decoder/`
+with the fold package of the same bucket and serves a request from the smallest
+pair that holds its frames, so 121-160 frames run the 160 pair (model-lab
+`models/kokoro-ane-fold/decoder`: the published 120/200 recipe at 160 frames,
+258 / 258 ops on the Neural Engine, 44 dB against the fp32 features like the
+published packages). The GPU route never downloads `fold/`. Mandarin never uses
+the packages (they hold the Kokoro-82M v1.0 generator; Mandarin runs v1.1-zh),
+and Japanese runs the base chain on this route because its manifest
+(`ANE-v3/ja`) pins none; Spanish and French share the English assets and get
+them. `FLUIDAUDIO_KOKORO_FOLD_DIR=<dir>` is a debugging escape hatch that loads
+the packages from another directory, without a hash check (the pinned ones are
+still fetched). Opt out per store or process-wide:
+
+```swift
+let base = KokoroAneManager(version: .v3, foldedGenerator: false)   // base chain on the Metal-free route
+```
+
+```bash
+FLUIDAUDIO_KOKORO_FOLDED_GENERATOR=0 swift run -c release fluidaudiocli tts ... --kokoro-version v3
+```
+
+Parity: on six captured sentences the packages score 45.0-45.5 dB SNR against
+fp32 PyTorch on the M5 Pro ANE (level within 0.01 dB), and the Swift tail
+reproduces the reference tail at 125 dB. Against the base chain on the same
+route the folded output correlates at 0.995-0.996 with the level within
+0.07 dB and the same sample count; Parakeet transcribes both verbatim. Warm
+model time (release build, median of 5, `.aneTailCpu`, `af_heart`, M5 Pro /
+macOS 27.0):
+
+| Text | Frames | Base chain | Folded generator |
+| --- | --- | --- | --- |
+| "Your next meeting is the design review at four." | 133 (3.33 s) | 98.9 ms (Noise 35.3, Vocoder 53.9, Tail 1.7) | 66.2 ms (decoder 2.6, source 2.2, fold inputs 0.6, generator 53.3, tail 0.4) |
+| "The river was quiet that morning, and nobody spoke until the boats came in." | 190 (4.75 s) | 165.2 ms (Noise 51.3, Vocoder 74.2, Tail 2.3) | 96.4 ms (decoder 2.6, source 3.2, fold inputs 0.6, generator 52.7, tail 0.6) |
+
+The 160 bucket (`KokoroGeneratorFold_160` with `KokoroDecoderPre_160`) takes the
+121-160-frame requests, the first row above included, off the 200 package.
+Optimized build, `.aneTailCpu`, `af_heart`, M5 Pro / macOS 27.0, before and after
+interleaved, five processes per side, each the median of 5 warm passes; stage
+time is the sum of the timed stages, wall time the whole `synthesizeDetailed`
+call:
+
+| Text | Frames | Buckets 120/200 | Buckets 120/160/200 |
+| --- | --- | --- | --- |
+| "Your next meeting is the design review at four." | 133 (3.33 s) | 65.4 ms stage, 69.7 wall (decoder 2.6, source 2.2, generator 54.0) | 54.2 ms stage, 58.6 wall (decoder 2.2, source 2.2, generator 43.1) |
+| "The ferry leaves the harbor every hour until the light fades." | 153 (3.83 s) | 66.1 ms stage, 71.1 wall (generator 53.8) | 55.4 ms stage, 60.4 wall (generator 43.4) |
+| "The river was quiet that morning, and nobody spoke until the boats came in." | 190 (4.75 s) | 68.9 ms stage, 76.2 wall (generator 54.1; a static Albert bucket served its 80 tokens in this session) | 69.0 ms stage, 75.8 wall (generator 54.3): the 200 package, unchanged |
+
+Warm package time alone (FoldBench, median of 20): 30.5 ms for 120, 42.0 ms for
+160, 52.6 ms for 200. Against the same request rendered through the 200 bucket
+the 160 route correlates at 0.99997 with the level within 0.005 dB (the gated
+test below); in Python the chain scores 43-44 dB on three 134-158-frame
+captures (model-lab `reports/check-report-160.json`).
+
+Both rows of the second sentence include 29 ms of dynamic Albert (above the
+64-token bucket); with a `KokoroAlbert_128` bundle in `fast/` that stage is
+1.9 ms and the folded row is 69.0 ms (96.1 ms before, interleaved medians of
+5, same predicted durations). The 120 package runs in 31 ms and the 200 package in 53 ms;
+133 frames already need the 200 package. CLI peak footprint for one synthesis
+(`/usr/bin/time -l`) fell from 309 / 474 MB to 258 / 426 MB on the two
+sentences. The first load compiles the two packages for the ANE (about 10 s,
+once). The placement gate's `MLComputePlan` compiles each package again, apart
+from the model, so its verdict is remembered in `<fold directory>/placement-cache.json`,
+keyed by package name, bundle size, OS build (`operatingSystemVersionString`)
+and hardware model (`hw.model`); a later launch on the same key skips the plan
+and one on a changed key (an OS update, a replaced package, another device)
+re-checks it. M5 Pro / macOS 27.0, `.aneTailCpu`, `loadIfNeeded()` in a fresh
+process: 18.2 s on a new executable's first launch (the ANE compile of both
+packages and their two compute plans), 0.19 s on the next launch with the
+remembered verdict; with the file removed the same executable re-plans in
+0.39 s from the OS's per-executable plan cache, which a rebuilt app loses.
+Verified on M5 Pro / macOS 27.0 only: the packages use the native `sin`
+Snake; ANE generations without native `sin` (M1, M2, A14) are untested and
+may need the `poly` export.
+
+The unit tests (`KokoroAneV3FoldedGeneratorTests`) cover the geometry (120, 160
+and 200), the bucket discovery and choice (121-160 frames go to 160), masks,
+space-to-depth, fold/unfold and tail; set `KOKORO_FOLD_FEEDS_DIR` to the
+model-lab `build/feeds` directory to compare them with the Python export and,
+with the packages present, run them on the ANE against the fp32 reference.
+`FLUIDAUDIO_RUN_KOKORO_V3=1` adds the folded-route-versus-base-chain check and,
+with the 160 bundles present, the 160-versus-200-bucket rendering check
+(`Decoder_160` served the pass, correlation above 0.99, level within 0.25 dB).
+
+#### Decoder buckets, loaded on first use
+
+`initialize()` lists the buckets with a masked decoder (and, on the Metal-free
+route, a fold package) in the cache but loads none of them. The first pass whose
+frames land in a bucket loads that bucket's decoder and fold package, runs the
+package through the placement gate (its remembered verdict, or a compute plan on
+a new OS build, device or bundle) and installs them for the pipeline's life; the
+wait is charged to that pass as `BucketLoad` (in `timings.decoder`). The load
+runs outside the decode stage, so a loading bucket holds up no other pass, and
+concurrent passes for the same bucket share one load (`KokoroAneLazyTable`:
+one load per bucket, loads one at a time in request order). A bucket whose load
+throws (a corrupt bundle with its source deleted, say) is skipped for good and
+the pass takes the next bucket that holds its frames, or the base chain, with
+the other buckets untouched; a package the gate refuses turns the folded
+generator off for every bucket, as before, since that verdict is about the
+Neural Engine rather than one package. `initialize(prewarm: .stages)` loads and
+warms every bucket on disk, for apps that want no first-use latency: about 35 ms
+per bucket from the compiled cache, about 5 s per bucket on a machine's first
+launch, when the Neural Engine compiles each pair (so ~37 s for seven pairs,
+once). M5 Pro / macOS 27.0, `.aneTailCpu`, seven pairs in the cache, compiled
+bundles and placement verdicts cached, fresh process each, five interleaved
+rounds, medians:
+
+| | Eager (before) | On first use (after) |
+| --- | --- | --- |
+| `initialize()` (text frontend included) | 453 ms | 134 ms |
+| `initialize(prewarm: .stages)` | 860 ms | 882 ms (the seven loads moved into the warm-up) |
+| First request per bucket (99 / 113 / 133 / 152 / 168 / 190 / 226 frames) | 60 / 46 / 54 / 63 / 68 / 79 / 93 ms | 108 / 93 / 102 / 111 / 114 / 124 / 141 ms (`BucketLoad` 49-52 ms: decoder and fold package from the compiled cache, verdict remembered) |
+| Same request, warm | 38 / 43 / 51 / 60 / 64 / 74 / 89 ms | 38 / 43 / 52 / 60 / 64 / 74 / 88 ms |
+
+With `.stages` the first request in every bucket is the warm number on both.
+The 443-frame storm sentence (base chain either way) is unchanged: 962 vs 973 ms
+first request, 420 vs 428 warm. In the eager build each pair on disk added about
+45 ms to every launch (and 5 s to a machine's first launch), whether or not a
+request ever landed in it. The gated tests are `FLUIDAUDIO_RUN_KOKORO_V3=1 swift test --filter KokoroAneV3LazyBucketTests`
+(no bucket loaded by `initialize()`, one per first use, shared by racing
+requests, all of them by `prewarm`, the 240 bucket on a 226-frame sentence
+against the base chain) and `KokoroAneLazyTableTests` for the table itself.
 
 Hybrid does not mean `.all`, and CPU+ANE still allows CPU fallback. Selected
 M5 Pro / macOS 27.0 runs on the `.aneTailGpu` route measured 49.45 / 35.85 / 53.97 ms median for the English /
@@ -69,7 +238,11 @@ let jaWav = try await japanese.synthesize(text: "こんにちは、世界。", v
 ```
 
 The SDK downloads the following immutable release from
-[`FluidInference/kokoro-82m-coreml`](https://huggingface.co/FluidInference/kokoro-82m-coreml/tree/6c0750dd02ef9d981fb82f147d784a3f171755ee/ANE-v3):
+[`FluidInference/kokoro-82m-coreml`](https://huggingface.co/FluidInference/kokoro-82m-coreml/tree/8707eee7982d47e7d8010b20af482dff78ef3ca4/ANE-v3)
+(`8707eee7`, which adds the 100/140/180/240 `decoder/` and `fold/` pairs to the
+`7b391e2d` English manifest, itself `6c0750dd` plus `fast/KokoroAlbert_128`,
+`decoder/KokoroDecoderPre_160` and the 120/160/200 `fold/` packages; the
+Japanese and Mandarin manifests are unchanged since `6c0750dd`):
 
 | Language | HF directory | Default voice | Additional examples |
 |----------|--------------|---------------|---------------------|
@@ -91,6 +264,32 @@ deleted, fetched and compiled again on the next load. Its cache
 is separate from legacy assets:
 `<Models>/kokoro-82m-coreml/ANE-v3/<release revision>/<en|ja|zh>/`, with
 Spanish and French in `en/`. Passing `directory:` overrides the `<Models>` root.
+Under the language folder, `fast/` holds the Albert buckets, the SourceGenerator
+and `native-source.json`, `decoder/` the masked decoder buckets, `fold/` the
+folded generator packages (English assets only) and `base/` the pinned base
+stages; what a route downloads (English, source packages, before compilation):
+
+| Route | Manifest files | Base stages (+ fp32 Vocoder) | Total |
+| --- | --- | --- | --- |
+| `.aneTailCpu` with the folded generator (OS 27 default) | Albert buckets, seven decoders, seven `fold/` packages: 567 MB | 82 MB + 49 MB | ~700 MB |
+| `.aneTailGpu` | Albert buckets, seven decoders, SourceGenerator: 293 MB | 82 MB + 49 MB | ~425 MB |
+| `.aneTailCpu`, `foldedGenerator: false` | Albert buckets: 17 MB | 82 MB + 49 MB | ~149 MB |
+
+Each decoder bucket is 33.7 MB and each fold package 44.8 MB, so the four pairs
+`8707eee7` added cost the folded route 4 × 78.6 MB over the `7b391e2d` 253 MB and
+the GPU route 4 × 33.7 MB over its 158 MB.
+The fp32 Vocoder is fetched whenever the default precision policy may run it
+(see [Vocoder precision](#vocoder-precision)). A cache from an earlier release
+(`7b391e2d`, or `6c0750dd` before it) is adopted, not re-downloaded: the first
+load renames `ANE-v3/7b391e2d…/` (or `ANE-v3/6c0750dd…/`, straight to the
+current revision) to `ANE-v3/8707eee7…/` (every language at once, when the
+new folder does not exist yet), re-fetches the 28 KB manifest and verifies the
+files it keeps against the new hashes; only the added packages are fetched, and
+a pair that is already compiled in the cache (`.mlmodelc`, source deleted) is
+kept as it is (`KokoroAneV3Assets.adoptEarlierRelease`). That first load after
+the rename takes about 25 s on an M5 Pro (Core ML re-specializes the moved
+compiled bundles for the device once; its on-device cache is keyed by path);
+later loads take about 0.3 s again.
 Voice packs download on demand; English, Spanish and French JSON voice rows are
 converted to the runtime's binary layout. The text-frontend assets (English BART G2P + Misaki lexicon cache,
 French CharsiuG2P + lexicon, Spanish lexicon) follow the same root, under
@@ -112,17 +311,33 @@ the same `base/` folder, alongside the fp16 `KokoroVocoder`, at load; it is
 loaded into memory by the first pass that needs it.
 All downloaded model files are verified against the pinned tree's content hashes.
 
-Albert uses 32/64-token buckets, including boundary tokens, then the dynamic
-Albert model for longer requests. Decoder buckets cover 120/200 acoustic
-frames. Above 200 frames (five seconds of generated audio), synthesis uses
+Albert uses 32/64/128-token buckets, including boundary tokens, then the dynamic
+Albert model for longer requests. That model is loaded on the first request
+that needs one, not by `initialize()` (see [Startup and prewarm](#startup-and-prewarm)).
+The pipeline discovers any `fast/KokoroAlbert_<N>` bundle beside the pinned
+three; `KokoroAlbert_128` (model-lab `models/kokoro-ane-fold/albert`, the
+published materialize recipe at 128 tokens, byte-identical weights; pinned
+since `7b391e2d`) keeps 65–128-token sentences on the ANE: 1.9 ms where the
+dynamic Albert takes 29 ms for an 80-token sentence, with the same predicted
+durations.
+Decoder buckets cover 100/120/140/160/180/200/240 acoustic
+frames with the pinned English assets (120/200 for Japanese and Mandarin; see
+[Folded ANE generator](#folded-ane-generator-metal-free-route));
+each is loaded by the first request that lands in it. Above the largest bucket
+(five or six seconds of generated audio), synthesis uses
 the original vocoder and tail; on a Metal-free routing (the OS 27 default)
-every request does. The overall input limit remains 510 phonemes;
+every request does without the folded generator (`foldedGenerator: false`,
+Japanese, Mandarin). The overall input limit remains 510 phonemes;
 V3 also rejects requests exceeding 2,000 predicted acoustic frames.
-On the GPU routing, chunk longer speech upstream to benefit from the fast path.
+The text API keeps most passes inside those buckets by packing whole sentences
+by their predicted frames (next section); a single sentence longer than the pack
+cap runs whole, through the 128-token bucket when it fits, else the dynamic
+Albert, and, past the largest bucket, the original vocoder. Phoneme input is
+rendered as given.
 
 ```swift
 let result = try await english.synthesizeDetailed(text: "Hello world.")
-print(result.usedFastVocoder) // True only when every chunk used the fast vocoder (never on `.aneTailCpu`).
+print(result.usedFastVocoder) // True only when every chunk used the fast vocoder (on `.aneTailCpu` only with the folded generator).
 print(result.timings.nativeSource, result.timings.decoder, result.timings.generator)
 print(result.timings.totalMs) // Sum of timed stages, excluding downloads and text processing.
 ```
@@ -141,9 +356,9 @@ swift run -c release fluidaudiocli tts "こんにちは、世界。" \
 V3 takes any `KokoroAneComputeUnits` except Prosody on the GPU (`.cpuAndGPU` or
 `.all`), which it rejects because that RNN aborts the process in MPSGraph (see
 [Benchmarks](Benchmarks.md)). Its base stages follow the routing per stage; the
-static Albert and decoder buckets always run on the ANE, and the fast vocoder runs
-only when `tail` is `.cpuAndGPU`. That lets an app move a single
-stage off a failing compute path:
+static Albert and decoder buckets always run on the ANE, the fast vocoder runs
+only when `tail` is `.cpuAndGPU`, and the folded generator only when it is not.
+That lets an app move a single stage off a failing compute path:
 
 ```swift
 var units = KokoroAneComputeUnits.default
@@ -161,6 +376,152 @@ the graph trapped in BNNS (`EXC_BREAKPOINT` in `BNNSGraphContextExecute_v2`) whe
 a chunk had exactly 48 tokens, the graph's default shape: about one English sentence
 in twenty (#1172, M5 on macOS 26.7.2 and 27.2.1).
 
+### Sentence chunking and streaming
+
+On v3 the text API renders whole sentences per pass. After normalization and
+G2P, `KokoroAneSentenceChunker` cuts the phoneme string after sentence
+punctuation (`.` `!` `?`, with closing marks such as `”` attached) and packs
+consecutive sentences while their predicted frames fit the largest decoder
+bucket on the device. The frames are only known after PostAlbert, so the cap is
+a bound from the phoneme count: `25 + 2.5 * phonemes / speed` frames, fitted
+on 71 real sentences through PostAlbert (7-175 phonemes; the fit is 20.5 + 2.31
+per phoneme, residual std 7 frames, max +19; the bound covers 70 of the 71, the
+exception a one-word sentence). That is 86 phonemes for the 240-frame bucket at
+speed 1, 70 for the pinned 200-frame bucket, 60 for 240 at speed 0.7, never
+above the 128-token Albert bucket less BOS/EOS; the Japanese and Mandarin
+frontends, which the fit does not cover, and a route without decoder buckets
+keep the earlier 62-phoneme cap. A chunk whose real frames overshoot the bucket
+set takes the base chain (correct, slower); one below its estimate takes the
+smallest bucket that holds it. `setChunkPolicy` picks how sentences share a
+pass (`KokoroAneChunkPolicy`): `.sentencePerChunk`, `.packed`, or the default
+`.firstSentenceThenPacked`, which renders the first sentence alone so the first
+audio arrives as early as one sentence per pass delivers it, then packs the
+rest. Measured on the M5 Pro (`.aneTailCpu`, folded generator with the seven
+buckets, optimized build, five processes per policy interleaved, medians of 7
+warm passes):
+
+| Text | One sentence per chunk | First sentence, then packed (default) | Packed |
+| --- | --- | --- | --- |
+| Eight Harvard sentences (20 s): total, first chunk | 310 ms, 75 ms (8 passes of 89-113 frames) | 310 ms, 74 ms (5 passes: 113, then 197-207 frames) | 314 ms, 112 ms (4 passes of 197-216 frames) |
+| Twenty Austen sentences (71 s; four of them 262-335 frames take the base chain under every policy, the first one included) | 1676 ms, 340 ms (20 passes) | 1624 ms, 344 ms (16 passes) | 1628 ms, 344 ms (16 passes) |
+
+Packing saves little total time on this route because the fold package costs
+0.26 ms per bucket frame with no fixed cost and the two-stage pipeline already
+hides the next chunk's front stages behind the current chunk's generator: two
+100-frame sentences cost about the same in one 200-frame pass as in two 100-frame
+passes. It does save the passes of very short sentences (the four 41-79-frame
+Austen lines, "What is his name? Bingley. Is he married or single? Oh, single,
+my dear, to be sure!", become one 215-frame pass: 1676 → 1624 ms over the
+passage) and it hands the pauses between the packed sentences back to the model,
+and it costs time to first audio whenever the first sentences are short (the
+paragraph's 74 → 112 ms). The default takes the packing where it is free and
+keeps the first chunk a single sentence; the eight-sentence paragraph used to
+be the 62-phoneme packing's one-sentence-per-pass case and keeps its 74 ms first
+chunk. Parakeet transcribes the three policies' output of both texts to the
+same words (the paragraph at 1.56%, "parked" heard as "park", the passage at
+4.24%, all ten errors "Mister"/"Missus" heard as "Mr."/"Mrs."), the same as the
+eager build's. The pauses at chunk seams are 435-485 ms (the PyTorch single pass
+of the paragraph: 385-510 ms, mean 433); the pauses between sentences packed into
+one chunk are the model's own, 435-445 ms on the paragraph under the default and
+once 145 ms under `.packed` ("planks. Glue", which Parakeet then hears as a
+comma). The seams carry no click: the largest sample-to-sample step within 5 ms
+of a seam is 0.0009-0.0010 (file median 0.0022) under the default and one sentence
+per chunk, 0.019 under `.packed`, where a seam falls on speech-level change
+(random 10 ms windows of the file: median 0.016-0.024).
+
+A sentence longer than the cap is never cut at a clause or a word,
+which would reset its prosody and insert a pause mid-sentence: it is emitted
+whole, as its own pass, up to the 510-phoneme chain cap (only past that does
+`PhonemeChunker` cut it, at whitespace or punctuation). Such a pass runs the
+`KokoroAlbert_128` bucket when the sentence fits it,
+else the flexible base Albert, loaded on demand (see [Startup and prewarm](#startup-and-prewarm)),
+and, above the largest decoder bucket, the base vocoder chain. (With the pinned
+200-frame bucket alone, two sentences packed to 94 phonemes made 251 frames and
+fell to the base chain, 178 ms against 109 ms for two folded passes, which is
+why the cap used to be 62 phonemes; the frame bound now checks exactly that.)
+Every chunk cut after a mark
+ends with that mark, so Kokoro predicts its pause inside the chunk;
+`setPunctuationPauses` and the Mandarin `、`/`，` sources apply per chunk. The
+legacy runtime keeps its 510-phoneme pieces.
+
+A chunk of 62 phonemes or fewer runs Albert on the static buckets and, on the
+GPU route or the folded Metal-free route, fits a decoder bucket, so a
+paragraph of ordinary sentences takes the fast vocoder that one pass over it
+could not. Chunks are joined by concatenation. Each pass ends in the silence Kokoro
+predicts for its final mark and starts from silence, and the seams measured no
+step (max |x[n]-x[n-1]| within 5 ms of a join ≤ 0.001, against a file median of
+0.021 per 10 ms window), so there is no crossfade. Each pass also opens with
+Kokoro's utterance-initial silence, 12–13 frames below -60 dBFS, which a
+single pass does not have between sentences: with it the inter-sentence pause
+was 790 ms against the single pass's 360–485 ms, so every chunk after the
+first drops those frames off its BOS duration (`droppingLeadingSilence`), and
+the pause is 455–495 ms. The CPU-route iSTFT sometimes writes a faint burst
+(-48 dBFS) into the first hop, so a first frame below -40 dBFS is dropped
+along with a silent second frame; a first frame at or above that level is
+speech and is always kept. Short utterances are spoken a little faster than a
+long one, so the eight sentences come out 3.7% shorter than the single pass
+(20.2 s against 21.0 s); two sentences come out the same length.
+
+`synthesizeStreaming` (the same name as PocketTTS's streaming API) delivers
+each chunk as it is synthesized, so playback can start after the first
+sentence:
+
+```swift
+let manager = KokoroAneManager(version: .v3)
+try await manager.initialize()
+for try await chunk in manager.synthesizeStreaming(text: paragraph) {
+    player.enqueue(chunk.samples)  // 24 kHz mono Float32; chunk.phonemes is this chunk's string
+}
+```
+
+Concatenating the elements (samples, ids, durations in order) gives
+`synthesizeDetailed`'s result. Leaving the loop or cancelling the task stops
+synthesis before the next chunk. The chunks run two at a time: while chunk k
+decodes (the masked decoder, the native source and the generator), chunk k+1
+encodes (Albert, PostAlbert, alignment, Prosody) as a child task of the same
+request, each stage one pass at a time, so the next chunk's front stages run
+while the Neural Engine holds the generator, and within a chunk the native
+source is built beside the decoder predict; results stay in order, each chunk
+is delivered as soon as its decode finishes, cancellation stops both stages at
+their next boundary, and a failed encode of chunk k+1 is reported after chunk
+k has been delivered. The output is the sequential build's, sample for sample
+(the eight-sentence paragraph and a short sentence were bit-identical on both
+routes; `KokoroAneV3PipeliningTests` checks the pipelined paragraph against one
+pass at a time). Measured on the M5 Pro, macOS 27.0, optimized build, five
+processes of each build interleaved, seven timed passes each, median of the
+per-process medians: the eight sentences 360 → 308 ms on `.aneTailCpu` with
+the folded generator and 289 → 237 ms on `.aneTailGpu`, two sentences 89 → 81
+and 73 → 65 ms, the first chunk unchanged (75 and 66 ms), and a single short
+sentence 59 → 56 and 41 → 39 ms from the native source running beside the
+decoder. Eight Harvard sentences (21 s of audio), M5
+Pro, macOS 27.0, warm, text frontend included, median of five:
+
+| Route | One 838-frame pass (before) | Eight chunks, total | First chunk | Peak footprint (before → after) |
+| --- | --- | --- | --- | --- |
+| `.aneTailCpu` | 877 ms | 699–720 ms | 118–120 ms | 1102 → 359 MB in the test process; 910 → 310 MB for the release CLI |
+| `.aneTailCpu` + folded generator | 877 ms | 356 ms (every chunk on the folded ANE generator) | 74 ms | |
+| `.aneTailGpu` | 1189 ms (base chain) | 294–321 ms (fast vocoder) | 68–76 ms | 2396 → 526 MB in the test process |
+
+Two sentences (4.7 s): 174 → 161 ms on `.aneTailCpu` (89 ms with the folded
+generator), 85 → 69 ms on `.aneTailGpu`, first chunk 80 and 37 ms. Parakeet
+transcribes the chunked paragraph at 1.56% WER (one word) against 3.12% for
+the single pass on both routes; the two-sentence text is 0% either way.
+
+Re-measured after the whole-sentence rule (optimized build, median of five):
+the eight sentences still fit the bucket one per chunk (38–44 tokens), 707 ms
+on the `.aneTailCpu` base chain (first chunk 119 ms), 356 ms with the folded
+generator (74 ms), 291 ms on `.aneTailGpu` (66 ms). The 32-word storm
+sentence ("Although the storm had passed by midnight, the river kept rising
+for two more days, and the town council finally ordered everyone living near
+the old mill to move to higher ground.", 177 tokens, 443 frames, 11.1 s) is a
+single pass through the base Albert and the base chain: 407 ms on
+`.aneTailCpu`, 597 ms on `.aneTailGpu`. The 76-token river sentence (190
+frames) is likewise one pass, through the base Albert and then the decoder
+bucket where the route has one. Timings are from an optimized build: a debug
+`swift test` build runs the native source at `-Onone`, which adds about 135 ms
+per bucketed chunk on either route.
+The real-model check is `FLUIDAUDIO_RUN_KOKORO_V3=1 swift test --filter KokoroAneV3StreamTests`.
+
 The bounded real-model integration test is opt-in with
 `FLUIDAUDIO_RUN_KOKORO_V3=1 swift test --filter KokoroAneV3Tests`.
 Set `KOKORO_V3_TEST_CACHE` to override its model cache root. It runs the OS
@@ -174,6 +535,81 @@ and runs API/frontend tests in an iPhone simulator. Neither simulator tests nor
 compilation validate physical-device ANE/GPU inference or sustained stability.
 The existing OS 26.4+/iOS 27 Core ML crash advisories still apply; v3 is not a
 confirmed workaround. Physical-device validation remains outstanding for this opt-in runtime.
+
+### Startup and prewarm
+
+`initialize()` on v3 loads the static Albert buckets, PostAlbert, Prosody and
+the base vocoder stages of the routing; the decoder buckets and fold packages
+are loaded by the first request in each bucket (above). The flexible base
+Albert, which inputs above the largest static Albert bucket use (phoneme input
+above 128 tokens, or a text sentence longer than 126 phonemes, which is
+rendered whole, see above), is loaded by the first such request instead, off
+the actor so short requests are not held up behind it. A failed load is reported to that request and tried again by the next one
+after the pinned assets are verified (and re-fetched where missing);
+`cleanup()` cancels a load in flight, and a request that was waiting on it gets
+`modelNotLoaded`, like any request on a cleaned-up store.
+
+On the English variant, `initialize()` also builds the text frontend on both
+runtimes: it fetches the BART G2P assets and the Misaki lexicon (`us_lexicon_cache.json`,
+10 MB) and decodes the lexicon into the phonemizer, so the first text request
+does not pay for it. The first launch on a machine decodes and filters the
+JSON (~470 ms on an M5 Pro) and writes a compact derived cache next to it;
+later launches read that in ~50 ms. In the release CLI, one short sentence per
+process, that first launch took 1.69 s end to end against 0.66 s after.
+
+`initialize(prewarm:)` moves first-request work into startup:
+
+- `.stages` runs one discarded prediction through each Core ML stage the
+  routing serves, at the shapes the static buckets produce: `Albert_32`,
+  `Albert_64` and `Albert_128` (paired with the last decoder bucket),
+  PostAlbert, Prosody, then every decoder bucket on disk with the
+  SourceGenerator on a GPU routing, or with its folded ANE generator package
+  on a Metal-free routing, or Noise/Vocoder/Tail at 120 and
+  200 frames on one with the folded generator off. Since the decoder buckets
+  are loaded on first use, this is also what loads them all up front: about
+  35 ms per bucket from the compiled cache, about 5 s per bucket on a machine's
+  first launch (see [Decoder buckets, loaded on first use](#decoder-buckets-loaded-on-first-use)).
+  The passes use BOS tokens and even durations;
+  nothing is read back, and every input is built like a request's (slack-padded
+  against the OS 27 BNNS overread). They never touch the base Albert or the
+  legacy `KokoroAlignment` graph, and never run PostAlbert at exactly 48 tokens
+  unless it is `.cpuOnly` (#1155, #1200). A folded package that fails during the
+  warm-up disables the folded generator exactly as a request would.
+  Warming is idempotent: a second `prewarm` before `cleanup()` runs nothing.
+- `.baseAlbert` starts loading the base Albert in the background and installs
+  it when the load completes, so a later request above 64 tokens finds it ready
+  without having asked.
+- `.all` does both. The legacy runtime loads everything up front and ignores the options.
+
+```swift
+let manager = KokoroAneManager(version: .v3)
+try await manager.initialize(prewarm: .stages)  // .all when phoneme input above 64 tokens is expected
+```
+
+M5 Pro, macOS 27.0, fresh process with the compiled models cached, median of
+three. The first request is an 85-token English sentence (6 s of audio) through
+the text API, frontend included; the warm number is the same request repeated.
+
+| Route | `initialize()` before → after | with `.stages` | First request before → after → with `.stages` | Warm |
+| --- | --- | --- | --- | --- |
+| `.aneTailCpu` | 613 → 108 ms | 357 ms | 294 → 249 → 233 ms | 215 ms |
+| `.aneTailGpu` | 1119 → 653 ms | 733 ms | 146 → 143 → 113 ms | 95 ms |
+
+The first phoneme request above 64 tokens (76 tokens, 4.7 s) took 312 ms on
+`.aneTailCpu` and 217 ms on `.aneTailGpu` when `initialize()` loaded the base
+Albert; it takes 676 and 600 ms when that request loads it, and 277 and 269 ms
+with `.baseAlbert`, the load having run during `initialize()` and the first
+requests. The footprint after `initialize()` falls from 226 to 60 MB on
+`.aneTailCpu` and from 257 to 91 MB on `.aneTailGpu`; `.stages` brings it to
+152 and 385 MB, where the first request would have taken it. The release CLI's
+peak footprint on the eight-sentence text (one process, `/usr/bin/time -l`) is
+160 MB, from 315 MB, because the text API never loads the base Albert. Every
+Core ML prediction in v3 now runs in its own autorelease pool, so a stage's
+temporaries are released before the next stage; that does not move the peak
+(a single 838-frame phoneme pass stays at 870 MB with the base Albert resident),
+which is set by Core ML's own buffers at that shape.
+The real-model check is `FLUIDAUDIO_RUN_KOKORO_V3=1 swift test --filter KokoroAneV3PrewarmTests`
+(its recovery test fetches the base Albert source once).
 
 ## Legacy seven-stage runtime
 
@@ -196,8 +632,8 @@ used with the author's permission. Conversion lives in
 
 `KokoroAneManager(vocoderPrecision:)` picks the Vocoder bundle on both runtimes
 (the legacy chain, and the v3 base chain, which serves every pass above the
-decoder buckets: a pass over 200 frames on the GPU route, or any pass on a
-Metal-free routing). The default, `.automatic`,
+decoder buckets: a single sentence over 200 frames, or any pass on a Metal-free
+routing without the folded generator). The default, `.automatic`,
 follows the Vocoder's route and, on the CPU path, the pass's acoustic frame
 count (`T_a`, the sum of the predicted durations, 40 per second of audio), and
 logs the policy at load:
@@ -693,9 +1129,9 @@ abbreviated. In French, CharsiuG2P reads `pH` as a word.
 
 ## Limits
 
-- **Phonemes:** ≤ 510 IPA / Bopomofo chars per call (ALBERT context = 512
-  incl. BOS/EOS). No built-in chunker — split upstream if you need longer
-  inputs.
+- **Phonemes:** ≤ 510 IPA / Bopomofo chars per pass (ALBERT context = 512
+  incl. BOS/EOS). The text API chunks longer input itself (v3: a sentence or
+  two per pass, see above); `synthesizeFromPhonemes` is strict.
 - **Voices:** any pack in the variant's catalog (`KokoroAneVariant.knownVoices`): 54 English (converted on first use), 103 Mandarin, 5 Japanese, 3 Spanish, 1 French. See "Voice packs" above.
 - **Custom lexicon / SSML / Markdown overrides:** not supported. The pipeline
   goes `text → G2P → phonemes → token ids` with no interception point.
@@ -739,6 +1175,7 @@ stage. Below 640 frames the default keeps fp16, so the reply rows are what
 | --- | --- | --- | --- | --- |
 | Legacy, 3.35 s reply | 134 | 70–81 → ~100 ms | 331 → 506 ms | 167 → 331 ms |
 | Legacy, 20.9 s Harvard paragraph (one pass) | 836 | 395–453 → 848–904 ms | 1989 → 3137 ms | 936 → 2095 ms |
+| v3, 3.35 s reply (folded generator) | 134 | no Vocoder | 92 → 93 ms | — |
 | v3, 20.9 s paragraph as one phoneme pass (base chain) | 836 | 395–453 → 848–904 ms | 1965 → 3052 ms | 939 → 2047 ms |
 
 Against a build that ran fp32 on every CPU-path pass, the per-pass decision
@@ -753,10 +1190,9 @@ such pass also loads the fp32 bundle: 32–53 ms on this machine with the file
 cached. v3 text passes inside the decoder buckets never run the Vocoder and
 are unchanged.
 
-The text API splits text only at the 510-phoneme per-pass cap, so a paragraph
-of 640 acoustic frames (16 s) or more runs as one pass and takes the fp32
-Vocoder on the CPU path on both runtimes; shorter text and phoneme passes keep
-the fp16 Vocoder.
+On v3 the text API packs sentences into the decoder buckets, so the base
+Vocoder, and this cost, only apply to a single sentence over 200 frames (five
+seconds) or to phoneme input of that length.
 
 ## Known OS issues
 

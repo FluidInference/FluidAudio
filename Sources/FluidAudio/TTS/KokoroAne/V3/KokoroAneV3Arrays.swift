@@ -72,6 +72,40 @@ enum KokoroAneV3Arrays {
         return arr
     }
 
+    /// Build a Float16 MLMultiArray from the fp16 bit patterns ``float16Bits(_:)`` read, bit for bit.
+    static func float16Array(shape: [Int], bits: [UInt16]) throws -> MLMultiArray {
+        let total = shape.reduce(1, *)
+        precondition(bits.count == total, "float16Array: shape \(shape) (\(total)) ≠ bits.count \(bits.count)")
+        let arr = try KokoroAneArrays.makeArray(shape: shape, dataType: .float16)
+        bits.withUnsafeBufferPointer { source in
+            guard let sourceBase = source.baseAddress else { return }
+            arr.dataPointer.bindMemory(to: UInt16.self, capacity: total).update(from: sourceBase, count: total)
+        }
+        return arr
+    }
+
+    /// The fp16 bit patterns of an array, flat and row-major, so the array can travel between tasks
+    /// as a value and be rebuilt with ``float16Array(shape:bits:)``. A source of another element type
+    /// is converted to fp16 first.
+    static func float16Bits(_ array: MLMultiArray) -> [UInt16] {
+        let count = array.count
+        if array.dataType == .float16, isContiguous(array) {
+            let p = array.dataPointer.bindMemory(to: UInt16.self, capacity: count)
+            return Array(UnsafeBufferPointer(start: p, count: count))
+        }
+        var bits = [UInt16](repeating: 0, count: count)
+        let floats = readFloats(array)
+        bits.withUnsafeMutableBufferPointer { destination in
+            floats.withUnsafeBufferPointer { source in
+                guard let destinationBase = destination.baseAddress, let sourceBase = source.baseAddress else {
+                    return
+                }
+                convertF32toF16(src: sourceBase, dst: destinationBase, count: count)
+            }
+        }
+        return bits
+    }
+
     /// Build a Float16 MLMultiArray, copying from a Float16-backed source array.
     static func float16Array(shape: [Int], from source: MLMultiArray) throws -> MLMultiArray {
         if !isContiguous(source) { return try float16Array(shape: shape, from: readFloats(source)) }

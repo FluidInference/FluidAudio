@@ -19,7 +19,10 @@ import Foundation
 ///   * IPA input capped at 512 tokens. The high-level text API
 ///     (``synthesize(text:voice:speed:)`` / ``synthesizeDetailed(text:voice:speed:)``)
 ///     auto-chunks longer prompts at whitespace / pause punctuation (#712, #940);
-///     the low-level ``synthesizeFromPhonemes(_:voice:speed:)`` stays strict
+///     ``KokoroAneVersion/v3`` renders one or more whole sentences per pass
+///     (``KokoroAneSentenceChunker``), and ``synthesizeStreaming(text:voice:speed:)``
+///     delivers each chunk as it is synthesized. The low-level
+///     ``synthesizeFromPhonemes(_:voice:speed:)`` stays strict
 ///     and throws ``KokoroAneError/phonemeSequenceTooLong(_:)`` past the cap.
 ///   * Loads from HF path `kokoro-82m-coreml/ANE/` (English, Spanish,
 ///     French), `ANE-zh/` (Mandarin) or `ANE-ja/` (Japanese).
@@ -58,6 +61,8 @@ public actor KokoroAneManager {
     nonisolated let englishG2P: G2PModel
     /// ``setPunctuationPauses(_:)``, in acoustic frames.
     private var punctuationPauses: [Character: Int32] = [:]
+    /// ``setChunkPolicy(_:)``: how v3 groups sentences into passes.
+    private var chunkPolicy: KokoroAneChunkPolicy = .firstSentenceThenPacked
 
     /// Select `.v3` for the pinned static-bucket pipeline (macOS 15 / iOS 18+).
     /// A supplied model store owns the runtime version and compute policy.
@@ -66,6 +71,8 @@ public actor KokoroAneManager {
     /// ``KokoroAneVocoderPrecision/float32Frames`` acoustic frames or more runs the fp32 `KokoroVocoder_v2`,
     /// which fixes the robotic, quiet onsets of long passes on SME chips (#1135), and a shorter pass
     /// keeps the fp16 Vocoder's speed; `.float16` opts out, `.float32` forces fp32 on every pass and route.
+    /// `foldedGenerator: false` keeps v3's Metal-free routing on the base chain instead of the
+    /// all-ANE folded generator (see ``KokoroAneModelStore/init(directory:computeUnits:variant:version:vocoderPrecision:foldedGenerator:)``).
     public init(
         variant: KokoroAneVariant = .english,
         defaultVoice: String? = nil,
@@ -73,7 +80,8 @@ public actor KokoroAneManager {
         computeUnits: KokoroAneComputeUnits = .default,
         modelStore: KokoroAneModelStore? = nil,
         version: KokoroAneVersion = .legacy,
-        vocoderPrecision: KokoroAneVocoderPrecision = .automatic
+        vocoderPrecision: KokoroAneVocoderPrecision = .automatic,
+        foldedGenerator: Bool = true
     ) {
         self.variant = variant
         self.defaultVoice = defaultVoice ?? variant.defaultVoice
@@ -81,7 +89,7 @@ public actor KokoroAneManager {
             modelStore
             ?? KokoroAneModelStore(
                 directory: directory, computeUnits: computeUnits, variant: variant, version: version,
-                vocoderPrecision: vocoderPrecision)
+                vocoderPrecision: vocoderPrecision, foldedGenerator: foldedGenerator)
         self.store = store
         self.englishG2P = G2PModel.shared(directory: store.directory)
     }
@@ -90,7 +98,17 @@ public actor KokoroAneManager {
 
     /// Download (if missing), load the selected runtime + vocab + this manager's
     /// default voice pack. Optionally pre-warm additional voice packs.
-    public func initialize(preloadVoices: Set<String>? = nil) async throws {
+    ///
+    /// `prewarm` (``KokoroAneVersion/v3`` only) moves first-request work into this
+    /// call: ``KokoroAnePrewarm/stages`` loads every decoder bucket on disk and runs
+    /// one discarded prediction through each Core ML stage at the static-bucket
+    /// shapes, and ``KokoroAnePrewarm/baseAlbert`` starts loading the flexible base
+    /// Albert, which only inputs above the largest static Albert bucket use (phoneme
+    /// input above 128 tokens with the pinned assets, or a text sentence longer than
+    /// 126 phonemes), in the background and installs it when the load completes.
+    /// Without it v3 loads each decoder bucket on the first request that lands in
+    /// it and the base Albert on the first request that needs it.
+    public func initialize(preloadVoices: Set<String>? = nil, prewarm: KokoroAnePrewarm = []) async throws {
         if let advisory = Self.osAdvisory(for: ProcessInfo.processInfo.operatingSystemVersion) {
             logger.warning(advisory)
         }
@@ -99,6 +117,10 @@ public actor KokoroAneManager {
         // with too, so an unknown name fails here with the variant's voice list instead
         // of on the first synthesis.
         _ = try await store.voicePack(defaultVoice)
+        if prewarm.contains(.baseAlbert) {
+            // Started first so the load overlaps the frontend and stage warm-up below.
+            await store.startLoadingBaseAlbert()
+        }
         // English G2P CoreML assets live in the kokoro repo under
         // `<models root>/kokoro/`. The Mandarin variant routes through the
         // in-process MandarinG2P pipeline (loaded by store.loadIfNeeded())
@@ -126,6 +148,17 @@ public actor KokoroAneManager {
         if let voices = preloadVoices {
             for voice in voices {
                 _ = try await store.voicePack(voice)
+            }
+        }
+        if prewarm.contains(.stages) {
+            let timings = try await store.prewarm()
+            if store.version == .legacy {
+                logger.info("Prewarm applies to the ANE-v3 runtime only; the legacy chain loads up front")
+            } else if timings.isEmpty {
+                logger.info("v3 stages already warm; prewarm skipped")
+            } else {
+                let stages = timings.sorted { $0.key < $1.key }.map { "\($0.key)=\(Int($0.value.rounded()))" }
+                logger.info("Prewarmed v3 stages (ms): \(stages.joined(separator: " "))")
             }
         }
     }
@@ -232,6 +265,16 @@ public actor KokoroAneManager {
         punctuationPauses = pauses.mapValues(KokoroAnePauses.frames(for:))
     }
 
+    /// How ``KokoroAneVersion/v3`` groups whole sentences into passes on the text API
+    /// (``KokoroAneChunkPolicy``). The default, `.firstSentenceThenPacked`, delivers the first
+    /// sentence as early as one sentence per pass does and packs the rest into as few passes as the
+    /// decoder buckets hold, which is the fastest total. `.sentencePerChunk` keeps the single-sentence
+    /// prosody of every pass; `.packed` has the lowest total latency when the first audio can wait.
+    /// The legacy runtime, which renders pieces of up to 510 phonemes, ignores it.
+    public func setChunkPolicy(_ policy: KokoroAneChunkPolicy) {
+        chunkPolicy = policy
+    }
+
     /// Install (or clear) a user-supplied English pronunciation override.
     ///
     /// Entries map a word to a Misaki-style IPA string (e.g.
@@ -319,22 +362,13 @@ public actor KokoroAneManager {
         voice: String? = nil,
         speed: Float = KokoroAneConstants.defaultSpeed
     ) async throws -> KokoroAneSynthesisResult {
-        let frontend = try await resolveFrontend(for: text)
-        // Chunk after normalization / G2P so written forms are never split; the
-        // cap is in Unicode scalars, as the vocab encoder counts it (#712, #940).
-        let chunks = Self.chunks(of: frontend.phonemes, sources: frontend.punctuationSources)
-        guard chunks.count > 1 else {
-            return try await runChain(
-                phonemes: frontend.phonemes, normalizedText: frontend.normalizedText, voice: voice, speed: speed,
-                punctuationSources: frontend.punctuationSources)
-        }
         var parts: [KokoroAneSynthesisResult] = []
-        for chunk in chunks {
-            try Task.checkCancellation()
-            parts.append(
-                try await runChain(
-                    phonemes: chunk.phonemes, normalizedText: nil, voice: voice, speed: speed,
-                    punctuationSources: chunk.sources))
+        let frontend = try await synthesizeChunks(text: text, voice: voice, speed: speed) { parts.append($0) }
+        guard parts.count > 1 else {
+            guard let only = parts.first else {
+                throw KokoroAneError.inputProcessingFailed("No phonemes to synthesize for '\(text)'.")
+            }
+            return only
         }
         var result = KokoroAneSynthesisResult.concatenating(parts)
         result.normalizedText = frontend.normalizedText
@@ -342,15 +376,170 @@ public actor KokoroAneManager {
         return result
     }
 
-    /// `phonemes` split to the per-pass cap, each chunk with the
-    /// `sources` inside it rebased to the chunk.
+    /// Text → one ``KokoroAneSynthesisResult`` per chunk, delivered as each chunk
+    /// is synthesized, so playback can start before the whole text is rendered.
+    ///
+    /// The chunks are the ones ``synthesizeDetailed(text:voice:speed:)`` renders:
+    /// on ``KokoroAneVersion/v3`` whole sentences, the first alone and the rest packed
+    /// while their predicted frames fit the largest decoder bucket (``setChunkPolicy(_:)``,
+    /// ``KokoroAneSentenceChunker``), never cut inside a sentence; on the
+    /// legacy runtime pieces of up to 510 phonemes; a short text is a single chunk.
+    /// Concatenating the elements
+    /// (samples, ids, durations in order) gives the detailed result's audio. Each
+    /// element carries its own `phonemes` and the full `normalizedText`.
+    ///
+    /// Synthesis runs ahead of the consumer and buffers finished chunks. On v3 the
+    /// next chunk's encode (Albert, PostAlbert, alignment, Prosody) runs while the
+    /// current chunk decodes, so each chunk is delivered as soon as its decode
+    /// finishes. Cancelling the consuming task, or leaving the `for await` loop,
+    /// cancels synthesis: no further chunk starts, and the chunk in flight (and the
+    /// encode running ahead of it) is abandoned at its next stage boundary without
+    /// being delivered. Errors end the stream after the chunks already delivered.
+    /// The manager stays usable afterwards.
+    public nonisolated func synthesizeStreaming(
+        text: String,
+        voice: String? = nil,
+        speed: Float = KokoroAneConstants.defaultSpeed
+    ) -> AsyncThrowingStream<KokoroAneSynthesisResult, Error> {
+        AsyncThrowingStream { continuation in
+            let task = Task {
+                do {
+                    _ = try await self.synthesizeChunks(text: text, voice: voice, speed: speed) {
+                        continuation.yield($0)
+                    }
+                    continuation.finish()
+                } catch {
+                    continuation.finish(throwing: error)
+                }
+            }
+            continuation.onTermination = { _ in task.cancel() }
+        }
+    }
+
+    /// Frontend, chunking and one chain pass per chunk, handing each chunk's result
+    /// to `deliver` in order. Returns the resolved frontend output. Checks for
+    /// cancellation before every chunk. On v3 the chunks run two at a time
+    /// (``synthesizeV3Chunks(_:normalizedText:voice:speed:deliver:)``).
+    private func synthesizeChunks(
+        text: String, voice: String?, speed: Float, deliver: (KokoroAneSynthesisResult) -> Void
+    ) async throws -> (normalizedText: String?, phonemes: String) {
+        let frontend = try await resolveFrontend(for: text)
+        // Chunk after normalization / G2P so written forms are never split; the
+        // cap is in Unicode scalars, as the vocab encoder counts it (#712, #940).
+        let chunks = Self.chunks(
+            of: frontend.phonemes, sources: frontend.punctuationSources, version: store.version, policy: chunkPolicy,
+            packCap: try await packCap(speed: speed))
+        guard chunks.count > 1 else {
+            deliver(
+                try await runChain(
+                    phonemes: frontend.phonemes, normalizedText: frontend.normalizedText, voice: voice, speed: speed,
+                    punctuationSources: frontend.punctuationSources))
+            return (frontend.normalizedText, frontend.phonemes)
+        }
+        if store.version == .v3 {
+            try await synthesizeV3Chunks(
+                chunks, normalizedText: frontend.normalizedText, voice: voice, speed: speed, deliver: deliver)
+            return (frontend.normalizedText, frontend.phonemes)
+        }
+        for chunk in chunks {
+            try Task.checkCancellation()
+            deliver(
+                try await runChain(
+                    phonemes: chunk.phonemes, normalizedText: frontend.normalizedText, voice: voice, speed: speed,
+                    punctuationSources: chunk.sources))
+        }
+        return (frontend.normalizedText, frontend.phonemes)
+    }
+
+    /// A chunk of a v3 text request after stage 1, or one whose durations overran the frame cap,
+    /// which ``runChain(phonemes:normalizedText:voice:speed:punctuationSources:)`` renders in pieces.
+    private enum PreparedV3Chunk: Sendable {
+        case encoded(KokoroAneV3Pipeline.Encoded)
+        case exceedsFrameCap
+    }
+
+    /// v3: the chunks with two in flight (``KokoroAneChunkPipeline``): chunk k+1's encode (vocab,
+    /// voice row, Albert, PostAlbert, alignment, Prosody) runs while chunk k decodes, and each chunk
+    /// is delivered in order as soon as its decode finishes.
+    ///
+    /// Joins are plain concatenation: each chunk ends in the silence Kokoro
+    /// predicts for its final mark and starts from silence, with no step at
+    /// the seam (measured below the file's median sample-to-sample change).
+    /// The next chunk's utterance-initial silence is dropped so the pause
+    /// between sentences matches a single pass (see `droppingLeadingSilence`).
+    private func synthesizeV3Chunks(
+        _ chunks: [(phonemes: String, sources: [Int: Character]?)], normalizedText: String?, voice: String?,
+        speed: Float, deliver: (KokoroAneSynthesisResult) -> Void
+    ) async throws {
+        try await KokoroAneChunkPipeline.run(
+            chunks,
+            encode: { chunk in try await self.encodeV3Chunk(chunk, voice: voice, speed: speed) },
+            decode: { index, chunk, prepared in
+                var part: KokoroAneSynthesisResult
+                switch prepared {
+                case .encoded(let encoded):
+                    part = try await store.decodeV3(encoded)
+                    part.normalizedText = normalizedText
+                    part.phonemes = chunk.phonemes
+                case .exceedsFrameCap:
+                    part = try await runChain(
+                        phonemes: chunk.phonemes, normalizedText: normalizedText, voice: voice, speed: speed,
+                        punctuationSources: chunk.sources)
+                }
+                return index > 0 ? part.droppingLeadingSilence() : part
+            },
+            deliver: { _, part in deliver(part) })
+    }
+
+    /// Stage 1 of one v3 chunk. A chunk whose durations overrun the frame cap is left to
+    /// `runChain`, which splits it at a pause.
+    private func encodeV3Chunk(
+        _ chunk: (phonemes: String, sources: [Int: Character]?), voice: String?, speed: Float
+    ) async throws -> PreparedV3Chunk {
+        let inputs = try await chainInputs(phonemes: chunk.phonemes, voice: voice, punctuationSources: chunk.sources)
+        do {
+            return .encoded(
+                try await store.encodeV3(
+                    inputIds: inputs.inputIds, styleS: inputs.styleS, styleTimbre: inputs.styleTimbre, speed: speed,
+                    pauses: inputs.pauses))
+        } catch let error as KokoroAneError {
+            guard case .acousticFramesExceedCap = error else { throw error }
+            return .exceedsFrameCap
+        }
+    }
+
+    /// `phonemes` split for one chain pass each, every chunk with the `sources`
+    /// inside it rebased to the chunk. The legacy chain takes pieces up to the
+    /// 510-phoneme cap; v3 takes whole sentences packed to `packCap` phonemes under
+    /// `policy` (``KokoroAneSentenceChunker``, ``packCap(speed:)``), which keeps most
+    /// passes on the ANE buckets and the short vocoder path, and a sentence past the cap whole.
     static func chunks(
-        of phonemes: String, sources: [Int: Character]?
+        of phonemes: String, sources: [Int: Character]?, version: KokoroAneVersion,
+        policy: KokoroAneChunkPolicy = .packed, packCap: Int = KokoroAneSentenceChunker.v3MaxPhonemes
     ) -> [(phonemes: String, sources: [Int: Character]?)] {
         let scalars = phonemes.unicodeScalars.map(Character.init)
-        return PhonemeChunker.chunkRanges(scalars, maxLength: KokoroAneConstants.maxPhonemeLength).map {
-            KokoroAnePauses.piece(of: scalars, $0, sources: sources)
+        let ranges: [Range<Int>]
+        switch version {
+        case .v3:
+            ranges = KokoroAneSentenceChunker.chunkRanges(scalars, policy: policy, maxLength: packCap)
+        case .legacy:
+            ranges = PhonemeChunker.chunkRanges(scalars, maxLength: KokoroAneConstants.maxPhonemeLength)
         }
+        return ranges.map { KokoroAnePauses.piece(of: scalars, $0, sources: sources) }
+    }
+
+    /// Phonemes v3 packs a pass to at `speed`: the count whose predicted frames fit the largest decoder
+    /// bucket this device serves (``KokoroAneSentenceChunker/packCap(frames:speed:)``), never above the
+    /// largest static Albert bucket less BOS/EOS. The frame estimate is calibrated on the English assets
+    /// (English, Spanish, French); Japanese and Mandarin, and a route without decoder buckets, keep
+    /// ``KokoroAneSentenceChunker/v3MaxPhonemes``. The legacy runtime does not pack.
+    func packCap(speed: Float) async throws -> Int {
+        guard store.version == .v3 else { return KokoroAneSentenceChunker.v3MaxPhonemes }
+        try await store.loadIfNeeded()
+        guard KokoroAneV3Assets.assetVariant(variant) == .english, let frames = await store.v3LargestDecoderBucket
+        else { return KokoroAneSentenceChunker.v3MaxPhonemes }
+        let albert = await store.v3MaxStaticTokens - 2
+        return max(1, min(KokoroAneSentenceChunker.packCap(frames: frames, speed: speed), albert))
     }
 
     /// Resolve the exact phoneme string ``synthesize(text:voice:speed:)``
@@ -477,6 +666,22 @@ public actor KokoroAneManager {
 
     // MARK: - Private
 
+    /// The chain's inputs for one pass: token ids, the voice row and the punctuation pauses.
+    private func chainInputs(
+        phonemes: String, voice: String?, punctuationSources: [Int: Character]?
+    ) async throws -> (inputIds: [Int32], styleS: [Float], styleTimbre: [Float], pauses: [KokoroAnePauses.Span]) {
+        try await store.loadIfNeeded()
+        let vocab = try await store.vocabulary()
+        let pack = try await store.voicePack(voice ?? defaultVoice)
+        let inputIds = try vocab.encode(phonemes)
+        // Voice pack indexing matches `convert.py:get_ref_data` — row is the
+        // raw phoneme-string length in scalars (BOS/EOS not counted).
+        let (styleS, styleTimbre) = pack.slice(for: KokoroAneVocab.phonemeLength(phonemes))
+        let pauses = KokoroAnePauses.spans(
+            phonemes: phonemes, vocab: vocab, sources: punctuationSources, pauses: punctuationPauses)
+        return (inputIds, styleS, styleTimbre, pauses)
+    }
+
     private func runChain(
         phonemes: String,
         normalizedText: String?,
@@ -484,18 +689,8 @@ public actor KokoroAneManager {
         speed: Float,
         punctuationSources: [Int: Character]? = nil
     ) async throws -> KokoroAneSynthesisResult {
-        try await store.loadIfNeeded()
-        let vocab = try await store.vocabulary()
-        let voiceName = voice ?? defaultVoice
-        let pack = try await store.voicePack(voiceName)
-
-        let inputIds = try vocab.encode(phonemes)
-        // Voice pack indexing matches `convert.py:get_ref_data` — row is the
-        // raw phoneme-string length in scalars (BOS/EOS not counted).
-        let phonemeCount = KokoroAneVocab.phonemeLength(phonemes)
-        let (styleS, styleTimbre) = pack.slice(for: phonemeCount)
-        let pauses = KokoroAnePauses.spans(
-            phonemes: phonemes, vocab: vocab, sources: punctuationSources, pauses: punctuationPauses)
+        let (inputIds, styleS, styleTimbre, pauses) = try await chainInputs(
+            phonemes: phonemes, voice: voice, punctuationSources: punctuationSources)
 
         var result: KokoroAneSynthesisResult
         do {

@@ -15,10 +15,13 @@ public struct KokoroAneStageTimings: Sendable, Equatable {
     public var nativeSource: Double = 0
     /// ANE-v3 masked decoder time; zero on the original vocoder path.
     public var decoder: Double = 0
-    /// ANE-v3 fused generator/iSTFT time; zero on the original vocoder path.
+    /// ANE-v3 generator time: the fused GPU SourceGenerator, or the folded ANE generator with its
+    /// input folding and host iSTFT tail; zero on the original vocoder path.
     public var generator: Double = 0
 
-    /// Sum of all stages, in milliseconds.
+    /// Sum of all stages, in milliseconds. On v3 the native source runs beside the decoder and, in a
+    /// chunked text request, one chunk's front stages beside the previous chunk's decode; each stage
+    /// counts its own time, so the sum can exceed the wall time.
     public var totalMs: Double {
         albert + postAlbert + alignment + prosody + noise + vocoder + tail + nativeSource + decoder + generator
     }
@@ -84,7 +87,8 @@ public struct KokoroAneSynthesisResult: Sendable {
     /// Per-stage timings.
     public let timings: KokoroAneStageTimings
 
-    /// True when every synthesized chunk used the ANE-v3 fast vocoder.
+    /// True when every synthesized chunk used the ANE-v3 fast vocoder: the masked decoder with the
+    /// GPU SourceGenerator, or, on a Metal-free routing, with the folded ANE generator.
     public let usedFastVocoder: Bool
 
     /// Convenience: audio duration in seconds.
@@ -114,6 +118,48 @@ public struct KokoroAneSynthesisResult: Sendable {
         self.phonemes = phonemes
         self.timings = timings
         self.usedFastVocoder = usedFastVocoder
+    }
+
+    /// This result less its leading silent acoustic frames (frame RMS below
+    /// `threshold`, -60 dBFS by default), at most the BOS token's frames.
+    ///
+    /// Every pass starts with Kokoro's utterance-initial silence: 12–13 of the
+    /// 13–16 BOS frames (about 300 ms) hold nothing above -60 dBFS, and the first
+    /// word starts inside the last one to three. A single pass has no such gap
+    /// between sentences, so when v3 renders a text one sentence per pass the
+    /// joins carried 790 ms of pause against the single pass's 360–485 ms. Dropping
+    /// the silence brings them to 455–495 ms. The frames come off the BOS duration, so
+    /// `samples`, `acousticFrames` and `predictedDurations` stay consistent. The
+    /// CPU-route iSTFT sometimes writes a faint burst (-48 dBFS) into its first
+    /// hop, so a first frame below `burstCeiling` (-40 dBFS) is dropped whenever
+    /// the second is silent; a first frame at or above it is speech and is kept,
+    /// whatever follows.
+    func droppingLeadingSilence(threshold: Float = 1e-3, burstCeiling: Float = 1e-2) -> KokoroAneSynthesisResult {
+        guard acousticFrames > 0, samples.count % acousticFrames == 0, let bos = predictedDurations.first else {
+            return self
+        }
+        let samplesPerFrame = samples.count / acousticFrames
+        let cap = min(Int(bos), acousticFrames)
+        func level(_ frame: Int) -> Float {
+            let start = frame * samplesPerFrame
+            let energy = samples[start..<(start + samplesPerFrame)].reduce(Float(0)) { $0 + $1 * $1 }
+            return (energy / Float(samplesPerFrame)).squareRoot()
+        }
+        func silent(_ frame: Int) -> Bool { level(frame) < threshold }
+        var dropped = 0
+        while dropped < cap,
+            dropped == 0 && cap > 1 ? silent(0) || (level(0) < burstCeiling && silent(1)) : silent(dropped)
+        {
+            dropped += 1
+        }
+        guard dropped > 0 else { return self }
+        var durations = predictedDurations
+        durations[0] -= Int32(dropped)
+        return KokoroAneSynthesisResult(
+            samples: Array(samples[(dropped * samplesPerFrame)...]), sampleRate: sampleRate,
+            encoderTokens: encoderTokens, acousticFrames: acousticFrames - dropped, timings: timings,
+            inputIds: inputIds, predictedDurations: durations, normalizedText: normalizedText, phonemes: phonemes,
+            usedFastVocoder: usedFastVocoder)
     }
 
     /// Join per-chunk results in order: samples, ids and durations are

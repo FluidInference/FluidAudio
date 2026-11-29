@@ -18,6 +18,131 @@ final class KokoroAneV3Tests: XCTestCase {
         XCTAssertEqual(KokoroAneModelStore(version: .v3).version, .v3)
     }
 
+    /// HF `8707eee7` adds the 100/140/180/240 decoder and fold pairs to `7b391e2d` (which added the 128-token
+    /// Albert, the 160-frame decoder and the 120/160/200 fold packages to `6c0750dd`) in the English manifest
+    /// alone; the Japanese and Mandarin manifests are the `6c0750dd` files.
+    func testPinnedReleaseExtendsTheEarlierOnes() {
+        XCTAssertEqual(KokoroAneV3Assets.revision, "8707eee7982d47e7d8010b20af482dff78ef3ca4")
+        XCTAssertEqual(
+            KokoroAneV3Assets.earlierRevisions,
+            ["7b391e2db8bb430c1932089b62d6ac4ef4f2ae89", "6c0750dd02ef9d981fb82f147d784a3f171755ee"])
+        XCTAssertEqual(
+            KokoroAneV3Assets.manifestHash(.english), "8c832ff9daa04c638ec32e39a3edf795612a63e13ff102181e69a918a2551367"
+        )
+        for shared in [KokoroAneVariant.spanish, .french] {
+            XCTAssertEqual(KokoroAneV3Assets.manifestHash(shared), KokoroAneV3Assets.manifestHash(.english))
+        }
+        XCTAssertEqual(
+            KokoroAneV3Assets.manifestHash(.japanese),
+            "588ef27b57d604b66f4b45a13f1ec2d03f42dbf2df64bae09574c586bf3a58db")
+        XCTAssertEqual(
+            KokoroAneV3Assets.manifestHash(.mandarin),
+            "b27d67089f99d4de1d965d349a619c04d08acf1a16e917223864ae479c0f9702")
+        let english = KokoroAneV3Assets.requiredPackages(language: "en")
+        let shared = KokoroAneV3Assets.requiredPackages(language: "ja")
+        XCTAssertEqual(KokoroAneV3Assets.requiredPackages(language: "zh"), shared)
+        XCTAssertEqual(shared.count, 5)
+        XCTAssertEqual(KokoroAneV3Assets.bucketPairs, [100, 120, 140, 160, 180, 200, 240])
+        XCTAssertEqual(
+            Set(english).subtracting(shared),
+            Set(
+                ["fast/KokoroAlbert_128"] + [100, 140, 160, 180, 240].map { "decoder/KokoroDecoderPre_\($0)" }
+                    + KokoroAneV3Assets.foldPackages))
+        XCTAssertEqual(english.count, Set(english).count, "no package is required twice")
+        XCTAssertEqual(
+            KokoroAneV3Assets.foldPackages.map { Int($0.dropFirst("fold/KokoroGeneratorFold_".count)) },
+            KokoroAneV3Assets.bucketPairs)
+        // Every pinned pair has both halves required, and the English manifest does pin them.
+        for bucket in KokoroAneV3Assets.bucketPairs {
+            XCTAssertTrue(english.contains("decoder/KokoroDecoderPre_\(bucket)"), "\(bucket)")
+            XCTAssertTrue(english.contains("fold/KokoroGeneratorFold_\(bucket)"), "\(bucket)")
+        }
+    }
+
+    /// A cache from the earlier release is renamed to the new revision once, every language at a time,
+    /// instead of being fetched again; never over an existing new root, and nothing else is touched.
+    func testAdoptsTheEarlierReleaseCacheByRename() throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(
+            "kokoro-v3-adopt-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let releases = try KokoroAneV3Assets.releasesDirectory(directory: directory)
+        XCTAssertEqual(releases.path, directory.appendingPathComponent("kokoro-82m-coreml/ANE-v3").path)
+        let earlier = releases.appendingPathComponent(KokoroAneV3Assets.earlierRevisions[0], isDirectory: true)
+        let current = releases.appendingPathComponent(KokoroAneV3Assets.revision, isDirectory: true)
+        func write(_ text: String, to url: URL) throws {
+            try FileManager.default.createDirectory(
+                at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
+            try Data(text.utf8).write(to: url)
+        }
+        func exists(_ url: URL) -> Bool { FileManager.default.fileExists(atPath: url.path) }
+        // Nothing on disk: nothing to adopt, nothing created.
+        XCTAssertNil(try KokoroAneV3Assets.adoptEarlierRelease(directory: directory))
+        XCTAssertFalse(exists(releases))
+        // The earlier root moves whole, with every language in it.
+        try write("en manifest", to: earlier.appendingPathComponent("en/manifest.json"))
+        try write("ja albert", to: earlier.appendingPathComponent("ja/fast/KokoroAlbert_32.mlmodelc/coremldata.bin"))
+        XCTAssertEqual(
+            try KokoroAneV3Assets.adoptEarlierRelease(directory: directory), KokoroAneV3Assets.earlierRevisions[0])
+        XCTAssertFalse(exists(earlier))
+        XCTAssertEqual(
+            try Data(contentsOf: current.appendingPathComponent("en/manifest.json")), Data("en manifest".utf8))
+        XCTAssertTrue(
+            KokoroAneV3Assets.isCompiledBundle(at: current.appendingPathComponent("ja/fast/KokoroAlbert_32.mlmodelc")))
+        XCTAssertEqual(
+            try KokoroAneV3Assets.cacheDirectory(variant: .english, directory: directory).path,
+            current.appendingPathComponent("en").path)
+        // Idempotent, and an earlier root that reappears next to the new one is left alone.
+        XCTAssertNil(try KokoroAneV3Assets.adoptEarlierRelease(directory: directory))
+        try write("zh", to: earlier.appendingPathComponent("zh/manifest.json"))
+        XCTAssertNil(try KokoroAneV3Assets.adoptEarlierRelease(directory: directory))
+        XCTAssertTrue(exists(earlier.appendingPathComponent("zh/manifest.json")))
+        XCTAssertFalse(exists(current.appendingPathComponent("zh")))
+        // A plain file where the earlier root would be is not a cache.
+        try FileManager.default.removeItem(at: current)
+        try FileManager.default.removeItem(at: earlier)
+        try write("stray", to: earlier)
+        XCTAssertNil(try KokoroAneV3Assets.adoptEarlierRelease(directory: directory))
+        XCTAssertFalse(exists(current))
+    }
+
+    /// A cache two releases old (`6c0750dd`, before the first fold packages) moves straight to the pinned
+    /// root, and when more than one earlier root is on disk the newest one is adopted and the rest left alone.
+    func testAdoptsTheNewestEarlierReleaseAcrossTheChain() throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(
+            "kokoro-v3-adopt-chain-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let releases = try KokoroAneV3Assets.releasesDirectory(directory: directory)
+        let current = releases.appendingPathComponent(KokoroAneV3Assets.revision, isDirectory: true)
+        let earlier = KokoroAneV3Assets.earlierRevisions.map { releases.appendingPathComponent($0, isDirectory: true) }
+        XCTAssertEqual(earlier.count, 2)
+        func write(_ text: String, to url: URL) throws {
+            try FileManager.default.createDirectory(
+                at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
+            try Data(text.utf8).write(to: url)
+        }
+        func exists(_ url: URL) -> Bool { FileManager.default.fileExists(atPath: url.path) }
+        // Oldest release alone: renamed directly to the pinned revision, skipping the one in between.
+        try write(
+            "oldest", to: earlier[1].appendingPathComponent("en/fold/KokoroGeneratorFold_120.mlmodelc/coremldata.bin"))
+        XCTAssertEqual(
+            try KokoroAneV3Assets.adoptEarlierRelease(directory: directory), KokoroAneV3Assets.earlierRevisions[1])
+        XCTAssertFalse(exists(earlier[1]))
+        XCTAssertFalse(exists(earlier[0]))
+        XCTAssertTrue(
+            KokoroAneV3Assets.isCompiledBundle(
+                at: current.appendingPathComponent("en/fold/KokoroGeneratorFold_120.mlmodelc")))
+        // Both earlier releases on disk: the newest wins, the oldest is left where it is.
+        try FileManager.default.removeItem(at: current)
+        try write("newer", to: earlier[0].appendingPathComponent("en/manifest.json"))
+        try write("oldest", to: earlier[1].appendingPathComponent("en/manifest.json"))
+        XCTAssertEqual(
+            try KokoroAneV3Assets.adoptEarlierRelease(directory: directory), KokoroAneV3Assets.earlierRevisions[0])
+        XCTAssertEqual(try Data(contentsOf: current.appendingPathComponent("en/manifest.json")), Data("newer".utf8))
+        XCTAssertFalse(exists(earlier[0]))
+        XCTAssertEqual(try Data(contentsOf: earlier[1].appendingPathComponent("en/manifest.json")), Data("oldest".utf8))
+        XCTAssertNil(try KokoroAneV3Assets.adoptEarlierRelease(directory: directory))
+    }
+
     func testRejectsUnsafeManifestPathsAndWrongLanguageVoices() throws {
         for path in ["../weights", "/tmp/file", "fast/../../file", "fast//file", "a%2fb", "a?query", "a\\b"] {
             XCTAssertThrowsError(try KokoroAneV3Assets.validatePath(path))
@@ -82,6 +207,7 @@ final class KokoroAneV3Tests: XCTestCase {
 
     // #1103: a Metal-free routing (the OS 27 default) skips the fast vocoder,
     // whose SourceGenerator only pays off on the GPU, and never fetches its assets.
+    // The fold packages belong to the Metal-free route alone: the GPU route never fetches them.
     func testMetalFreeRoutingSkipsFastVocoderAndItsAssets() {
         XCTAssertTrue(KokoroAneV3Pipeline.usesFastVocoder(.aneTailGpu))
         XCTAssertFalse(KokoroAneV3Pipeline.usesFastVocoder(.aneTailCpu))
@@ -90,9 +216,20 @@ final class KokoroAneV3Tests: XCTestCase {
             "fast/KokoroSourceGenerator.mlpackage/Manifest.json", "fast/native-source.json",
         ] {
             XCTAssertTrue(KokoroAneV3Assets.isFastVocoderFile(path), path)
+            XCTAssertFalse(KokoroAneV3Assets.isFoldedGeneratorFile(path), path)
         }
-        for path in ["fast/KokoroAlbert_32.mlpackage/Manifest.json", "vocab.json", "af_heart.bin"] {
+        for path in [
+            "fast/KokoroAlbert_32.mlpackage/Manifest.json", "vocab.json", "af_heart.bin",
+            "fold/KokoroGeneratorFold_120.mlpackage/Manifest.json",
+        ] {
             XCTAssertFalse(KokoroAneV3Assets.isFastVocoderFile(path), path)
+        }
+        for path in [
+            "fold/KokoroGeneratorFold_120.mlpackage/Manifest.json",
+            "fold/KokoroGeneratorFold_160.mlpackage/Data/com.apple.CoreML/weights/weight.bin",
+        ] {
+            XCTAssertTrue(KokoroAneV3Assets.isFoldedGeneratorFile(path), path)
+            XCTAssertFalse(KokoroAneV3Assets.isDecoderFile(path), path)
         }
     }
 
@@ -206,10 +343,10 @@ final class KokoroAneV3Tests: XCTestCase {
         let hello = "həlˈoʊ wˈɜːld"
         let fox = "ðə kwɪk bɹaʊn fɑːks dʒʌmps oʊvɚ ðə leɪzi dɑːɡ."
         var parts: [KokoroAneSynthesisResult] = []
-        // Uses the SDK's downloader, source-package compilation, vocab and voice indexing.
-        for (phonemes, speed, fast) in [
-            (hello, Float(1), true), (fox, 1, true), (fox, 0.7, true), (fox + " " + fox, 1, false),
-        ] {
+        // Uses the SDK's downloader, source-package compilation, vocab and voice indexing. Three foxes
+        // (~140 phonemes, ~345 frames) are above every decoder bucket on disk, the pinned 240 included.
+        let foxes = [fox, fox, fox].joined(separator: " ")
+        for (phonemes, speed, fast) in [(hello, Float(1), true), (fox, 1, true), (fox, 0.7, true), (foxes, 1, false)] {
             let result = try await english.synthesizeFromPhonemesDetailed(phonemes, speed: speed)
             try check(result, fast: fast)
             parts.append(result)
@@ -278,10 +415,11 @@ final class KokoroAneV3Tests: XCTestCase {
         let japanese = KokoroAneManager(
             variant: .japanese, directory: directory, computeUnits: Self.routing, version: .v3)
         let ja = "koɲɲiʨiβa, sekai."
-        try check(try await japanese.synthesizeFromPhonemesDetailed(ja), fast: true)
-        try check(try await japanese.synthesizeFromPhonemesDetailed(ja, voice: "jm_kumo"), fast: true)
+        try check(try await japanese.synthesizeFromPhonemesDetailed(ja), fast: true, variant: .japanese)
+        try check(
+            try await japanese.synthesizeFromPhonemesDetailed(ja, voice: "jm_kumo"), fast: true, variant: .japanese)
         let japaneseText = try await japanese.synthesizeDetailed(text: "こんにちは、世界。")
-        try check(japaneseText, fast: true)
+        try check(japaneseText, fast: true, variant: .japanese)
         XCTAssertFalse(japaneseText.phonemes.isEmpty)
         XCTAssertEqual(japaneseText.normalizedText, "こんにちは、世界。")
         await japanese.cleanup()
@@ -289,18 +427,19 @@ final class KokoroAneV3Tests: XCTestCase {
         let mandarin = KokoroAneManager(
             variant: .mandarin, directory: directory, computeUnits: Self.routing, version: .v3)
         let zh = "ㄋㄧ2ㄏㄠ3/ㄕ十4ㄐㄝ4."
-        try check(try await mandarin.synthesizeFromPhonemesDetailed(zh), fast: true)
-        try check(try await mandarin.synthesizeFromPhonemesDetailed(zh, voice: "zm_010"), fast: true)
+        try check(try await mandarin.synthesizeFromPhonemesDetailed(zh), fast: true, variant: .mandarin)
+        try check(
+            try await mandarin.synthesizeFromPhonemesDetailed(zh, voice: "zm_010"), fast: true, variant: .mandarin)
         // Exercise the published Mandarin Noise_v2 compiled fallback too.
         try check(
             try await mandarin.synthesizeFromPhonemesDetailed(
                 Array(repeating: zh, count: 4).joined(separator: " "), speed: 0.7),
-            fast: false)
-        try check(try await mandarin.synthesizeDetailed(text: "你好世界。"), fast: true)
+            fast: false, variant: .mandarin)
+        try check(try await mandarin.synthesizeDetailed(text: "你好世界。"), fast: true, variant: .mandarin)
         // A punctuation pause rewrites the 、 cluster (`,` + ` `) and silences it.
         await mandarin.setPunctuationPauses(["、": .milliseconds(400)])
         let paused = try await mandarin.synthesizeDetailed(text: "你好、世界。")
-        try check(paused, fast: true)
+        try check(paused, fast: true, variant: .mandarin)
         let comma = try XCTUnwrap(paused.inputIds.firstIndex(of: 3))
         XCTAssertEqual(paused.predictedDurations[comma] + paused.predictedDurations[comma + 1], 16)
         let start = (Int(paused.predictedDurations[..<comma].reduce(0, +)) + 1) * 600
@@ -315,9 +454,9 @@ final class KokoroAneV3Tests: XCTestCase {
             let manager = KokoroAneManager(
                 variant: variant, directory: directory, computeUnits: Self.routing, version: .v3)
             let result = try await manager.synthesizeDetailed(text: text)
-            try check(result, fast: true)
+            try check(result, fast: true, variant: variant)
             XCTAssertFalse(result.phonemes.isEmpty)
-            try check(try await manager.synthesizeDetailed(text: text, voice: voice), fast: true)
+            try check(try await manager.synthesizeDetailed(text: text, voice: voice), fast: true, variant: variant)
             await manager.cleanup()
         }
     }
@@ -333,7 +472,9 @@ final class KokoroAneV3Tests: XCTestCase {
             "Needs the GPU route, which aborts on some macOS 27.0.1 Macs (#1103)")
         let directory = ProcessInfo.processInfo.environment["KOKORO_V3_TEST_CACHE"].map { URL(fileURLWithPath: $0) }
         let fast = KokoroAneManager(directory: directory, computeUnits: .aneTailGpu, version: .v3)
-        let base = KokoroAneManager(directory: directory, computeUnits: .aneTailCpu, version: .v3)
+        // The base chain, not the folded ANE generator the Metal-free route runs when its packages are present.
+        let base = KokoroAneManager(
+            directory: directory, computeUnits: .aneTailCpu, version: .v3, foldedGenerator: false)
         let text = "The river was quiet that morning, and nobody spoke until the boats came in."
         let fastResult = try await fast.synthesizeDetailed(text: text)
         let baseResult = try await base.synthesizeDetailed(text: text)
@@ -367,10 +508,25 @@ final class KokoroAneV3Tests: XCTestCase {
         return units
     }
 
+    /// The Metal-free route runs the folded ANE generator on the English assets (the pinned packages
+    /// under `<v3 root>/fold`, or `FLUIDAUDIO_KOKORO_FOLD_DIR`), else the base chain.
+    private static func foldedGeneratorAvailable(_ variant: KokoroAneVariant) -> Bool {
+        let directory = ProcessInfo.processInfo.environment["KOKORO_V3_TEST_CACHE"].map { URL(fileURLWithPath: $0) }
+        guard let root = try? KokoroAneV3Assets.cacheDirectory(variant: variant, directory: directory) else {
+            return false
+        }
+        return KokoroAneV3Pipeline.usesFoldedGenerator(
+            routing, foldDirectory: KokoroAneV3FoldedGenerator.directory(v3Root: root, variant: variant))
+    }
+
     /// `fast`: the request fits a decoder bucket. The fast vocoder runs only
-    /// when the routing also allows it.
-    private func check(_ result: KokoroAneSynthesisResult, fast: Bool) throws {
-        let fast = fast && KokoroAneV3Pipeline.usesFastVocoder(Self.routing)
+    /// when the routing also allows it: the GPU SourceGenerator, or the folded
+    /// ANE generator on a Metal-free routing with its packages present.
+    private func check(
+        _ result: KokoroAneSynthesisResult, fast: Bool, variant: KokoroAneVariant = .english
+    ) throws {
+        let fast =
+            fast && (KokoroAneV3Pipeline.usesFastVocoder(Self.routing) || Self.foldedGeneratorAvailable(variant))
         XCTAssertEqual(result.inputIds.count, result.encoderTokens)
         XCTAssertEqual(result.predictedDurations.count, result.inputIds.count)
         XCTAssertEqual(result.predictedDurations.reduce(0) { $0 + Int($1) }, result.acousticFrames)

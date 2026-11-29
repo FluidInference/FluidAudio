@@ -89,7 +89,7 @@ final class KokoroAnePausesTests: XCTestCase {
         // 120 × "ㄋㄧ2, " is 600 scalars: two chunks, each comma still sourced.
         let phonemes = String(repeating: "ㄋㄧ2, ", count: 120)
         let sources = Dictionary(uniqueKeysWithValues: (0..<120).map { ($0 * 5 + 3, Character("、")) })
-        let chunks = KokoroAneManager.chunks(of: phonemes, sources: sources)
+        let chunks = KokoroAneManager.chunks(of: phonemes, sources: sources, version: .legacy)
         XCTAssertEqual(chunks.count, 2)
         var total = 0
         for chunk in chunks {
@@ -103,7 +103,7 @@ final class KokoroAnePausesTests: XCTestCase {
             total += chunkSources.count
         }
         XCTAssertEqual(total, 120)
-        XCTAssertNil(KokoroAneManager.chunks(of: phonemes, sources: nil).first?.sources)
+        XCTAssertNil(KokoroAneManager.chunks(of: phonemes, sources: nil, version: .legacy).first?.sources)
     }
 
     // MARK: - Durations

@@ -5,13 +5,23 @@ import Foundation
 /// Pinned source-package downloads, compiled locally by the v3 runtime.
 /// Kept separate from legacy caches so different checkpoints cannot be mixed.
 enum KokoroAneV3Assets {
-    static let revision = "6c0750dd02ef9d981fb82f147d784a3f171755ee"
+    /// The pinned `ANE-v3` release. `8707eee7` adds the 100/140/180/240 decoder and fold pairs to `7b391e2d`
+    /// (which added the 128-token Albert, the 160-frame decoder and the first `fold/` packages to `6c0750dd`)
+    /// in the English manifest alone; the Japanese and Mandarin manifests are still the `6c0750dd` files, so
+    /// an existing cache is adopted by ``adoptEarlierRelease(directory:)``.
+    static let revision = "8707eee7982d47e7d8010b20af482dff78ef3ca4"
+    /// Releases this one only extends (no file changed or removed), newest first: their cache root is
+    /// renamed to ``revision`` once instead of being fetched again (200-800 MB per language).
+    static let earlierRevisions = [
+        "7b391e2db8bb430c1932089b62d6ac4ef4f2ae89", "6c0750dd02ef9d981fb82f147d784a3f171755ee",
+    ]
     static let baseRevision = "006395f65025af251858b1ab0a7178a6a1e73f9f"
     /// The fp32 `KokoroVocoder_v2` (#1135) was published after ``baseRevision`` was pinned, so it is
     /// fetched from its own immutable revision (the commit that added it to `ANE`, `ANE-ja` and
     /// `ANE-zh`) into the same `base/` folder; see ``vocoderFloat32Prefix(_:)``.
     static let vocoderFloat32Revision = "89102029b6d998c48a76a613805905a9704f1055"
     static let repository = "FluidInference/kokoro-82m-coreml"
+    private static let logger = AppLogger(category: "KokoroAneV3Assets")
 
     struct File: Codable, Sendable {
         let path: String
@@ -77,9 +87,50 @@ enum KokoroAneV3Assets {
         variant == .english ? "ANE-v3" : "ANE-v3/\(language(variant))"
     }
 
-    static func cacheDirectory(variant: KokoroAneVariant, directory: URL?) throws -> URL {
+    /// `<Models>/kokoro-82m-coreml/ANE-v3`, one folder per pinned release under it.
+    static func releasesDirectory(directory: URL?) throws -> URL {
         let root = try directory ?? TtsCacheDirectory.ensure().appendingPathComponent("Models")
-        return root.appendingPathComponent("kokoro-82m-coreml/ANE-v3/\(revision)/\(language(assetVariant(variant)))")
+        return root.appendingPathComponent("kokoro-82m-coreml/ANE-v3", isDirectory: true)
+    }
+
+    static func cacheDirectory(variant: KokoroAneVariant, directory: URL?) throws -> URL {
+        try releasesDirectory(directory: directory)
+            .appendingPathComponent("\(revision)/\(language(assetVariant(variant)))")
+    }
+
+    /// One-time migration from an ``earlierRevisions`` cache: when `ANE-v3/<revision>/` does not exist
+    /// yet and `ANE-v3/<earlier>/` does, the earlier root is renamed, every language in it at once; the
+    /// newest earlier root found is taken, so a cache two releases old moves straight to ``revision``.
+    /// Correct because the current release only adds files to the earlier one: the base stages and
+    /// voices come from ``baseRevision`` either way, ``ensure(variant:directory:fastVocoder:foldedGenerator:fp32Vocoder:)``
+    /// re-fetches the manifest and verifies every file it keeps against the new hashes (a compiled bundle
+    /// stands for its source, #1043). A rename that fails leaves the cache to be filled from scratch.
+    /// Returns the adopted revision, `nil` when nothing was renamed.
+    @discardableResult
+    static func adoptEarlierRelease(directory: URL?) throws -> String? {
+        let releases = try releasesDirectory(directory: directory)
+        let current = releases.appendingPathComponent(revision, isDirectory: true)
+        guard !FileManager.default.fileExists(atPath: current.path) else { return nil }
+        for earlier in earlierRevisions {
+            let source = releases.appendingPathComponent(earlier, isDirectory: true)
+            var isDirectory: ObjCBool = false
+            guard FileManager.default.fileExists(atPath: source.path, isDirectory: &isDirectory), isDirectory.boolValue
+            else { continue }
+            do {
+                try FileManager.default.moveItem(at: source, to: current)
+            } catch {
+                // A concurrent load may have renamed it first; anything else means a fresh download.
+                guard !FileManager.default.fileExists(atPath: current.path) else { return nil }
+                logger.warning(
+                    "Could not adopt the ANE-v3 \(earlier.prefix(8)) cache for release \(revision.prefix(8)) "
+                        + "(\(error.localizedDescription)); fetching it afresh")
+                return nil
+            }
+            logger.info(
+                "Adopted the ANE-v3 \(earlier.prefix(8)) cache for release \(revision.prefix(8)): \(current.path)")
+            return earlier
+        }
+        return nil
     }
 
     static func validatePath(_ path: String) throws {
@@ -166,47 +217,107 @@ enum KokoroAneV3Assets {
 
     /// Assets only the fast vocoder uses: the masked decoder buckets, the
     /// SourceGenerator package and its native-source parameters. A Metal-free
-    /// routing never loads them (#1103), so it neither fetches nor re-hashes them.
+    /// routing without the folded generator never loads them (#1103), so it
+    /// neither fetches nor re-hashes them.
     static func isFastVocoderFile(_ path: String) -> Bool {
-        path.hasPrefix("decoder/") || path.hasPrefix("fast/KokoroSourceGenerator.mlpackage/")
-            || path == "fast/native-source.json"
+        isDecoderFile(path) || isSourceGeneratorFile(path)
     }
 
-    static func selectedFiles(_ manifest: Manifest, fastVocoder: Bool) throws -> [File] {
-        guard manifest.schemaVersion == 1 else { throw KokoroAneError.downloadFailed("Unsupported v3 manifest") }
-        for file in manifest.files { try validatePath(file.path) }
-        let selected = manifest.files.filter {
-            ($0.path.hasPrefix("fast/") || $0.path.hasPrefix("decoder/")) && $0.path.contains(".mlpackage/")
-                || $0.path == "fast/native-source.json" || $0.path == "vocab.json"
-                || (!$0.path.contains("/") && $0.path.hasSuffix(".bin"))
-        }
-        let packages = [
+    /// The masked decoder buckets and the native-source parameters, which the
+    /// fast vocoder (GPU route) and the folded ANE generator (Metal-free route) share.
+    static func isDecoderFile(_ path: String) -> Bool {
+        path.hasPrefix("decoder/") || path == "fast/native-source.json"
+    }
+
+    /// The SourceGenerator package: the fast vocoder's dynamic-shape GPU generator,
+    /// which the folded generator replaces on a Metal-free routing.
+    static func isSourceGeneratorFile(_ path: String) -> Bool {
+        path.hasPrefix("fast/KokoroSourceGenerator.mlpackage/")
+    }
+
+    /// The fold packages (`fold/KokoroGeneratorFold_<bucket>`), the Metal-free route's all-ANE
+    /// generator. The GPU route, whose SourceGenerator replaces them, neither fetches nor re-hashes them.
+    static func isFoldedGeneratorFile(_ path: String) -> Bool {
+        path.hasPrefix("fold/")
+    }
+
+    /// Decoder buckets (acoustic frames) whose `decoder/KokoroDecoderPre_<bucket>` and
+    /// `fold/KokoroGeneratorFold_<bucket>` pairs the English manifest pins at ``revision``: every 20 frames
+    /// (0.5 s) from 100 to 200, then 240 (6 s). `KokoroAneV3Pipeline` discovers every pair in the cache
+    /// and loads each on first use, and the text API packs sentences up to the largest one. Exported by
+    /// model-lab `models/kokoro-ane-fold` with the published 120/160/200 recipe (fold latency 0.26 ms per
+    /// frame, no fixed cost, M5 Pro).
+    static let bucketPairs = [100, 120, 140, 160, 180, 200, 240]
+
+    /// The fold packages the English manifest pins at ``revision``, one per bucket in ``bucketPairs``.
+    static let foldPackages = bucketPairs.map { "fold/KokoroGeneratorFold_\($0)" }
+
+    /// Source packages a manifest must pin. Every language has the original five; the English manifest
+    /// (shared by Spanish and French) also pins the 128-token Albert (since `7b391e2d`) and the decoder and
+    /// fold packages of every bucket in ``bucketPairs`` (the seven pairs since `8707eee7`). The Japanese
+    /// manifest predates them, and Mandarin runs a different checkpoint (v1.1-zh), which the fold packages
+    /// do not hold. Any other `decoder/` or `fold/` package a manifest lists is fetched too
+    /// (``selectedFiles(_:fastVocoder:foldedGenerator:)``), and any pair on disk is served, so a later
+    /// release can add buckets without a code change here beyond the pin.
+    static func requiredPackages(language: String) -> [String] {
+        let shared = [
             "fast/KokoroAlbert_32", "fast/KokoroAlbert_64", "fast/KokoroSourceGenerator",
             "decoder/KokoroDecoderPre_120", "decoder/KokoroDecoderPre_200",
         ]
-        guard Set(selected.map(\.path)).count == selected.count,
-            selected.contains(where: { $0.path == "fast/native-source.json" }),
-            packages.allSatisfy({ name in selected.contains(where: { $0.path == name + ".mlpackage/Manifest.json" }) })
-        else { throw KokoroAneError.downloadFailed("Incomplete v3 manifest") }
-        return fastVocoder ? selected : selected.filter { !isFastVocoderFile($0.path) }
+        guard language == "en" else { return shared }
+        let decoders = bucketPairs.map { "decoder/KokoroDecoderPre_\($0)" }.filter { !shared.contains($0) }
+        return shared + ["fast/KokoroAlbert_128"] + decoders + foldPackages
     }
 
-    /// `fp32Vocoder` adds the published `KokoroVocoder_v2` compiled bundle, from
-    /// ``vocoderFloat32Revision``, to the base stages (``KokoroAneVocoderPrecision``).
+    /// Manifest files a routing needs, besides `vocab.json` and the bundled voices: `fastVocoder` (GPU
+    /// route) takes the Albert buckets, the decoders and the SourceGenerator, never the fold packages;
+    /// `foldedGenerator` (Metal-free route) takes the Albert buckets, the decoders and the fold packages,
+    /// not the SourceGenerator; the base chain takes the Albert buckets alone.
+    static func selectedFiles(_ manifest: Manifest, fastVocoder: Bool, foldedGenerator: Bool = false) throws -> [File] {
+        guard manifest.schemaVersion == 1 else { throw KokoroAneError.downloadFailed("Unsupported v3 manifest") }
+        for file in manifest.files { try validatePath(file.path) }
+        let selected = manifest.files.filter {
+            ["fast/", "decoder/", "fold/"].contains(where: $0.path.hasPrefix) && $0.path.contains(".mlpackage/")
+                || $0.path == "fast/native-source.json" || $0.path == "vocab.json"
+                || (!$0.path.contains("/") && $0.path.hasSuffix(".bin"))
+        }
+        guard Set(selected.map(\.path)).count == selected.count,
+            selected.contains(where: { $0.path == "fast/native-source.json" }),
+            requiredPackages(language: manifest.language).allSatisfy({ name in
+                selected.contains(where: { $0.path == name + ".mlpackage/Manifest.json" })
+            })
+        else { throw KokoroAneError.downloadFailed("Incomplete v3 manifest") }
+        if fastVocoder { return selected.filter { !isFoldedGeneratorFile($0.path) } }
+        if foldedGenerator { return selected.filter { !isSourceGeneratorFile($0.path) } }
+        return selected.filter { !isFastVocoderFile($0.path) && !isFoldedGeneratorFile($0.path) }
+    }
+
+    /// SHA-256 of the variant's `manifest.json` at ``revision``. Only the English manifest changed in
+    /// `8707eee7` (152 entries, 128 in `7b391e2d`); the Japanese and Mandarin ones are the `6c0750dd` files.
+    static func manifestHash(_ variant: KokoroAneVariant) -> String {
+        switch assetVariant(variant) {
+        case .english, .spanish, .french:
+            return "8c832ff9daa04c638ec32e39a3edf795612a63e13ff102181e69a918a2551367"
+        case .japanese: return "588ef27b57d604b66f4b45a13f1ec2d03f42dbf2df64bae09574c586bf3a58db"
+        case .mandarin: return "b27d67089f99d4de1d965d349a619c04d08acf1a16e917223864ae479c0f9702"
+        }
+    }
+
+    /// Fetches, verifies and keeps the variant's cache (``cacheDirectory(variant:directory:)``) for a
+    /// routing (``selectedFiles(_:fastVocoder:foldedGenerator:)``): `foldedGenerator` adds the decoders
+    /// and the `fold/` packages of the Metal-free route, `fp32Vocoder` the published `KokoroVocoder_v2`
+    /// compiled bundle, from ``vocoderFloat32Revision``, to the base stages (``KokoroAneVocoderPrecision``).
+    /// An ``earlierRevisions`` cache is adopted first (``adoptEarlierRelease(directory:)``).
     static func ensure(
-        variant: KokoroAneVariant, directory: URL?, fastVocoder: Bool, fp32Vocoder: Bool = false
+        variant: KokoroAneVariant, directory: URL?, fastVocoder: Bool, foldedGenerator: Bool = false,
+        fp32Vocoder: Bool = false
     ) async throws -> URL {
         let assets = assetVariant(variant)
+        try adoptEarlierRelease(directory: directory)
         let root = try cacheDirectory(variant: variant, directory: directory)
         try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
         let manifestURL = root.appendingPathComponent("manifest.json")
-        let expectedHash: String
-        switch assets {
-        case .english, .spanish, .french:
-            expectedHash = "445815d58ff6b3df588e154bc2ff72dd3cd1126d48d71d8050f683f1720259b6"
-        case .japanese: expectedHash = "588ef27b57d604b66f4b45a13f1ec2d03f42dbf2df64bae09574c586bf3a58db"
-        case .mandarin: expectedHash = "b27d67089f99d4de1d965d349a619c04d08acf1a16e917223864ae479c0f9702"
-        }
+        let expectedHash = manifestHash(assets)
         var data = (try? Data(contentsOf: manifestURL)) ?? Data()
         if SHA256.hash(data: data).map({ String(format: "%02x", $0) }).joined() != expectedHash {
             data = try await fetch("\(prefix(assets))/manifest.json", revision: revision)
@@ -220,7 +331,7 @@ enum KokoroAneV3Assets {
             manifest.base.directory == (assets == .mandarin ? "ANE-zh" : "ANE"),
             Set(manifest.base.models) == originalBaseModels
         else { throw KokoroAneError.downloadFailed("Unexpected v3 checkpoint dependencies") }
-        for file in try selectedFiles(manifest, fastVocoder: fastVocoder) {
+        for file in try selectedFiles(manifest, fastVocoder: fastVocoder, foldedGenerator: foldedGenerator) {
             try await ensureFile(
                 file.path, root: root,
                 fetch: { try await fetch("\(prefix(assets))/\(file.path)", revision: revision) },
