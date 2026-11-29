@@ -373,11 +373,14 @@ public actor KokoroAneManager {
     /// (samples, ids, durations in order) gives the detailed result's audio. Each
     /// element carries its own `phonemes` and the full `normalizedText`.
     ///
-    /// Synthesis runs ahead of the consumer and buffers finished chunks. Cancelling
-    /// the consuming task, or leaving the `for await` loop, cancels synthesis: no
-    /// further chunk starts, and the chunk in flight is abandoned at its next stage
-    /// boundary without being delivered. Errors end the stream after the chunks
-    /// already delivered. The manager stays usable afterwards.
+    /// Synthesis runs ahead of the consumer and buffers finished chunks. On v3 the
+    /// next chunk's encode (Albert, PostAlbert, alignment, Prosody) runs while the
+    /// current chunk decodes, so each chunk is delivered as soon as its decode
+    /// finishes. Cancelling the consuming task, or leaving the `for await` loop,
+    /// cancels synthesis: no further chunk starts, and the chunk in flight (and the
+    /// encode running ahead of it) is abandoned at its next stage boundary without
+    /// being delivered. Errors end the stream after the chunks already delivered.
+    /// The manager stays usable afterwards.
     public nonisolated func synthesizeStreaming(
         text: String,
         voice: String? = nil,
@@ -400,7 +403,8 @@ public actor KokoroAneManager {
 
     /// Frontend, chunking and one chain pass per chunk, handing each chunk's result
     /// to `deliver` in order. Returns the resolved frontend output. Checks for
-    /// cancellation before every chunk.
+    /// cancellation before every chunk. On v3 the chunks run two at a time
+    /// (``synthesizeV3Chunks(_:normalizedText:voice:speed:deliver:)``).
     private func synthesizeChunks(
         text: String, voice: String?, speed: Float, deliver: (KokoroAneSynthesisResult) -> Void
     ) async throws -> (normalizedText: String?, phonemes: String) {
@@ -415,20 +419,76 @@ public actor KokoroAneManager {
                     punctuationSources: frontend.punctuationSources))
             return (frontend.normalizedText, frontend.phonemes)
         }
-        for (index, chunk) in chunks.enumerated() {
+        if store.version == .v3 {
+            try await synthesizeV3Chunks(
+                chunks, normalizedText: frontend.normalizedText, voice: voice, speed: speed, deliver: deliver)
+            return (frontend.normalizedText, frontend.phonemes)
+        }
+        for chunk in chunks {
             try Task.checkCancellation()
-            var part = try await runChain(
-                phonemes: chunk.phonemes, normalizedText: frontend.normalizedText, voice: voice, speed: speed,
-                punctuationSources: chunk.sources)
-            // Joins are plain concatenation: each chunk ends in the silence Kokoro
-            // predicts for its final mark and starts from silence, with no step at
-            // the seam (measured below the file's median sample-to-sample change).
-            // The next chunk's utterance-initial silence is dropped so the pause
-            // between sentences matches a single pass (see `droppingLeadingSilence`).
-            if index > 0, store.version == .v3 { part = part.droppingLeadingSilence() }
-            deliver(part)
+            deliver(
+                try await runChain(
+                    phonemes: chunk.phonemes, normalizedText: frontend.normalizedText, voice: voice, speed: speed,
+                    punctuationSources: chunk.sources))
         }
         return (frontend.normalizedText, frontend.phonemes)
+    }
+
+    /// A chunk of a v3 text request after stage 1, or one whose durations overran the frame cap,
+    /// which ``runChain(phonemes:normalizedText:voice:speed:punctuationSources:)`` renders in pieces.
+    private enum PreparedV3Chunk: Sendable {
+        case encoded(KokoroAneV3Pipeline.Encoded)
+        case exceedsFrameCap
+    }
+
+    /// v3: the chunks with two in flight (``KokoroAneChunkPipeline``): chunk k+1's encode (vocab,
+    /// voice row, Albert, PostAlbert, alignment, Prosody) runs while chunk k decodes, and each chunk
+    /// is delivered in order as soon as its decode finishes.
+    ///
+    /// Joins are plain concatenation: each chunk ends in the silence Kokoro
+    /// predicts for its final mark and starts from silence, with no step at
+    /// the seam (measured below the file's median sample-to-sample change).
+    /// The next chunk's utterance-initial silence is dropped so the pause
+    /// between sentences matches a single pass (see `droppingLeadingSilence`).
+    private func synthesizeV3Chunks(
+        _ chunks: [(phonemes: String, sources: [Int: Character]?)], normalizedText: String?, voice: String?,
+        speed: Float, deliver: (KokoroAneSynthesisResult) -> Void
+    ) async throws {
+        try await KokoroAneChunkPipeline.run(
+            chunks,
+            encode: { chunk in try await self.encodeV3Chunk(chunk, voice: voice, speed: speed) },
+            decode: { index, chunk, prepared in
+                var part: KokoroAneSynthesisResult
+                switch prepared {
+                case .encoded(let encoded):
+                    part = try await store.decodeV3(encoded)
+                    part.normalizedText = normalizedText
+                    part.phonemes = chunk.phonemes
+                case .exceedsFrameCap:
+                    part = try await runChain(
+                        phonemes: chunk.phonemes, normalizedText: normalizedText, voice: voice, speed: speed,
+                        punctuationSources: chunk.sources)
+                }
+                return index > 0 ? part.droppingLeadingSilence() : part
+            },
+            deliver: { _, part in deliver(part) })
+    }
+
+    /// Stage 1 of one v3 chunk. A chunk whose durations overrun the frame cap is left to
+    /// `runChain`, which splits it at a pause.
+    private func encodeV3Chunk(
+        _ chunk: (phonemes: String, sources: [Int: Character]?), voice: String?, speed: Float
+    ) async throws -> PreparedV3Chunk {
+        let inputs = try await chainInputs(phonemes: chunk.phonemes, voice: voice, punctuationSources: chunk.sources)
+        do {
+            return .encoded(
+                try await store.encodeV3(
+                    inputIds: inputs.inputIds, styleS: inputs.styleS, styleTimbre: inputs.styleTimbre, speed: speed,
+                    pauses: inputs.pauses))
+        } catch let error as KokoroAneError {
+            guard case .acousticFramesExceedCap = error else { throw error }
+            return .exceedsFrameCap
+        }
     }
 
     /// `phonemes` split for one chain pass each, every chunk with the `sources`
@@ -574,6 +634,22 @@ public actor KokoroAneManager {
 
     // MARK: - Private
 
+    /// The chain's inputs for one pass: token ids, the voice row and the punctuation pauses.
+    private func chainInputs(
+        phonemes: String, voice: String?, punctuationSources: [Int: Character]?
+    ) async throws -> (inputIds: [Int32], styleS: [Float], styleTimbre: [Float], pauses: [KokoroAnePauses.Span]) {
+        try await store.loadIfNeeded()
+        let vocab = try await store.vocabulary()
+        let pack = try await store.voicePack(voice ?? defaultVoice)
+        let inputIds = try vocab.encode(phonemes)
+        // Voice pack indexing matches `convert.py:get_ref_data` — row is the
+        // raw phoneme-string length in scalars (BOS/EOS not counted).
+        let (styleS, styleTimbre) = pack.slice(for: KokoroAneVocab.phonemeLength(phonemes))
+        let pauses = KokoroAnePauses.spans(
+            phonemes: phonemes, vocab: vocab, sources: punctuationSources, pauses: punctuationPauses)
+        return (inputIds, styleS, styleTimbre, pauses)
+    }
+
     private func runChain(
         phonemes: String,
         normalizedText: String?,
@@ -581,18 +657,8 @@ public actor KokoroAneManager {
         speed: Float,
         punctuationSources: [Int: Character]? = nil
     ) async throws -> KokoroAneSynthesisResult {
-        try await store.loadIfNeeded()
-        let vocab = try await store.vocabulary()
-        let voiceName = voice ?? defaultVoice
-        let pack = try await store.voicePack(voiceName)
-
-        let inputIds = try vocab.encode(phonemes)
-        // Voice pack indexing matches `convert.py:get_ref_data` — row is the
-        // raw phoneme-string length in scalars (BOS/EOS not counted).
-        let phonemeCount = KokoroAneVocab.phonemeLength(phonemes)
-        let (styleS, styleTimbre) = pack.slice(for: phonemeCount)
-        let pauses = KokoroAnePauses.spans(
-            phonemes: phonemes, vocab: vocab, sources: punctuationSources, pauses: punctuationPauses)
+        let (inputIds, styleS, styleTimbre, pauses) = try await chainInputs(
+            phonemes: phonemes, voice: voice, punctuationSources: punctuationSources)
 
         var result: KokoroAneSynthesisResult
         do {

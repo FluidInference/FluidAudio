@@ -327,7 +327,17 @@ for try await chunk in manager.synthesizeStreaming(text: paragraph) {
 
 Concatenating the elements (samples, ids, durations in order) gives
 `synthesizeDetailed`'s result. Leaving the loop or cancelling the task stops
-synthesis before the next chunk. Eight Harvard sentences (21 s of audio), M5
+synthesis before the next chunk. The chunks run two at a time: while chunk k
+decodes (the masked decoder, the native source and the generator), chunk k+1
+encodes (Albert, PostAlbert, alignment, Prosody) as a child task of the same
+request, each stage one pass at a time, so the next chunk's front stages run
+while the Neural Engine holds the generator, and within a chunk the native
+source is built beside the decoder predict; results stay in order, each chunk
+is delivered as soon as its decode finishes, cancellation stops both stages at
+their next boundary, and a failed encode of chunk k+1 is reported after chunk
+k has been delivered. The output is the one a sequential pass produces (bit
+for bit on the CPU stages; the fp16 ANE stages vary run to run by about 1e-3
+either way, see `KokoroAneV3PipeliningTests`). Eight Harvard sentences (21 s of audio), M5
 Pro, macOS 27.0, warm, text frontend included, median of five:
 
 | Route | One 838-frame pass (before) | Eight chunks, total | First chunk | Peak footprint (before → after) |

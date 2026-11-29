@@ -3,23 +3,35 @@
 import Foundation
 import os
 
-/// ANE-v3 runtime. Owned and called synchronously by KokoroAneModelStore.
+/// ANE-v3 runtime. Owned by KokoroAneModelStore.
 /// Supply the selected language's pinned base assets,
 /// export-fast-pipeline assets, and the masked split-decoder assets separately.
 /// Uses original models for requests outside available static buckets, and for
 /// every request on a Metal-free routing without the folded generator packages
 /// (see ``usesFastVocoder(_:)`` and ``usesFoldedGenerator(_:foldDirectory:)``).
-/// A pipeline serializes calls; create separate instances for independent streams.
+///
+/// A pass has two stages that use disjoint model sets: ``encode(inputIds:style:speed:pauses:)``
+/// (Albert, PostAlbert, the native alignment, Prosody) and ``decode(_:)`` (the masked decoder with
+/// the native source and the folded or fused generator, or the base Noise/Vocoder/Tail chain).
+/// Each stage runs one pass at a time; a second caller suspends until the stage is free. The
+/// manager overlaps one chunk's decode with the next chunk's encode (`KokoroAneChunkPipeline`), so
+/// the next chunk's front stages run while the Neural Engine holds the generator.
+/// ``synthesize(inputIds:style:speed:pauses:)`` runs both stages in turn for callers that take one
+/// pass at a time. All model state is immutable after `init`, except the on-demand models, which
+/// are read and written under a lock, so the two stages never share mutable state.
 ///
 /// The flexible base Albert, which only inputs above the largest static bucket
 /// use, is not loaded by `init`: the store opens it on demand
 /// (``openBaseAlbert(baseDirectory:computeUnits:)``) and installs it with
 /// ``installBaseAlbert(_:)``.
-final class KokoroAneV3Pipeline {
+final class KokoroAneV3Pipeline: Sendable {
     struct Result: Sendable {
         let samples: [Float]
         let acousticFrames: Int
         let durationFrames: [Int32]
+        /// Wall time per stage. Stages that overlap each count their own time: the native source
+        /// runs beside the decoder, and one chunk's encode beside the previous chunk's decode, so
+        /// the sum can exceed the wall time of a pass.
         let stageMilliseconds: [String: Double]
         /// The request fit a decoder bucket and ran the masked decoder with the
         /// SourceGenerator (GPU route) or the folded ANE generator (Metal-free route).
@@ -27,20 +39,54 @@ final class KokoroAneV3Pipeline {
         /// The precision the base Vocoder ran with; `nil` when a decoder bucket served the request.
         let vocoderPrecision: KokoroAneVocoderPrecision?
     }
+
+    /// Output of ``encode(inputIds:style:speed:pauses:)``: everything ``decode(_:)`` needs, as
+    /// values, so a chunk can be encoded by one task and decoded by another. The fp16 `asr` keeps
+    /// its bits and the Prosody curves are read as floats, so the decoder and the base chain see the
+    /// same arrays a single-threaded pass builds.
+    struct Encoded: Sendable {
+        let inputIds: [Int32]
+        /// Timbre (128) then style (128).
+        let voice: [Float]
+        let durations: [Int32]
+        let silentFrames: [Range<Int>]
+        let acousticFrames: Int
+        /// Native alignment's `asr`, fp16 bits of `[1, asrChannels, acousticFrames]`.
+        let asr: [UInt16]
+        let asrChannels: Int
+        let f0: [Float]
+        let f0Shape: [Int]
+        let noise: [Float]
+        let noiseShape: [Int]
+        /// The encode stage's wall time per stage, carried into ``Result/stageMilliseconds``.
+        let stageMilliseconds: [String: Double]
+    }
+
+    /// Runs one stage's passes one at a time. The body runs isolated to the actor, so a second
+    /// caller suspends instead of blocking a thread while the first pass holds the stage's models.
+    private actor Stage {
+        func run<T: Sendable>(_ body: @Sendable () throws -> T) throws -> T {
+            try body()
+        }
+    }
+
     private let models: [String: MLModel]
     private let vocoderPrecision: KokoroAneVocoderPrecision
     private let vocoderUnits: MLComputeUnits
-    /// The fp32 Vocoder loaded on demand by the first pass of ``KokoroAneVocoderPrecision/float32Frames``
-    /// frames or more under `.automatic` on the CPU path (``vocoderModel(acousticFrames:timings:)``);
-    /// `models["Vocoder"]` is the preloaded bundle. Read and written under `lock`.
-    private var vocoderFloat32: MLModel?
+    /// Models the store or a pass loads after `init`.
+    private struct OnDemand {
+        /// Flexible base Albert for inputs above ``maxStaticTokens``; nil until ``installBaseAlbert(_:)``.
+        var baseAlbert: MLModel?
+        /// The fp32 Vocoder loaded on demand by the first pass of ``KokoroAneVocoderPrecision/float32Frames``
+        /// frames or more under `.automatic` on the CPU path (``vocoderModel(_:acousticFrames:timings:)``);
+        /// `models["Vocoder"]` is the preloaded bundle.
+        var vocoderFloat32: MLModel?
+    }
+    private let onDemand = OSAllocatedUnfairLock(initialState: OnDemand())
     private let albertBuckets: [Int]
     /// Empty when neither the fast vocoder nor the folded generator is on.
     private let decoderBuckets: [Int]
     private let source: KokoroAneV3NativeSource?
-    /// Flexible base Albert for inputs above ``maxStaticTokens``; nil until
-    /// ``installBaseAlbert(_:)``. Read and written under `lock`.
-    private var baseAlbert: MLModel?
     private let postAlbertUnits: MLComputeUnits
     /// Folder of the pinned base stages, for ``openBaseAlbert(baseDirectory:computeUnits:)``.
     let baseDirectory: URL
@@ -54,8 +100,9 @@ final class KokoroAneV3Pipeline {
         var failNextPredict = false
     }
     private let foldedState = OSAllocatedUnfairLock(initialState: FoldedState())
+    private let encodeStage = Stage()
+    private let decodeStage = Stage()
     private let logger = AppLogger(category: "KokoroAneV3Pipeline")
-    private let lock = NSLock()
     private typealias Arrays = KokoroAneV3Arrays
 
     /// `foldDirectory`: where the `KokoroGeneratorFold_<bucket>` packages are looked up on a
@@ -252,11 +299,18 @@ final class KokoroAneV3Pipeline {
 
     // MARK: - Deferred base Albert
 
-    /// Largest static Albert bucket, in tokens including BOS/EOS (64 with the pinned assets).
+    /// Largest static Albert bucket, in tokens including BOS/EOS (64 with the pinned assets, 128
+    /// when a `KokoroAlbert_128` bundle sits beside them in `fast/`).
     var maxStaticTokens: Int { albertBuckets.last ?? 0 }
 
+    /// The smallest of `buckets` (ascending) that holds `tokenCount` tokens including BOS/EOS;
+    /// `nil` sends the request through the flexible base Albert.
+    static func albertBucket(fitting tokenCount: Int, in buckets: [Int]) -> Int? {
+        buckets.first { $0 >= tokenCount }
+    }
+
     /// True once ``installBaseAlbert(_:)`` has run.
-    var isBaseAlbertLoaded: Bool { lock.withLock { baseAlbert != nil } }
+    var isBaseAlbertLoaded: Bool { onDemand.withLock { $0.baseAlbert != nil } }
 
     /// True when an input of `tokenCount` tokens (BOS/EOS included) needs the
     /// flexible base Albert and it is not installed yet.
@@ -271,26 +325,38 @@ final class KokoroAneV3Pipeline {
         try openModel(in: baseDirectory, name: "KokoroAlbert", units: computeUnits.albert, lowPrecision: true)
     }
 
-    /// Make `model` serve inputs above ``maxStaticTokens``. Waits for a pass in flight.
+    /// Make `model` serve inputs above ``maxStaticTokens`` from the next Albert call on.
     func installBaseAlbert(_ model: MLModel) {
-        lock.withLock { baseAlbert = model }
+        onDemand.withLock { $0.baseAlbert = model }
     }
 
     // MARK: - Synthesis
 
+    /// Both stages in turn, for callers that run passes one at a time (tests, diagnostics). The store
+    /// schedules ``encode(inputIds:style:speed:pauses:)`` and ``decode(_:)`` separately, so one chunk's
+    /// decode overlaps the next chunk's encode.
     func synthesize(
         inputIds: [Int32], style: [Float], speed: Float = 1, pauses: [KokoroAnePauses.Span] = []
     ) throws -> Result {
-        guard (2...512).contains(inputIds.count), inputIds.allSatisfy({ (0..<178).contains($0) }),
-            style.count == 256, style.allSatisfy(\.isFinite), speed.isFinite, speed > 0,
-            (Float(0x1p-24)...65504).contains(speed)
-        else {
-            throw KokoroAneV3Error.invalidInput(
-                "Expected 2...512 valid tokens, finite 256-value style and positive speed")
-        }
-        lock.lock()
-        defer { lock.unlock() }
-        return try autoreleasepool { try run(inputIds: inputIds, style: style, speed: speed, pauses: pauses) }
+        try decodeNow(try encodeNow(inputIds: inputIds, style: style, speed: speed, pauses: pauses))
+    }
+
+    /// Stage 1: Albert on a static bucket (the base Albert above them), PostAlbert, the predicted
+    /// durations with `pauses` applied, the native alignment and Prosody. `style` is the voice row,
+    /// timbre (128) then style (128). One encode runs at a time; a second caller suspends until it is
+    /// done. Throws ``KokoroAneError/acousticFramesExceedCap(have:cap:)`` when the durations overrun
+    /// the frame cap, before anything is decoded.
+    func encode(
+        inputIds: [Int32], style: [Float], speed: Float = 1, pauses: [KokoroAnePauses.Span] = []
+    ) async throws -> Encoded {
+        try await encodeStage.run { try self.encodeNow(inputIds: inputIds, style: style, speed: speed, pauses: pauses) }
+    }
+
+    /// Stage 2: when the frames fit a decoder bucket, the masked decoder with the native source and
+    /// the SourceGenerator (GPU route) or the folded ANE generator (Metal-free route), else the base
+    /// Noise/Vocoder/Tail chain. One decode runs at a time, independently of the encode stage.
+    func decode(_ encoded: Encoded) async throws -> Result {
+        try await decodeStage.run { try self.decodeNow(encoded) }
     }
 
     private static func milliseconds() -> Double { Double(DispatchTime.now().uptimeNanoseconds) / 1e6 }
@@ -307,7 +373,9 @@ final class KokoroAneV3Pipeline {
         if let override {
             model = override
         } else if stage == "Albert" {
-            guard let baseAlbert else { throw KokoroAneV3Error.missingModel(stage) }
+            guard let baseAlbert = onDemand.withLock({ $0.baseAlbert }) else {
+                throw KokoroAneV3Error.missingModel(stage)
+            }
             model = baseAlbert
         } else {
             guard let loaded = models[stage] else { throw KokoroAneV3Error.missingModel(stage) }
@@ -330,46 +398,88 @@ final class KokoroAneV3Pipeline {
         return output
     }
 
-    private func run(
-        inputIds: [Int32], style voice: [Float], speed: Float, pauses: [KokoroAnePauses.Span]
-    ) throws -> Result {
-        var timings: [String: Double] = [:]
-        let style = try Arrays.float16Array(shape: [1, 128], from: Array(voice.suffix(128)))
-        let timbre = try Arrays.float16Array(shape: [1, 128], from: Array(voice.prefix(128)))
-        let rate = try Arrays.float16Array(shape: [1], from: [speed])
-        let post = try encode(inputIds: inputIds, style: style, speed: rate, timings: &timings)
-        let values = try Arrays.readFloats(Self.array(post, "duration"))
-        guard values.allSatisfy({ $0.isFinite && $0 >= 0 && $0 <= 2000 }) else {
-            throw KokoroAneV3Error.invalidInput("Invalid predicted durations")
+    /// The encode stage on the calling thread. `durations` replaces PostAlbert's predicted durations
+    /// (the prewarm passes, which read nothing back); with `nil` they are rounded, floored at one
+    /// frame and given `pauses`.
+    private func encodeNow(
+        inputIds: [Int32], style voice: [Float], speed: Float, pauses: [KokoroAnePauses.Span],
+        durations override: [Int32]? = nil
+    ) throws -> Encoded {
+        guard (2...512).contains(inputIds.count), inputIds.allSatisfy({ (0..<178).contains($0) }),
+            voice.count == 256, voice.allSatisfy(\.isFinite), speed.isFinite, speed > 0,
+            (Float(0x1p-24)...65504).contains(speed)
+        else {
+            throw KokoroAneV3Error.invalidInput(
+                "Expected 2...512 valid tokens, finite 256-value style and positive speed")
         }
-        var durations = values.map { max(1, Int32($0.rounded())) }
-        let silentFrames = KokoroAnePauses.apply(pauses, to: &durations)
-        let frames = durations.reduce(0) { $0 + Int($1) }
-        guard frames <= KokoroAneConstants.maxAcousticFrames else {
-            throw KokoroAneError.acousticFramesExceedCap(have: frames, cap: KokoroAneConstants.maxAcousticFrames)
+        return try autoreleasepool {
+            var timings: [String: Double] = [:]
+            let style = try Arrays.float16Array(shape: [1, 128], from: Array(voice.suffix(128)))
+            let rate = try Arrays.float16Array(shape: [1], from: [speed])
+            let post = try albert(inputIds: inputIds, style: style, speed: rate, timings: &timings)
+            var durations: [Int32]
+            var silentFrames: [Range<Int>] = []
+            if let override {
+                durations = override
+            } else {
+                let values = try Arrays.readFloats(Self.array(post, "duration"))
+                guard values.allSatisfy({ $0.isFinite && $0 >= 0 && $0 <= 2000 }) else {
+                    throw KokoroAneV3Error.invalidInput("Invalid predicted durations")
+                }
+                durations = values.map { max(1, Int32($0.rounded())) }
+                silentFrames = KokoroAnePauses.apply(pauses, to: &durations)
+            }
+            let frames = durations.reduce(0) { $0 + Int($1) }
+            guard frames <= KokoroAneConstants.maxAcousticFrames else {
+                throw KokoroAneError.acousticFramesExceedCap(have: frames, cap: KokoroAneConstants.maxAcousticFrames)
+            }
+            guard frames >= 2 else { throw KokoroAneV3Error.invalidInput("Expected at least 2 acoustic frames") }
+            let alignmentStart = Self.milliseconds()
+            let (en, asr) = try KokoroAneV3Alignment.expand(
+                d: Self.half(Self.array(post, "d")), tEn: Self.half(Self.array(post, "t_en")), durations: durations)
+            timings["Alignment", default: 0] += Self.milliseconds() - alignmentStart
+            let prosody = try predict("Prosody", ["en": en, "style_s": style], timings: &timings)
+            let f0 = try Self.array(prosody, "F0")
+            let noise = try Self.array(prosody, "N")
+            var f0Values = Arrays.readFloats(f0)
+            var noiseValues = Arrays.readFloats(noise)
+            if !silentFrames.isEmpty {
+                try KokoroAnePauses.silence(f0: &f0Values, n: &noiseValues, frames: silentFrames, durations: durations)
+            }
+            return Encoded(
+                inputIds: inputIds, voice: voice, durations: durations, silentFrames: silentFrames,
+                acousticFrames: frames, asr: Arrays.float16Bits(asr), asrChannels: asr.shape[1].intValue,
+                f0: f0Values, f0Shape: f0.shape.map(\.intValue), noise: noiseValues,
+                noiseShape: noise.shape.map(\.intValue), stageMilliseconds: timings)
         }
-        guard frames >= 2 else { throw KokoroAneV3Error.invalidInput("Expected at least 2 acoustic frames") }
-        let decoded = try decode(
-            post: post, durations: durations, silentFrames: silentFrames, voice: voice, style: style, timbre: timbre,
-            timings: &timings)
-        guard decoded.audio.count == frames * 600, decoded.audio.allSatisfy(\.isFinite) else {
-            throw KokoroAneV3Error.invalidInput("Invalid audio output")
+    }
+
+    /// The decode stage on the calling thread, with the output checks a request gets.
+    private func decodeNow(_ encoded: Encoded) throws -> Result {
+        try autoreleasepool {
+            var timings = encoded.stageMilliseconds
+            let decoded = try decodeAudio(encoded, timings: &timings)
+            let frames = encoded.acousticFrames
+            guard decoded.audio.count == frames * 600, decoded.audio.allSatisfy(\.isFinite) else {
+                throw KokoroAneV3Error.invalidInput("Invalid audio output")
+            }
+            return Result(
+                samples: decoded.audio, acousticFrames: frames, durationFrames: encoded.durations,
+                stageMilliseconds: timings, usedFastVocoder: decoded.usedFastVocoder,
+                vocoderPrecision: decoded.vocoderPrecision)
         }
-        return Result(
-            samples: decoded.audio, acousticFrames: frames, durationFrames: durations, stageMilliseconds: timings,
-            usedFastVocoder: decoded.usedFastVocoder, vocoderPrecision: decoded.vocoderPrecision)
     }
 
     /// Albert on the first static bucket that fits (the base Albert above them)
     /// and PostAlbert on the unpadded tokens. Returns PostAlbert's output.
-    private func encode(
+    private func albert(
         inputIds: [Int32], style: MLMultiArray, speed: MLMultiArray, timings: inout [String: Double]
     ) throws -> MLFeatureProvider {
         let count = inputIds.count
         let ids = try Arrays.int32Array(shape: [1, count], from: inputIds)
         let mask = try Arrays.attentionMask(length: count)
         let bert: MLMultiArray
-        if let bucket = albertBuckets.first(where: { $0 >= count }) {
+        if let bucket = Self.albertBucket(fitting: count, in: albertBuckets) {
             let paddedIds = try Arrays.int32Array(
                 shape: [1, bucket], from: inputIds + [Int32](repeating: 0, count: bucket - count))
             let paddedMask = try Arrays.int32Array(shape: [1, bucket], from: (0..<bucket).map { $0 < count ? 1 : 0 })
@@ -389,30 +499,23 @@ final class KokoroAneV3Pipeline {
             timings: &timings)
     }
 
-    /// Native alignment over `durations`, Prosody, then, when the frames fit a
-    /// decoder bucket, the masked decoder with the SourceGenerator (GPU route) or
-    /// the folded ANE generator (Metal-free route), else the base Noise/Vocoder/Tail
-    /// chain. Returns the samples, unchecked, whether a decoder bucket served them,
-    /// and the precision the base Vocoder ran with (`nil` when it did not run).
-    private func decode(
-        post: MLFeatureProvider, durations: [Int32], silentFrames: [Range<Int>], voice: [Float],
-        style: MLMultiArray, timbre: MLMultiArray, timings: inout [String: Double]
+    /// When the frames fit a decoder bucket, the masked decoder with the
+    /// SourceGenerator (GPU route) or the folded ANE generator (Metal-free route),
+    /// else the base Noise/Vocoder/Tail chain. Returns the samples, unchecked,
+    /// whether a decoder bucket served them, and the precision the base Vocoder
+    /// ran with (`nil` when it did not run). The native source, which needs only
+    /// the F0 curve, is built on a second thread while the Neural Engine runs the
+    /// decoder.
+    private func decodeAudio(
+        _ encoded: Encoded, timings: inout [String: Double]
     ) throws -> (audio: [Float], usedFastVocoder: Bool, vocoderPrecision: KokoroAneVocoderPrecision?) {
-        let frames = durations.reduce(0) { $0 + Int($1) }
-        let alignmentStart = Self.milliseconds()
-        let (en, asr) = try KokoroAneV3Alignment.expand(
-            d: Self.half(Self.array(post, "d")), tEn: Self.half(Self.array(post, "t_en")), durations: durations)
-        timings["Alignment", default: 0] += Self.milliseconds() - alignmentStart
-        let prosody = try predict("Prosody", ["en": en, "style_s": style], timings: &timings)
-        var f0 = try Self.array(prosody, "F0")
-        var noise = try Self.array(prosody, "N")
-        if !silentFrames.isEmpty {
-            var f0Values = Arrays.readFloats(f0)
-            var noiseValues = Arrays.readFloats(noise)
-            try KokoroAnePauses.silence(f0: &f0Values, n: &noiseValues, frames: silentFrames, durations: durations)
-            f0 = try Arrays.float32Array(shape: f0.shape.map(\.intValue), from: f0Values)
-            noise = try Arrays.float32Array(shape: noise.shape.map(\.intValue), from: noiseValues)
-        }
+        let frames = encoded.acousticFrames
+        let voice = encoded.voice
+        let style = try Arrays.float16Array(shape: [1, 128], from: Array(voice.suffix(128)))
+        let timbre = try Arrays.float16Array(shape: [1, 128], from: Array(voice.prefix(128)))
+        let asr = try Arrays.float16Array(shape: [1, encoded.asrChannels, frames], bits: encoded.asr)
+        let f0 = try Arrays.float32Array(shape: encoded.f0Shape, from: encoded.f0)
+        let noise = try Arrays.float32Array(shape: encoded.noiseShape, from: encoded.noise)
         let f16 = try Self.half(f0)
         let n16 = try Self.half(noise)
         var xPre: MLMultiArray?
@@ -424,9 +527,21 @@ final class KokoroAneV3Pipeline {
             foldedGenerator == nil || isFoldedGeneratorActive ? decoderBuckets.first(where: { $0 >= frames }) : nil
         var usedBucket = false
         if let bucket, let source {
-            let start = Self.milliseconds()
-            let har = try source.build(f0: Arrays.readFloats(f0))
-            timings["NativeSource", default: 0] += Self.milliseconds() - start
+            // The source spectrum depends on F0 alone, so it is built while the decoder predicts;
+            // `NativeSource` counts its own time, which the decoder's wall time overlaps.
+            let sourceBox = OSAllocatedUnfairLock<Swift.Result<(har: [Float], milliseconds: Double), Error>?>(
+                initialState: nil)
+            let sourceGroup = DispatchGroup()
+            let f0Values = encoded.f0
+            DispatchQueue.global(qos: .userInitiated).async(group: sourceGroup) {
+                let start = Self.milliseconds()
+                let built = Swift.Result {
+                    (har: try source.build(f0: f0Values), milliseconds: Self.milliseconds() - start)
+                }
+                sourceBox.withLock { $0 = built }
+            }
+            // A throw below must not return while the source is still being built.
+            defer { sourceGroup.wait() }
             let valid = (0..<bucket).map { Float($0 < frames ? 1 : 0) }
             let decoded = try predict(
                 "Decoder_\(bucket)",
@@ -435,6 +550,12 @@ final class KokoroAneV3Pipeline {
                     "N_pred": Self.resizeTime(n16, to: bucket * 2), "style_timbre": timbre,
                     "mask": Arrays.float16Array(shape: [1, 1, bucket], from: valid),
                 ], timings: &timings)
+            sourceGroup.wait()
+            guard let built = sourceBox.withLock({ $0 }) else {
+                throw KokoroAneV3Error.missingOutput("NativeSource")
+            }
+            let (har, sourceMilliseconds) = try built.get()
+            timings["NativeSource", default: 0] += sourceMilliseconds
             let features = try Self.resizeTime(Self.array(decoded, "features"), to: frames * 2)
             if let foldedGenerator, let geometry = foldedGenerator.geometry(for: bucket) {
                 // Metal-free route: the folded all-ANE generator, then the host tail. A package the
@@ -515,12 +636,12 @@ final class KokoroAneV3Pipeline {
 
     /// The on-demand fp32 Vocoder is loaded (a pass of ``KokoroAneVocoderPrecision/float32Frames`` frames
     /// or more ran the base chain under `.automatic` on the CPU path).
-    var isVocoderFloat32Loaded: Bool { lock.withLock { vocoderFloat32 != nil } }
+    var isVocoderFloat32Loaded: Bool { onDemand.withLock { $0.vocoderFloat32 != nil } }
 
     /// The base Vocoder a pass runs with `precision`: the preloaded bundle, or, for `.float32` under
     /// `.automatic`, the fp32 `KokoroVocoder_v2` next to it, loaded from `baseDirectory` by the first such
     /// pass (the published compiled bundle, fetched with the chain by `KokoroAneV3Assets.ensure`) and
-    /// kept. Called under `lock`, so the load, charged to the pass as `VocoderLoad`, is never repeated.
+    /// kept. Decodes run one at a time, so the load, charged to the pass as `VocoderLoad`, is never repeated.
     private func vocoderModel(
         _ precision: KokoroAneVocoderPrecision, acousticFrames: Int, timings: inout [String: Double]
     ) throws -> MLModel {
@@ -528,7 +649,7 @@ final class KokoroAneV3Pipeline {
             guard let model = models["Vocoder"] else { throw KokoroAneV3Error.missingModel("Vocoder") }
             return model
         }
-        if let vocoderFloat32 { return vocoderFloat32 }
+        if let loaded = onDemand.withLock({ $0.vocoderFloat32 }) { return loaded }
         let start = Self.milliseconds()
         let name = Self.baseModelName(.vocoder, vocoderPrecision: .float32)
         let model = try Self.openModel(in: baseDirectory, name: name, units: vocoderUnits, lowPrecision: true)
@@ -538,7 +659,7 @@ final class KokoroAneV3Pipeline {
             "Loaded \(name) (fp32) in \(Int(elapsed)) ms for a \(acousticFrames)-frame pass: from "
                 + "\(KokoroAneVocoderPrecision.float32Frames) acoustic frames the fp16 Vocoder corrupts the opening "
                 + "on the Core ML CPU path (#1135)")
-        vocoderFloat32 = model
+        onDemand.withLock { $0.vocoderFloat32 = model }
         return model
     }
 
@@ -594,11 +715,12 @@ final class KokoroAneV3Pipeline {
     static let baseChainPrewarmFrames = [120, 200]
 
     /// The passes ``prewarm(style:)`` runs: every static Albert bucket at its full
-    /// token count, each with the frames of the decoder bucket of the same rank
-    /// where decoder buckets are loaded (the GPU route's SourceGenerator, or the
-    /// folded generator on a Metal-free route), ``baseChainPrewarmFrames`` on the
-    /// base chain, so each Core ML stage runs once at a shape the text API
-    /// produces. PostAlbert fails on its second and later calls at exactly 48
+    /// token count and every decoder bucket (the GPU route's SourceGenerator, or
+    /// the folded generator on a Metal-free route; ``baseChainPrewarmFrames`` on
+    /// the base chain), paired by rank, the shorter list repeating its last entry,
+    /// so each Core ML stage runs once at every shape the text API produces: with
+    /// Albert 32/64 and decoders 120/160/200 the passes are (32, 120), (64, 160)
+    /// and (64, 200). PostAlbert fails on its second and later calls at exactly 48
     /// tokens unless it runs `.cpuOnly` (#1155, #1200), so a 48-token bucket is
     /// warmed through PostAlbert at 47 on any other routing. The base Albert and
     /// the legacy `KokoroAlignment` graph are never part of a pass.
@@ -606,8 +728,9 @@ final class KokoroAneV3Pipeline {
         albertBuckets: [Int], decoderBuckets: [Int], postAlbert: MLComputeUnits
     ) -> [(tokens: Int, frames: Int)] {
         let frames = decoderBuckets.isEmpty ? baseChainPrewarmFrames : decoderBuckets
-        guard !frames.isEmpty else { return [] }
-        return albertBuckets.enumerated().map { index, bucket in
+        guard !frames.isEmpty, !albertBuckets.isEmpty else { return [] }
+        return (0..<max(albertBuckets.count, frames.count)).map { index in
+            let bucket = albertBuckets[min(index, albertBuckets.count - 1)]
             let tokens = bucket == 48 && postAlbert != .cpuOnly ? 47 : bucket
             return (tokens, frames[min(index, frames.count - 1)])
         }
@@ -629,28 +752,30 @@ final class KokoroAneV3Pipeline {
     /// BOS tokens and even durations, so no prediction is read; every input is
     /// built by `KokoroAneArrays.makeArray`, as a request's are. On the folded
     /// route the passes run the masked decoder and the folded generator, and a
-    /// failing package disables it exactly as a request would. Returns the
-    /// wall time per stage, summed over the passes.
-    func prewarm(style voice: [Float]) throws -> [String: Double] {
+    /// failing package disables it exactly as a request would. Each pass takes
+    /// the two stages in turn, like a request. Returns the wall time per stage,
+    /// summed over the passes.
+    func prewarm(style voice: [Float]) async throws -> [String: Double] {
         guard voice.count == 256, voice.allSatisfy(\.isFinite) else {
             throw KokoroAneV3Error.invalidInput("Expected a finite 256-value style")
         }
-        lock.lock()
-        defer { lock.unlock() }
         var timings: [String: Double] = [:]
-        let style = try Arrays.float16Array(shape: [1, 128], from: Array(voice.suffix(128)))
-        let timbre = try Arrays.float16Array(shape: [1, 128], from: Array(voice.prefix(128)))
-        let rate = try Arrays.float16Array(shape: [1], from: [1])
         for shape in Self.prewarmShapes(
             albertBuckets: albertBuckets, decoderBuckets: decoderBuckets, postAlbert: postAlbertUnits)
         {
-            try autoreleasepool {
-                let ids = [Int32](repeating: KokoroAneConstants.bosTokenId, count: shape.tokens)
-                let post = try encode(inputIds: ids, style: style, speed: rate, timings: &timings)
-                _ = try decode(
-                    post: post, durations: Self.evenDurations(tokens: shape.tokens, frames: shape.frames),
-                    silentFrames: [], voice: voice, style: style, timbre: timbre, timings: &timings)
+            let ids = [Int32](repeating: KokoroAneConstants.bosTokenId, count: shape.tokens)
+            let durations = Self.evenDurations(tokens: shape.tokens, frames: shape.frames)
+            let encoded = try await encodeStage.run {
+                try self.encodeNow(inputIds: ids, style: voice, speed: 1, pauses: [], durations: durations)
             }
+            let passTimings = try await decodeStage.run {
+                try autoreleasepool {
+                    var timings = encoded.stageMilliseconds
+                    _ = try self.decodeAudio(encoded, timings: &timings)
+                    return timings
+                }
+            }
+            for (stage, milliseconds) in passTimings { timings[stage, default: 0] += milliseconds }
         }
         return timings
     }

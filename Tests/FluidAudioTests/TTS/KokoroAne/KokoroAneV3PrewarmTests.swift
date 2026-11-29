@@ -25,8 +25,26 @@ final class KokoroAneV3PrewarmTests: XCTestCase {
         let three = KokoroAneV3Pipeline.prewarmShapes(
             albertBuckets: [16, 32, 64], decoderBuckets: [120], postAlbert: .cpuOnly)
         XCTAssertEqual(three.map(\.frames), [120, 120, 120])
+        // More decoder buckets than Albert buckets: every decoder bucket is still warmed, the
+        // extra passes reusing the largest Albert bucket (the 160 fold bucket beside 120/200).
+        let decoders = KokoroAneV3Pipeline.prewarmShapes(
+            albertBuckets: [32, 64], decoderBuckets: [120, 160, 200], postAlbert: .cpuOnly)
+        XCTAssertEqual(decoders.map(\.tokens), [32, 64, 64])
+        XCTAssertEqual(decoders.map(\.frames), [120, 160, 200])
+        for (albert, decoder) in [
+            ([32, 64], [120, 160, 200]), ([32, 64, 128], [120, 160, 200]), ([32, 64], [120]),
+        ] {
+            let shapes = KokoroAneV3Pipeline.prewarmShapes(
+                albertBuckets: albert, decoderBuckets: decoder, postAlbert: .cpuOnly)
+            XCTAssertEqual(Set(shapes.map(\.frames)), Set(decoder), "every decoder bucket is in the plan")
+            XCTAssertEqual(Set(shapes.map(\.tokens)), Set(albert), "every Albert bucket is in the plan")
+            XCTAssertEqual(shapes.count, max(albert.count, decoder.count))
+        }
         XCTAssertTrue(
             KokoroAneV3Pipeline.prewarmShapes(albertBuckets: [], decoderBuckets: [], postAlbert: .cpuOnly).isEmpty)
+        XCTAssertTrue(
+            KokoroAneV3Pipeline.prewarmShapes(albertBuckets: [], decoderBuckets: [120], postAlbert: .cpuOnly).isEmpty,
+            "no Albert bucket, no pass")
     }
 
     // #1155, #1200: PostAlbert fails on its second call at exactly 48 tokens unless it runs `.cpuOnly`.

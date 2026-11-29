@@ -564,15 +564,30 @@ public actor KokoroAneModelStore {
         guard let pipeline = v3Pipeline else { throw KokoroAneError.modelNotLoaded("ANE-v3") }
         let pack = try await voicePack(variant.defaultVoice)
         let (styleS, styleTimbre) = pack.slice(for: KokoroAneSentenceChunker.v3MaxPhonemes / 2)
-        let timings = try pipeline.prewarm(style: styleTimbre + styleS)
+        let timings = try await pipeline.prewarm(style: styleTimbre + styleS)
         prewarmed = true
         return timings
     }
 
+    /// v3: one pass, both stages in turn (``encodeV3(inputIds:styleS:styleTimbre:speed:pauses:)``
+    /// then ``decodeV3(_:)``). The text API's multi-chunk requests schedule the two stages
+    /// themselves so one chunk's decode overlaps the next chunk's encode.
     func synthesizeV3(
         inputIds: [Int32], styleS: [Float], styleTimbre: [Float], speed: Float,
         pauses: [KokoroAnePauses.Span] = []
     ) async throws -> KokoroAneSynthesisResult {
+        try await decodeV3(
+            try await encodeV3(
+                inputIds: inputIds, styleS: styleS, styleTimbre: styleTimbre, speed: speed, pauses: pauses))
+    }
+
+    /// v3 stage 1 (``KokoroAneV3Pipeline/encode(inputIds:style:speed:pauses:)``). The pipeline runs
+    /// the stage on its own executor, so the actor is free while it runs: a caller can hold one
+    /// chunk's encode and another chunk's decode in flight at once.
+    func encodeV3(
+        inputIds: [Int32], styleS: [Float], styleTimbre: [Float], speed: Float,
+        pauses: [KokoroAnePauses.Span] = []
+    ) async throws -> KokoroAneV3Pipeline.Encoded {
         guard var pipeline = v3Pipeline else { throw KokoroAneError.modelNotLoaded("ANE-v3") }
         // Inputs above the largest static bucket wait for the base Albert. The
         // store may have been cleaned up and reloaded during the wait, so re-read
@@ -582,10 +597,24 @@ public actor KokoroAneModelStore {
             guard let current = v3Pipeline else { throw KokoroAneError.modelNotLoaded("ANE-v3") }
             pipeline = current
         }
-        let result = try pipeline.synthesize(
-            inputIds: inputIds, style: styleTimbre + styleS, speed: speed, pauses: pauses)
+        return try await pipeline.encode(inputIds: inputIds, style: styleTimbre + styleS, speed: speed, pauses: pauses)
+    }
+
+    /// v3 stage 2 (``KokoroAneV3Pipeline/decode(_:)``) on an encode from this store, as the result a
+    /// pass reports. Records ``lastVocoderPrecision``.
+    func decodeV3(_ encoded: KokoroAneV3Pipeline.Encoded) async throws -> KokoroAneSynthesisResult {
+        guard let pipeline = v3Pipeline else { throw KokoroAneError.modelNotLoaded("ANE-v3") }
+        let result = try await pipeline.decode(encoded)
         lastVocoderPrecision = result.vocoderPrecision
-        let stages = result.stageMilliseconds
+        return KokoroAneSynthesisResult(
+            samples: result.samples, sampleRate: KokoroAneConstants.sampleRate,
+            encoderTokens: encoded.inputIds.count, acousticFrames: result.acousticFrames,
+            timings: Self.stageTimings(result.stageMilliseconds), inputIds: encoded.inputIds,
+            predictedDurations: result.durationFrames, usedFastVocoder: result.usedFastVocoder)
+    }
+
+    /// The per-stage timings a v3 pass reports, from the pipeline's stage keys.
+    static func stageTimings(_ stages: [String: Double]) -> KokoroAneStageTimings {
         var timings = KokoroAneStageTimings()
         timings.albert = stages.filter { $0.key == "Albert" || $0.key.hasPrefix("Albert_") }.values.reduce(0, +)
         timings.postAlbert = stages["PostAlbert", default: 0]
@@ -601,10 +630,7 @@ public actor KokoroAneModelStore {
         timings.generator =
             stages["SourceGenerator", default: 0] + stages["FoldedInputs", default: 0]
             + stages["FoldedGenerator", default: 0] + stages["FoldedTail", default: 0]
-        return KokoroAneSynthesisResult(
-            samples: result.samples, sampleRate: KokoroAneConstants.sampleRate,
-            encoderTokens: inputIds.count, acousticFrames: result.acousticFrames, timings: timings,
-            inputIds: inputIds, predictedDurations: result.durationFrames, usedFastVocoder: result.usedFastVocoder)
+        return timings
     }
 
     /// Legacy: the model loaded for `stage`. For `.vocoder` this is the preloaded bundle; a pass takes its

@@ -19,7 +19,7 @@ import Foundation
 ///
 /// Adapted from mattmireles/kokoro-coreml `scripts/probe_generator_ane_fold.py` (Apache-2.0).
 /// Export and parity checks: model-lab `models/kokoro-ane-fold`.
-struct KokoroAneV3FoldedGenerator {
+struct KokoroAneV3FoldedGenerator: Sendable {
     /// `ups[0]` rate: one x_pre frame becomes 10 stage-1 samples.
     static let stage1Rate = 10
     /// `ups[0] * ups[1]`: one x_pre frame becomes 60 stage-2 frames.

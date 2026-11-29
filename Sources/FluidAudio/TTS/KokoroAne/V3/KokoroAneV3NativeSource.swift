@@ -5,8 +5,8 @@ import Foundation
 /// Native equivalent of the toolkit's deterministic CoreMLSineGenV2 and forward STFT.
 /// Inspired by mattmireles/kokoro-coreml's vDSP source/STFT separation (Apache-2.0).
 /// Uses checkpoint-exported DFT coefficients and retains our deterministic noise convention.
-struct KokoroAneV3NativeSource {
-    struct Parameters: Decodable {
+struct KokoroAneV3NativeSource: Sendable {
+    struct Parameters: Decodable, Sendable {
         let linearWeights: [Float]
         let linearBias: Float
         let realBasis: [Float]

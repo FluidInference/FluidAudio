@@ -19,7 +19,9 @@ public struct KokoroAneStageTimings: Sendable, Equatable {
     /// input folding and host iSTFT tail; zero on the original vocoder path.
     public var generator: Double = 0
 
-    /// Sum of all stages, in milliseconds.
+    /// Sum of all stages, in milliseconds. On v3 the native source runs beside the decoder and, in a
+    /// chunked text request, one chunk's front stages beside the previous chunk's decode; each stage
+    /// counts its own time, so the sum can exceed the wall time.
     public var totalMs: Double {
         albert + postAlbert + alignment + prosody + noise + vocoder + tail + nativeSource + decoder + generator
     }
