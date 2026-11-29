@@ -349,8 +349,8 @@ struct KokoroAneV3FoldedGenerator: Sendable {
     }
 
     /// Buckets whose package (`KokoroGeneratorFold_<bucket>.mlmodelc` or `.mlpackage`) is in `directory`:
-    /// the pinned 120/160/200 and any other pair an app or a later release puts beside them
-    /// (`KokoroAneV3Assets.optionalBucketPairs`). A source package is compiled on first load like the
+    /// the pinned seven (`KokoroAneV3Assets.bucketPairs`) and any other pair an app or a later release puts
+    /// beside them. A source package is compiled on first load like the
     /// `fast/` and `decoder/` stages (`KokoroAneV3Pipeline.loadModel`), and the compiled bundle is loaded
     /// from then on; the pipeline loads each bucket's package on the first request that lands in it.
     static func buckets(in directory: URL) -> [Int] {

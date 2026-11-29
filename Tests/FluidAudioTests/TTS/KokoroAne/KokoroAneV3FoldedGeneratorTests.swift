@@ -178,10 +178,10 @@ final class KokoroAneV3FoldedGeneratorTests: XCTestCase {
     }
 
     /// The folded route needs the decoder buckets and the native source but not the SourceGenerator.
-    /// Manifest selection per route. The folded route takes the decoders and the three pinned fold
+    /// Manifest selection per route. The folded route takes the decoders and the seven pinned fold
     /// packages, not the SourceGenerator; the GPU route takes the SourceGenerator and the decoders, never
     /// the fold packages; the base chain takes neither. A manifest with the English language tag must pin
-    /// the 128-token Albert, the 160-frame decoder and the fold packages; the Japanese one need not.
+    /// the 128-token Albert and the decoder and fold package of every pinned bucket; the Japanese one need not.
     func testFoldedRouteSelectsTheDecoderAndFoldAssets() throws {
         for path in ["decoder/KokoroDecoderPre_120.mlpackage/Manifest.json", "fast/native-source.json"] {
             XCTAssertTrue(KokoroAneV3Assets.isDecoderFile(path), path)
@@ -196,8 +196,11 @@ final class KokoroAneV3FoldedGeneratorTests: XCTestCase {
             "fast/KokoroAlbert_32", "fast/KokoroAlbert_64", "fast/KokoroSourceGenerator",
             "decoder/KokoroDecoderPre_120", "decoder/KokoroDecoderPre_200",
         ]
-        let english =
-            shared + ["fast/KokoroAlbert_128", "decoder/KokoroDecoderPre_160"] + KokoroAneV3Assets.foldPackages
+        XCTAssertEqual(KokoroAneV3Assets.requiredPackages(language: "ja"), shared)
+        let english = KokoroAneV3Assets.requiredPackages(language: "en")
+        let decoders = Set(
+            KokoroAneV3Assets.bucketPairs.map { "decoder/KokoroDecoderPre_\($0).mlpackage/Manifest.json" })
+        XCTAssertEqual(decoders.count, 7)
         func makeManifest(language: String, packages: [String]) throws -> (KokoroAneV3Assets.Manifest, Int) {
             let files =
                 (packages.map { $0 + ".mlpackage/Manifest.json" }
@@ -221,30 +224,34 @@ final class KokoroAneV3FoldedGeneratorTests: XCTestCase {
             return Set(files.map(\.path))
         }
         let fold = Set(KokoroAneV3Assets.foldPackages.map { $0 + ".mlpackage/Manifest.json" })
-        XCTAssertEqual(fold.count, 3)
+        XCTAssertEqual(fold.count, 7)
         let gpu = try paths(fastVocoder: true, foldedGenerator: false)
         XCTAssertEqual(gpu.count, selectable - fold.count)
         XCTAssertTrue(gpu.isDisjoint(with: fold), "the GPU route never fetches the fold packages")
+        XCTAssertTrue(gpu.isSuperset(of: decoders), "the GPU route fetches every decoder bucket")
         XCTAssertEqual(try paths(fastVocoder: true, foldedGenerator: true), gpu)
         let folded = try paths(fastVocoder: false, foldedGenerator: true)
         XCTAssertTrue(folded.isSuperset(of: fold), "the folded route fetches every fold package")
+        XCTAssertTrue(folded.isSuperset(of: decoders), "the folded route fetches every decoder bucket")
         XCTAssertEqual(folded.count, selectable - 1)
         XCTAssertEqual(gpu.subtracting(folded), ["fast/KokoroSourceGenerator.mlpackage/Manifest.json"])
         XCTAssertEqual(folded.subtracting(gpu), fold)
         let base = try paths(fastVocoder: false, foldedGenerator: false)
         XCTAssertTrue(base.isDisjoint(with: fold))
+        XCTAssertTrue(base.isDisjoint(with: decoders), "the base chain fetches no decoder bucket")
         XCTAssertEqual(
             gpu.subtracting(base),
-            [
-                "fast/KokoroSourceGenerator.mlpackage/Manifest.json", "fast/native-source.json",
-                "decoder/KokoroDecoderPre_120.mlpackage/Manifest.json",
-                "decoder/KokoroDecoderPre_160.mlpackage/Manifest.json",
-                "decoder/KokoroDecoderPre_200.mlpackage/Manifest.json",
-            ])
+            decoders.union(["fast/KokoroSourceGenerator.mlpackage/Manifest.json", "fast/native-source.json"]))
         XCTAssertTrue(base.contains("fast/KokoroAlbert_128.mlpackage/Manifest.json"))
-        // The English manifest must pin the new packages; the Japanese one is complete with the shared five.
+        // The English manifest must pin every package, the 100/140/180/240 pairs of `8707eee7` included; the
+        // Japanese one is complete with the shared five.
         let (incomplete, _) = try makeManifest(language: "en", packages: shared)
         XCTAssertThrowsError(try KokoroAneV3Assets.selectedFiles(incomplete, fastVocoder: false))
+        let (previousPin, _) = try makeManifest(
+            language: "en",
+            packages: shared + ["fast/KokoroAlbert_128", "decoder/KokoroDecoderPre_160"]
+                + [120, 160, 200].map { "fold/KokoroGeneratorFold_\($0)" })
+        XCTAssertThrowsError(try KokoroAneV3Assets.selectedFiles(previousPin, fastVocoder: false))
         let (japanese, _) = try makeManifest(language: "ja", packages: shared)
         XCTAssertEqual(
             Set(try KokoroAneV3Assets.selectedFiles(japanese, fastVocoder: false, foldedGenerator: true).map(\.path)),
@@ -676,8 +683,8 @@ final class KokoroAneV3FoldedGeneratorTests: XCTestCase {
         XCTAssertEqual(middle.loadedBuckets, [], "buckets load on first use")
         let wide = try pipeline(decoderDirectory: wideOnly)
         XCTAssertEqual(wide.foldedBuckets, [120, 200])
-        // The smallest bucket on disk that holds the frames (160 with the pinned pairs, 140 with the
-        // optional 100-240 pairs beside them), against the 200 bucket.
+        // The smallest bucket on disk that holds the frames (140 with the seven pinned pairs, 160 with
+        // the 120/160/200 of `7b391e2d`), against the 200 bucket.
         let narrowBucket = try XCTUnwrap(
             KokoroAneV3Pipeline.bucket(fitting: reference.acousticFrames, in: middle.foldedBuckets))
         XCTAssertLessThan(narrowBucket, 200)

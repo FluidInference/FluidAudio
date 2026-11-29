@@ -21,8 +21,8 @@ final class KokoroAneV3LazyBucketTests: XCTestCase {
         }
     }
 
-    /// 91 phonemes, 226 frames (5.65 s) at speed 1 on the English frontend: above the pinned 200-frame
-    /// bucket, within the optional 240 one.
+    /// 91 phonemes, 226 frames (5.65 s) at speed 1 on the English frontend: above the 200-frame bucket,
+    /// within the 240 one (pinned since `8707eee7`).
     static let longSentence =
         "But it is, returned she, for Missus Long has just been here, and she told me all about it."
 
@@ -132,9 +132,9 @@ final class KokoroAneV3LazyBucketTests: XCTestCase {
         await manager.cleanup()
     }
 
-    /// A 5-6 s sentence (201-240 frames) takes the optional 240 bucket where it is on disk and speaks
-    /// like the base chain it replaces: the folded generator (Metal-free route) or the fast generator (GPU
-    /// route) against the base Noise/Vocoder/Tail chain, which the pinned 120/160/200 set sent it to.
+    /// A 5-6 s sentence (201-240 frames) takes the 240 bucket where it is on disk and speaks like the base
+    /// chain it replaces: the folded generator (Metal-free route) or the fast generator (GPU route) against
+    /// the base Noise/Vocoder/Tail chain, which the 120/160/200 set of `7b391e2d` sent it to.
     /// The two fp16 generators differ by phase noise that the raw waveform correlation sums over the
     /// sentence (0.986-0.996 over four sentences of 133-226 frames on an M5 Pro, 15-21 dB SNR between
     /// them, the 240 package itself at 45 dB against fp32 PyTorch in model-lab), so the check is the

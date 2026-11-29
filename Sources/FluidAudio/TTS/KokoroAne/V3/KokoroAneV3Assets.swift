@@ -5,13 +5,16 @@ import Foundation
 /// Pinned source-package downloads, compiled locally by the v3 runtime.
 /// Kept separate from legacy caches so different checkpoints cannot be mixed.
 enum KokoroAneV3Assets {
-    /// The pinned `ANE-v3` release. `7b391e2d` adds the 128-token Albert, the 160-frame decoder and the
-    /// `fold/` packages to `6c0750dd` in the English manifest; the Japanese and Mandarin manifests are the
-    /// `6c0750dd` files, so an existing cache is adopted by ``adoptEarlierRelease(directory:)``.
-    static let revision = "7b391e2db8bb430c1932089b62d6ac4ef4f2ae89"
-    /// Releases this one only extends (no file changed or removed): their cache root is renamed to
-    /// ``revision`` once instead of being fetched again (200-490 MB per language).
-    static let earlierRevisions = ["6c0750dd02ef9d981fb82f147d784a3f171755ee"]
+    /// The pinned `ANE-v3` release. `8707eee7` adds the 100/140/180/240 decoder and fold pairs to `7b391e2d`
+    /// (which added the 128-token Albert, the 160-frame decoder and the first `fold/` packages to `6c0750dd`)
+    /// in the English manifest alone; the Japanese and Mandarin manifests are still the `6c0750dd` files, so
+    /// an existing cache is adopted by ``adoptEarlierRelease(directory:)``.
+    static let revision = "8707eee7982d47e7d8010b20af482dff78ef3ca4"
+    /// Releases this one only extends (no file changed or removed), newest first: their cache root is
+    /// renamed to ``revision`` once instead of being fetched again (200-800 MB per language).
+    static let earlierRevisions = [
+        "7b391e2db8bb430c1932089b62d6ac4ef4f2ae89", "6c0750dd02ef9d981fb82f147d784a3f171755ee",
+    ]
     static let baseRevision = "006395f65025af251858b1ab0a7178a6a1e73f9f"
     /// The fp32 `KokoroVocoder_v2` (#1135) was published after ``baseRevision`` was pinned, so it is
     /// fetched from its own immutable revision (the commit that added it to `ANE`, `ANE-ja` and
@@ -96,7 +99,8 @@ enum KokoroAneV3Assets {
     }
 
     /// One-time migration from an ``earlierRevisions`` cache: when `ANE-v3/<revision>/` does not exist
-    /// yet and `ANE-v3/<earlier>/` does, the earlier root is renamed, every language in it at once.
+    /// yet and `ANE-v3/<earlier>/` does, the earlier root is renamed, every language in it at once; the
+    /// newest earlier root found is taken, so a cache two releases old moves straight to ``revision``.
     /// Correct because the current release only adds files to the earlier one: the base stages and
     /// voices come from ``baseRevision`` either way, ``ensure(variant:directory:fastVocoder:foldedGenerator:fp32Vocoder:)``
     /// re-fetches the manifest and verifies every file it keeps against the new hashes (a compiled bundle
@@ -237,37 +241,32 @@ enum KokoroAneV3Assets {
         path.hasPrefix("fold/")
     }
 
-    /// The fold packages the English manifest pins at ``revision``, one per published decoder bucket.
-    static let foldPackages = [
-        "fold/KokoroGeneratorFold_120", "fold/KokoroGeneratorFold_160", "fold/KokoroGeneratorFold_200",
-    ]
-
     /// Decoder buckets (acoustic frames) whose `decoder/KokoroDecoderPre_<bucket>` and
-    /// `fold/KokoroGeneratorFold_<bucket>` pairs are not pinned by ``revision`` but are served when they
-    /// are on disk: `KokoroAneV3Pipeline` discovers every pair in the cache and loads each on first use,
-    /// and the text API packs sentences up to the largest one. Exported by model-lab
-    /// `models/kokoro-ane-fold` with the published 120/160/200 recipe (fold latency 0.26 ms per frame,
-    /// no fixed cost, M5 Pro).
-    // TODO(next ANE-v3 pin): the 100/140/180/240 pairs are being uploaded to
-    // FluidInference/kokoro-82m-coreml `ANE-v3/decoder` and `ANE-v3/fold`. When the English manifest
-    // that lists them is pinned, move them into `requiredPackages(language: "en")` and `foldPackages`
-    // (and `manifestHash(.english)`), so `ensure` fetches them; until then they only run from disk.
-    static let optionalBucketPairs = [100, 140, 180, 240]
+    /// `fold/KokoroGeneratorFold_<bucket>` pairs the English manifest pins at ``revision``: every 20 frames
+    /// (0.5 s) from 100 to 200, then 240 (6 s). `KokoroAneV3Pipeline` discovers every pair in the cache
+    /// and loads each on first use, and the text API packs sentences up to the largest one. Exported by
+    /// model-lab `models/kokoro-ane-fold` with the published 120/160/200 recipe (fold latency 0.26 ms per
+    /// frame, no fixed cost, M5 Pro).
+    static let bucketPairs = [100, 120, 140, 160, 180, 200, 240]
+
+    /// The fold packages the English manifest pins at ``revision``, one per bucket in ``bucketPairs``.
+    static let foldPackages = bucketPairs.map { "fold/KokoroGeneratorFold_\($0)" }
 
     /// Source packages a manifest must pin. Every language has the original five; the English manifest
-    /// (shared by Spanish and French) also pins what `7b391e2d` added: the 128-token Albert, the 160-frame
-    /// decoder and ``foldPackages``. The Japanese manifest predates them, and Mandarin runs a different
-    /// checkpoint (v1.1-zh), which the fold packages do not hold. Any other `decoder/` or `fold/` package
-    /// a manifest lists is fetched too (``selectedFiles(_:fastVocoder:foldedGenerator:)``), and any pair
-    /// on disk is served (``optionalBucketPairs``), so a later release can add buckets without a code
-    /// change here beyond the pin.
+    /// (shared by Spanish and French) also pins the 128-token Albert (since `7b391e2d`) and the decoder and
+    /// fold packages of every bucket in ``bucketPairs`` (the seven pairs since `8707eee7`). The Japanese
+    /// manifest predates them, and Mandarin runs a different checkpoint (v1.1-zh), which the fold packages
+    /// do not hold. Any other `decoder/` or `fold/` package a manifest lists is fetched too
+    /// (``selectedFiles(_:fastVocoder:foldedGenerator:)``), and any pair on disk is served, so a later
+    /// release can add buckets without a code change here beyond the pin.
     static func requiredPackages(language: String) -> [String] {
         let shared = [
             "fast/KokoroAlbert_32", "fast/KokoroAlbert_64", "fast/KokoroSourceGenerator",
             "decoder/KokoroDecoderPre_120", "decoder/KokoroDecoderPre_200",
         ]
         guard language == "en" else { return shared }
-        return shared + ["fast/KokoroAlbert_128", "decoder/KokoroDecoderPre_160"] + foldPackages
+        let decoders = bucketPairs.map { "decoder/KokoroDecoderPre_\($0)" }.filter { !shared.contains($0) }
+        return shared + ["fast/KokoroAlbert_128"] + decoders + foldPackages
     }
 
     /// Manifest files a routing needs, besides `vocab.json` and the bundled voices: `fastVocoder` (GPU
@@ -294,11 +293,11 @@ enum KokoroAneV3Assets {
     }
 
     /// SHA-256 of the variant's `manifest.json` at ``revision``. Only the English manifest changed in
-    /// `7b391e2d` (128 entries); the Japanese and Mandarin ones are the `6c0750dd` files.
+    /// `8707eee7` (152 entries, 128 in `7b391e2d`); the Japanese and Mandarin ones are the `6c0750dd` files.
     static func manifestHash(_ variant: KokoroAneVariant) -> String {
         switch assetVariant(variant) {
         case .english, .spanish, .french:
-            return "bcc0e36d7b97d78591c7f347cc7c0fcdeeb7f8ca3c957f02b8d28cefc5b3ef4b"
+            return "8c832ff9daa04c638ec32e39a3edf795612a63e13ff102181e69a918a2551367"
         case .japanese: return "588ef27b57d604b66f4b45a13f1ec2d03f42dbf2df64bae09574c586bf3a58db"
         case .mandarin: return "b27d67089f99d4de1d965d349a619c04d08acf1a16e917223864ae479c0f9702"
         }

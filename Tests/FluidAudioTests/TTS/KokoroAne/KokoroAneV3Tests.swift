@@ -18,13 +18,16 @@ final class KokoroAneV3Tests: XCTestCase {
         XCTAssertEqual(KokoroAneModelStore(version: .v3).version, .v3)
     }
 
-    /// HF `7b391e2d` adds the 128-token Albert, the 160-frame decoder and the fold packages to the `6c0750dd`
-    /// release in the English manifest alone; the Japanese and Mandarin manifests are the `6c0750dd` files.
-    func testPinnedReleaseExtendsTheEarlierOne() {
-        XCTAssertEqual(KokoroAneV3Assets.revision, "7b391e2db8bb430c1932089b62d6ac4ef4f2ae89")
-        XCTAssertEqual(KokoroAneV3Assets.earlierRevisions, ["6c0750dd02ef9d981fb82f147d784a3f171755ee"])
+    /// HF `8707eee7` adds the 100/140/180/240 decoder and fold pairs to `7b391e2d` (which added the 128-token
+    /// Albert, the 160-frame decoder and the 120/160/200 fold packages to `6c0750dd`) in the English manifest
+    /// alone; the Japanese and Mandarin manifests are the `6c0750dd` files.
+    func testPinnedReleaseExtendsTheEarlierOnes() {
+        XCTAssertEqual(KokoroAneV3Assets.revision, "8707eee7982d47e7d8010b20af482dff78ef3ca4")
         XCTAssertEqual(
-            KokoroAneV3Assets.manifestHash(.english), "bcc0e36d7b97d78591c7f347cc7c0fcdeeb7f8ca3c957f02b8d28cefc5b3ef4b"
+            KokoroAneV3Assets.earlierRevisions,
+            ["7b391e2db8bb430c1932089b62d6ac4ef4f2ae89", "6c0750dd02ef9d981fb82f147d784a3f171755ee"])
+        XCTAssertEqual(
+            KokoroAneV3Assets.manifestHash(.english), "8c832ff9daa04c638ec32e39a3edf795612a63e13ff102181e69a918a2551367"
         )
         for shared in [KokoroAneVariant.spanish, .french] {
             XCTAssertEqual(KokoroAneV3Assets.manifestHash(shared), KokoroAneV3Assets.manifestHash(.english))
@@ -39,12 +42,21 @@ final class KokoroAneV3Tests: XCTestCase {
         let shared = KokoroAneV3Assets.requiredPackages(language: "ja")
         XCTAssertEqual(KokoroAneV3Assets.requiredPackages(language: "zh"), shared)
         XCTAssertEqual(shared.count, 5)
+        XCTAssertEqual(KokoroAneV3Assets.bucketPairs, [100, 120, 140, 160, 180, 200, 240])
         XCTAssertEqual(
             Set(english).subtracting(shared),
-            Set(["fast/KokoroAlbert_128", "decoder/KokoroDecoderPre_160"] + KokoroAneV3Assets.foldPackages))
+            Set(
+                ["fast/KokoroAlbert_128"] + [100, 140, 160, 180, 240].map { "decoder/KokoroDecoderPre_\($0)" }
+                    + KokoroAneV3Assets.foldPackages))
+        XCTAssertEqual(english.count, Set(english).count, "no package is required twice")
         XCTAssertEqual(
             KokoroAneV3Assets.foldPackages.map { Int($0.dropFirst("fold/KokoroGeneratorFold_".count)) },
-            [120, 160, 200])
+            KokoroAneV3Assets.bucketPairs)
+        // Every pinned pair has both halves required, and the English manifest does pin them.
+        for bucket in KokoroAneV3Assets.bucketPairs {
+            XCTAssertTrue(english.contains("decoder/KokoroDecoderPre_\(bucket)"), "\(bucket)")
+            XCTAssertTrue(english.contains("fold/KokoroGeneratorFold_\(bucket)"), "\(bucket)")
+        }
     }
 
     /// A cache from the earlier release is renamed to the new revision once, every language at a time,
@@ -91,6 +103,44 @@ final class KokoroAneV3Tests: XCTestCase {
         try write("stray", to: earlier)
         XCTAssertNil(try KokoroAneV3Assets.adoptEarlierRelease(directory: directory))
         XCTAssertFalse(exists(current))
+    }
+
+    /// A cache two releases old (`6c0750dd`, before the first fold packages) moves straight to the pinned
+    /// root, and when more than one earlier root is on disk the newest one is adopted and the rest left alone.
+    func testAdoptsTheNewestEarlierReleaseAcrossTheChain() throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(
+            "kokoro-v3-adopt-chain-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let releases = try KokoroAneV3Assets.releasesDirectory(directory: directory)
+        let current = releases.appendingPathComponent(KokoroAneV3Assets.revision, isDirectory: true)
+        let earlier = KokoroAneV3Assets.earlierRevisions.map { releases.appendingPathComponent($0, isDirectory: true) }
+        XCTAssertEqual(earlier.count, 2)
+        func write(_ text: String, to url: URL) throws {
+            try FileManager.default.createDirectory(
+                at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
+            try Data(text.utf8).write(to: url)
+        }
+        func exists(_ url: URL) -> Bool { FileManager.default.fileExists(atPath: url.path) }
+        // Oldest release alone: renamed directly to the pinned revision, skipping the one in between.
+        try write(
+            "oldest", to: earlier[1].appendingPathComponent("en/fold/KokoroGeneratorFold_120.mlmodelc/coremldata.bin"))
+        XCTAssertEqual(
+            try KokoroAneV3Assets.adoptEarlierRelease(directory: directory), KokoroAneV3Assets.earlierRevisions[1])
+        XCTAssertFalse(exists(earlier[1]))
+        XCTAssertFalse(exists(earlier[0]))
+        XCTAssertTrue(
+            KokoroAneV3Assets.isCompiledBundle(
+                at: current.appendingPathComponent("en/fold/KokoroGeneratorFold_120.mlmodelc")))
+        // Both earlier releases on disk: the newest wins, the oldest is left where it is.
+        try FileManager.default.removeItem(at: current)
+        try write("newer", to: earlier[0].appendingPathComponent("en/manifest.json"))
+        try write("oldest", to: earlier[1].appendingPathComponent("en/manifest.json"))
+        XCTAssertEqual(
+            try KokoroAneV3Assets.adoptEarlierRelease(directory: directory), KokoroAneV3Assets.earlierRevisions[0])
+        XCTAssertEqual(try Data(contentsOf: current.appendingPathComponent("en/manifest.json")), Data("newer".utf8))
+        XCTAssertFalse(exists(earlier[0]))
+        XCTAssertEqual(try Data(contentsOf: earlier[1].appendingPathComponent("en/manifest.json")), Data("oldest".utf8))
+        XCTAssertNil(try KokoroAneV3Assets.adoptEarlierRelease(directory: directory))
     }
 
     func testRejectsUnsafeManifestPathsAndWrongLanguageVoices() throws {
@@ -294,7 +344,7 @@ final class KokoroAneV3Tests: XCTestCase {
         let fox = "ðə kwɪk bɹaʊn fɑːks dʒʌmps oʊvɚ ðə leɪzi dɑːɡ."
         var parts: [KokoroAneSynthesisResult] = []
         // Uses the SDK's downloader, source-package compilation, vocab and voice indexing. Three foxes
-        // (~140 phonemes, ~345 frames) are above every decoder bucket on disk, the optional 240 included.
+        // (~140 phonemes, ~345 frames) are above every decoder bucket on disk, the pinned 240 included.
         let foxes = [fox, fox, fox].joined(separator: " ")
         for (phonemes, speed, fast) in [(hello, Float(1), true), (fox, 1, true), (fox, 0.7, true), (foxes, 1, false)] {
             let result = try await english.synthesizeFromPhonemesDetailed(phonemes, speed: speed)

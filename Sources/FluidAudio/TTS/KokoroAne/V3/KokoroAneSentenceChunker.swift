@@ -23,7 +23,7 @@ public enum KokoroAneChunkPolicy: Sendable, Equatable {
 /// base Noise/Vocoder/Tail chain's ~0.9 ms per frame, which also scales worse than linearly with length.
 /// The frames are only known after PostAlbert, so the text API packs sentences by predicted frames
 /// (``estimatedFrames(phonemes:speed:)``) up to the largest bucket on disk: 240 frames (6 s) with the
-/// 100-240 pairs, 200 with the pinned 120/160/200 (``KokoroAneV3Assets/optionalBucketPairs``). A chunk
+/// pinned 100-240 pairs (``KokoroAneV3Assets/bucketPairs``), 200 with the 120/160/200 of `7b391e2d`. A chunk
 /// whose real frames overshoot the bucket set takes the base chain, correct and slower; one under its
 /// estimate takes the smallest bucket that holds it. ``v3MaxPhonemes`` is the cap where no frame estimate
 /// applies: the Japanese and Mandarin frontends (not calibrated) and a route without decoder buckets.
