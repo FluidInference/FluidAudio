@@ -10,6 +10,13 @@ import Foundation
 /// schema is `{ lower: [String: [String]], caseSensitive: [String:
 /// [String]] }`; consumers pass an `allowedTokens` set so phonemes outside
 /// the target backend's character vocab are filtered out at load time.
+///
+/// The JSON decode plus filter takes ~470 ms for the 10 MB English file, so
+/// after a successful load the filtered maps are written next to the JSON as
+/// a ``LexiconDerivedCache`` keyed by the JSON bytes and the token filter, and
+/// later loads read that in one pass (~50 ms). The derived file is a pure
+/// function of the JSON and `allowedTokens`, so the maps are the same either
+/// way; a missing, stale or corrupt derived file falls back to the JSON.
 public actor LexiconAssetCache {
 
     private static let logger = AppLogger(category: "LexiconAssetCache")
@@ -17,6 +24,13 @@ public actor LexiconAssetCache {
     private var wordToPhonemes: [String: [String]] = [:]
     private var caseSensitiveWordToPhonemes: [String: [String]] = [:]
     private var isLoaded = false
+
+    /// Where the last successful ``ensureLoaded(kokoroDirectory:allowedTokens:fileName:)`` read its maps.
+    enum Source: Equatable, Sendable {
+        case json
+        case derivedCache
+    }
+    private(set) var lastSource: Source?
 
     private struct CachePayload: Codable {
         let lower: [String: [String]]
@@ -47,7 +61,19 @@ public actor LexiconAssetCache {
         }
 
         do {
-            let data = try Data(contentsOf: cacheURL)
+            let data = try Data(contentsOf: cacheURL, options: .mappedIfSafe)
+            let key = LexiconDerivedCache.Key(json: data, allowedTokens: allowedTokens)
+            let derivedURL = LexiconDerivedCache.url(for: cacheURL, key: key)
+            if let derived = LexiconDerivedCache.load(from: derivedURL, key: key), !derived.lower.isEmpty {
+                wordToPhonemes = derived.lower
+                caseSensitiveWordToPhonemes = derived.caseSensitive
+                isLoaded = true
+                lastSource = .derivedCache
+                Self.logger.info(
+                    "Loaded lexicon cache: \(derived.lower.count) entries (derived \(derivedURL.lastPathComponent))")
+                return
+            }
+
             let payload = try JSONDecoder().decode(CachePayload.self, from: data)
             let filteredLower = payload.lower.mapValues {
                 $0.filter { allowedTokens.contains($0) }
@@ -64,7 +90,9 @@ public actor LexiconAssetCache {
             wordToPhonemes = filteredLower
             caseSensitiveWordToPhonemes = filteredCase
             isLoaded = true
+            lastSource = .json
             Self.logger.info("Loaded lexicon cache: \(filteredLower.count) entries")
+            LexiconDerivedCache.write((filteredLower, filteredCase), key: key, to: derivedURL)
         } catch let error as TTSError {
             throw error
         } catch {
