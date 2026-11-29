@@ -32,7 +32,8 @@ public struct KokoroAneComputeUnits: Sendable, Equatable {
 
     public init(
         albert: MLComputeUnits = .cpuAndNeuralEngine,
-        postAlbert: MLComputeUnits = .cpuAndNeuralEngine,
+        // `.cpuOnly`, like the shipped presets: see the PostAlbert note on `aneTailGpu`.
+        postAlbert: MLComputeUnits = .cpuOnly,
         alignment: MLComputeUnits = .cpuAndNeuralEngine,
         prosody: MLComputeUnits = .cpuAndNeuralEngine,
         // Noise defaults to GPU: the stage is all-fp32 (its sin(cumsum)
@@ -109,8 +110,20 @@ public struct KokoroAneComputeUnits: Sendable, Equatable {
     /// MLComputePlan places 239/239 ops on GPU at 1.9-3.3x the CPU speed
     /// (28.9 vs 55.8 ms at T2=400), ~10% of en synth / ~15% of zh. Same
     /// fp32 math, so output is unchanged.
+    ///
+    /// PostAlbert is `.cpuOnly` in both presets. Under `.cpuAndNeuralEngine`
+    /// the compute plan already puts 100% of it on the CPU (#1135), but as a
+    /// CPU fallback inside an ANE program, and that path fails on the second
+    /// and later calls at 48 tokens (`Tile: Shape deduction failed as
+    /// reps[0]=<garbage>`, or a workspace allocation of hundreds of GB):
+    /// #1155 and #1200 on iOS 27.2, and reproduced on an M2 Pro / macOS
+    /// 26.3 (first call fine, every later one fails). 48 is the graph's
+    /// default flexible shape (`input_ids [1, 48]`), the same trigger as the
+    /// Alignment trap in #1172. Plain `.cpuOnly` runs the same ops with no
+    /// failures and no measurable cost (median 6.3 ms either way over 300
+    /// calls on the M2 Pro).
     public static let aneTailGpu = KokoroAneComputeUnits(
-        albert: .cpuAndNeuralEngine, postAlbert: .cpuAndNeuralEngine,
+        albert: .cpuAndNeuralEngine, postAlbert: .cpuOnly,
         alignment: .cpuAndNeuralEngine, prosody: .cpuAndNeuralEngine,
         noise: .cpuAndGPU, vocoder: .cpuAndNeuralEngine,
         tail: .cpuAndGPU
@@ -125,7 +138,7 @@ public struct KokoroAneComputeUnits: Sendable, Equatable {
     /// not confined to 26.x. Short-run field validation on iPadOS 27.0 showed
     /// imperceptible perf cost; long sessions are the open risk.
     public static let aneTailCpu = KokoroAneComputeUnits(
-        albert: .cpuAndNeuralEngine, postAlbert: .cpuAndNeuralEngine,
+        albert: .cpuAndNeuralEngine, postAlbert: .cpuOnly,
         alignment: .cpuAndNeuralEngine, prosody: .cpuAndNeuralEngine,
         noise: .cpuOnly, vocoder: .cpuAndNeuralEngine,
         tail: .cpuOnly
