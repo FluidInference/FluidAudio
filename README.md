@@ -725,7 +725,7 @@ cd Examples/PhononDemo && swift run -c release PhononDemo
 ### KokoroAne
 
 Kokoro ANE v3 is available in **v0.17.6** for English, Japanese and Mandarin,
-with native text frontends. Opt in with `version: .v3`; existing callers keep
+with native text frontends, and runs Spanish and French on the English assets. Opt in with `version: .v3`; existing callers keep
 `.legacy`. V3 requires macOS 15 / iOS 18 and combines CPU/ANE model stages,
 a CPU/GPU generator and native Accelerate DSP. It is not ANE-only or `.all`.
 

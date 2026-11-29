@@ -11,8 +11,8 @@ Core ML chooses hardware within each requested compute-unit policy; this
 is not an ANE-only runtime. V3 accepts the default compute policy,
 `.aneTailGpu` or `.aneTailCpu`, and follows the same OS-dependent default as
 the legacy chain: GPU on OS 26 and earlier, Metal-free on OS 27+ (#1103).
-Spanish and French remain supported by `.legacy`; requesting them with `.v3`
-fails before downloading.
+Spanish and French run on the English v3 assets with their own voices and text
+frontends, as they share the English bundle in the legacy chain.
 
 ### Compute routing and measured latency
 
@@ -75,6 +75,8 @@ The SDK downloads the following immutable release from
 | English | `ANE-v3` | `af_heart` | `af_bella`, `am_adam`, `am_michael` |
 | Japanese | `ANE-v3/ja` | `jf_alpha` | `jf_gongitsune`, `jf_nezumi`, `jm_kumo` |
 | Mandarin | `ANE-v3/zh` | `zf_001` | `zf_002`, `zm_009`, `zm_010` |
+| Spanish | `ANE-v3` (English assets) | `ef_dora` | `em_alex`, `em_santa` |
+| French | `ANE-v3` (English assets) | `ff_siwis` | |
 
 V3 checks the pinned manifest and model-file hashes, fetches its pinned
 seven-stage dependencies, and compiles source `.mlpackage` files on the
@@ -86,10 +88,10 @@ halve the on-disk footprint (#1043). A compiled bundle that later fails to
 load is discarded: the source is recompiled on the spot, or, if it was
 deleted, fetched and compiled again on the next load. Its cache
 is separate from legacy assets:
-`<Models>/kokoro-82m-coreml/ANE-v3/<release revision>/<en|ja|zh>/`.
-Passing `directory:` overrides the `<Models>` root. Voice packs download
-on demand; English JSON voice rows are converted to the runtime's binary
-layout. The text-frontend assets (English BART G2P + Misaki lexicon cache,
+`<Models>/kokoro-82m-coreml/ANE-v3/<release revision>/<en|ja|zh>/`, with
+Spanish and French in `en/`. Passing `directory:` overrides the `<Models>` root.
+Voice packs download on demand; English, Spanish and French JSON voice rows are
+converted to the runtime's binary layout. The text-frontend assets (English BART G2P + Misaki lexicon cache,
 French CharsiuG2P + lexicon, Spanish lexicon) follow the same root, under
 `<Models>/kokoro/`, so an app that passes `directory:` keeps every
 Kokoro file under it (#1023).
@@ -153,7 +155,7 @@ default routing; set `KOKORO_V3_TEST_UNITS=aneTailGpu` or `aneTailCpu` to run
 the other one (the GPU route aborts on some macOS 27.0.1 Macs, #1103), or `cpuStages`
 for the OS default with PostAlbert and Alignment on the CPU. It covers
 both fast decoder sizes (GPU routing), dynamic/long-input fallback, alternate voices, reload,
-English, Mandarin and Japanese text, and explicit phoneme input. Local Apple Silicon
+English, Mandarin, Japanese, Spanish and French text, and explicit phoneme input. Local Apple Silicon
 checks are development evidence. The dedicated workflow builds for iOS devices
 and runs API/frontend tests in an iPhone simulator. Neither simulator tests nor
 compilation validate physical-device ANE/GPU inference or sustained stability.

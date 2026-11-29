@@ -231,7 +231,6 @@ public actor KokoroAneModelStore {
             guard #available(macOS 15, iOS 18, tvOS 18, *) else {
                 throw KokoroAneError.inputProcessingFailed("ANE-v3 requires macOS 15 / iOS 18 or newer")
             }
-            try KokoroAneV3Assets.validateVariant(variant)
             guard vocoderPrecision == .float16 else {
                 throw KokoroAneError.inputProcessingFailed("ANE-v3 does not support the fp32 vocoder yet (#1135)")
             }
