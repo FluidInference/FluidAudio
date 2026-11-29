@@ -13,13 +13,24 @@ final class KokoroAneSentenceChunkerTests: XCTestCase {
         + "ɹˈIs ɪz ˈɔfᵊn sˈɜɹvd ɪn ɹˈWnd bˈOlz. ði ʤˈus ʌv lˈɛmənz mˈAks fˈIn pˈʌnʧ. "
         + "ði bˈɑks wʌz θɹˈOn bəsˈId ði pˈɑɹkt tɹˈʌk. ði hˈɔɡz wɜɹ fˈɛd ʧˈɑpt kˈɔɹn ænd ɡˈɑɹbɪʤ."
 
+    /// One 32-word sentence with three clauses (175 scalars), as the English frontend
+    /// phonemizes it: well over the 62-phoneme bucket, under the 510-phoneme chain cap.
+    static let storm =
+        "ɔlðˈO ðə stˈɔɹm hæd pˈæst bI mˈɪdnIt, ðə ɹˈɪvəɹ kˈɛpt ɹˈIzɪŋ fɔɹ tˈu mˈɔɹ dˈAz, "
+        + "ænd ðə tˈWn kˈWnsəl fˈInəli ˈɔɹdəɹd ˈɛvɹiwˌʌn lˈɪvɪŋ nˌɪɹ ði ˈOld mˈɪl tu mˈuv tu hˈIəɹ ɡɹˈWnd."
+
     private func scalars(_ phonemes: String) -> [Character] {
         phonemes.unicodeScalars.map(Character.init)
     }
 
-    private func chunks(_ phonemes: String, maxLength: Int = KokoroAneSentenceChunker.v3MaxPhonemes) -> [String] {
+    private func chunks(
+        _ phonemes: String, maxLength: Int = KokoroAneSentenceChunker.v3MaxPhonemes,
+        hardLimit: Int = KokoroAneConstants.maxPhonemeLength
+    ) -> [String] {
         let characters = scalars(phonemes)
-        return KokoroAneSentenceChunker.chunkRanges(characters, maxLength: maxLength).map { String(characters[$0]) }
+        return KokoroAneSentenceChunker.chunkRanges(characters, maxLength: maxLength, hardLimit: hardLimit).map {
+            String(characters[$0])
+        }
     }
 
     /// A sentence of `length` scalars ending in `mark`: words of four letters.
@@ -39,12 +50,17 @@ final class KokoroAneSentenceChunkerTests: XCTestCase {
         XCTAssertEqual(chunks(sentence(62)).count, 1)
         XCTAssertEqual(chunks("   "), [])
         XCTAssertEqual(chunks(""), [])
+        // U+200B is trimmed like whitespace, as PhonemeChunker trims it.
+        XCTAssertEqual(chunks("\u{200B}həlˈoʊ.\u{200B} wˈɜːld.\u{200B}"), ["həlˈoʊ.\u{200B} wˈɜːld."])
     }
 
     func testCapCountsUnicodeScalars() {
-        // `ɑ̃` is two scalars: 31 of them are 62 scalars and fit, 32 do not.
-        XCTAssertEqual(chunks(String(repeating: "ɑ̃", count: 31)).count, 1)
-        XCTAssertEqual(chunks(String(repeating: "ɑ̃", count: 32)).count, 2)
+        // `ɑ̃` is two scalars. Two 31-scalar sentences (16 Characters each) are 63 scalars
+        // joined, so they do not pack; two 29-scalar sentences (59 joined) do.
+        let wide = String(repeating: "ɑ̃", count: 15) + "."
+        XCTAssertEqual(chunks(wide + " " + wide), [wide, wide])
+        let narrow = String(repeating: "ɑ̃", count: 14) + "."
+        XCTAssertEqual(chunks(narrow + " " + narrow), [narrow + " " + narrow])
     }
 
     // MARK: - Sentences
@@ -66,6 +82,10 @@ final class KokoroAneSentenceChunkerTests: XCTestCase {
         // Closing marks attach to the sentence: `.”` ends the first chunk.
         let quoted = "“" + sentence(38) + "”" + " " + sentence(40)
         XCTAssertEqual(chunks(quoted).first, "“" + sentence(38) + "”")
+        // A trailing fragment without a mark is its own unit and keeps no mark: it packs
+        // with the sentence before it while that fits, else it is its own chunk.
+        XCTAssertEqual(chunks(a + " " + "abcd abcd"), [a + " " + "abcd abcd"])
+        XCTAssertEqual(chunks(sentence(60) + " " + "abcd abcd"), [sentence(60), "abcd abcd"])
     }
 
     func testHarvardParagraphIsOneSentencePerChunk() {
@@ -84,34 +104,48 @@ final class KokoroAneSentenceChunkerTests: XCTestCase {
         XCTAssertEqual(pairs.joined(separator: " "), Self.paragraph)
     }
 
-    // MARK: - Clauses and words
+    // MARK: - Sentences past the bucket
 
-    func testLongSentenceSplitsAtClausesThenWords() {
+    func testLongSentenceIsNeverCutAtClausesOrWords() {
+        // Clauses and words are no boundary: the whole sentence is one pass.
         let clauses = [sentence(30, mark: ","), sentence(28, mark: ";"), sentence(40, mark: ",")]
         let long = clauses.joined(separator: " ") + " " + sentence(20)
-        // 30 + 1 + 28 = 59 fits; the 40-scalar clause and the 20-scalar tail make 61.
-        XCTAssertEqual(
-            chunks(long), [clauses[0] + " " + clauses[1], clauses[2] + " " + sentence(20)])
-
-        // A clause with no clause punctuation falls back to whitespace boundaries.
+        XCTAssertEqual(chunks(long), [long])
         let words = Array(repeating: "abcd", count: 20).joined(separator: " ") + "."
+        XCTAssertEqual(chunks(words), [words])
+        // No boundary at all: still whole, up to the chain's cap.
+        XCTAssertEqual(chunks(String(repeating: "a", count: 130)).map(\.count), [130])
+        XCTAssertEqual(chunks(Self.storm), [Self.storm])
+        XCTAssertEqual(Self.storm.unicodeScalars.count, 175)
+    }
+
+    func testLongSentenceNeverPacksWithItsNeighbours() {
+        let short = sentence(20)
+        let long = sentence(30, mark: ",") + " " + sentence(50, mark: ",") + " " + sentence(10)
+        // The short sentences before and after stay their own chunks; the long one is whole.
+        XCTAssertEqual(chunks(short + " " + long + " " + short), [short, long, short])
+        // Short sentences on either side still pack with each other, not across the long one.
+        let pair = sentence(20) + " " + sentence(20, mark: "!")
+        XCTAssertEqual(chunks(pair + " " + long + " " + pair), [pair, long, pair])
+    }
+
+    func testOnlyTheChainCapCutsASentence() {
+        // 520 scalars of words with a final mark: cut once at a word boundary at or
+        // before 510 (PhonemeChunker), the remainder its own chunk.
+        let words = Array(repeating: "abcd", count: 104).joined(separator: " ") + "."
+        XCTAssertEqual(words.unicodeScalars.count, 520)
         let result = chunks(words)
         XCTAssertEqual(result.count, 2)
         XCTAssertEqual(result.joined(separator: " "), words)
-        XCTAssertTrue(result.allSatisfy { $0.unicodeScalars.count <= 62 && !$0.hasPrefix(" ") && !$0.hasSuffix(" ") })
-
-        // No boundary at all: hard split at the cap.
-        let run = String(repeating: "a", count: 130)
-        XCTAssertEqual(chunks(run).map(\.count), [62, 62, 6])
-    }
-
-    func testClausePiecesMergeWithNeighbouringSentences() {
+        XCTAssertLessThanOrEqual(result[0].unicodeScalars.count, 510)
+        XCTAssertTrue(result.allSatisfy { !$0.hasPrefix(" ") && !$0.hasSuffix(" ") })
+        // Exactly the cap stays whole; one over is cut.
+        XCTAssertEqual(chunks(String(repeating: "a", count: 510)).map(\.count), [510])
+        XCTAssertEqual(chunks(String(repeating: "a", count: 511)).map(\.count), [510, 1])
+        // A smaller hard limit cuts there, and the pieces never pack with neighbours.
         let short = sentence(20)
-        let clauses = [sentence(30, mark: ","), sentence(50, mark: ",")]
-        let long = clauses.joined(separator: " ") + " " + sentence(10)
-        // The long sentence is packed on its own first ([30], [50 + 10]); the leading
-        // short sentence then merges with its first piece (20 + 1 + 30 = 51).
-        XCTAssertEqual(chunks(short + " " + long), [short + " " + clauses[0], clauses[1] + " " + sentence(10)])
+        XCTAssertEqual(
+            chunks(short + " " + sentence(130) + " " + short, hardLimit: 70).map(\.count), [20, 69, 60, 20])
     }
 
     // MARK: - Manager chunks
@@ -169,6 +203,11 @@ final class KokoroAneSentenceChunkerTests: XCTestCase {
         let legacy = KokoroAneManager.chunks(of: Self.paragraph, sources: nil, version: .legacy)
         XCTAssertEqual(legacy.map(\.phonemes), [Self.paragraph])
         XCTAssertEqual(KokoroAneManager.chunks(of: Self.paragraph, sources: nil, version: .v3).count, 8)
+        // Both chunkers trim alike.
+        let padded = "\u{200B} \(Self.storm) \n"
+        XCTAssertEqual(KokoroAneManager.chunks(of: padded, sources: nil, version: .v3).map(\.phonemes), [Self.storm])
+        XCTAssertEqual(
+            KokoroAneManager.chunks(of: padded, sources: nil, version: .legacy).map(\.phonemes), [Self.storm])
     }
 }
 #endif

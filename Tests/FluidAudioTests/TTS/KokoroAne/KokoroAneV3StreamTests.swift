@@ -14,6 +14,12 @@ final class KokoroAneV3StreamTests: XCTestCase {
         + "Rice is often served in round bowls. The juice of lemons makes fine punch. "
         + "The box was thrown beside the parked truck. The hogs were fed chopped corn and garbage."
 
+    /// One 32-word sentence: well over the 64-token bucket, so it is a single pass
+    /// through the base Albert, never cut at a clause.
+    static let storm =
+        "Although the storm had passed by midnight, the river kept rising for two more days, and the town "
+        + "council finally ordered everyone living near the old mill to move to higher ground."
+
     private static var routing: KokoroAneComputeUnits {
         switch ProcessInfo.processInfo.environment["KOKORO_V3_TEST_UNITS"] {
         case "aneTailGpu": return .aneTailGpu
@@ -27,15 +33,20 @@ final class KokoroAneV3StreamTests: XCTestCase {
             ProcessInfo.processInfo.environment["FLUIDAUDIO_RUN_KOKORO_V3"] == "1",
             "Explicitly enable the bounded real-model integration check")
         let directory = ProcessInfo.processInfo.environment["KOKORO_V3_TEST_CACHE"].map { URL(fileURLWithPath: $0) }
-        let manager = KokoroAneManager(directory: directory, computeUnits: Self.routing, version: .v3)
+        let store = KokoroAneModelStore(directory: directory, computeUnits: Self.routing, version: .v3)
+        let manager = KokoroAneManager(directory: directory, modelStore: store)
         try await manager.initialize()
+        // The decoder buckets serve a chunk on the GPU route, and on the Metal-free route
+        // when the folded generator loaded.
+        let folded = await store.isFoldedGeneratorActive
+        let bucketed = KokoroAneV3Pipeline.usesFastVocoder(Self.routing) || folded
 
         let phonemes = try await manager.phonemes(for: Self.paragraph)
         let expected = KokoroAneManager.chunks(of: phonemes, sources: nil, version: .v3)
         XCTAssertEqual(expected.count, 8, "one Harvard sentence per chunk")
 
         var parts: [KokoroAneSynthesisResult] = []
-        for try await part in manager.synthesizeStream(text: Self.paragraph) {
+        for try await part in manager.synthesizeStreaming(text: Self.paragraph) {
             parts.append(part)
         }
         XCTAssertEqual(parts.map(\.phonemes), expected.map(\.phonemes))
@@ -44,7 +55,7 @@ final class KokoroAneV3StreamTests: XCTestCase {
             XCTAssertEqual(part.normalizedText, Self.paragraph)
             XCTAssertEqual(part.samples.count, part.acousticFrames * 600)
             XCTAssertEqual(part.predictedDurations.reduce(0) { $0 + Int($1) }, part.acousticFrames)
-            XCTAssertEqual(part.usedFastVocoder, KokoroAneV3Pipeline.usesFastVocoder(Self.routing))
+            XCTAssertEqual(part.usedFastVocoder, bucketed, "chunk \(index + 1)")
             guard index > 0 else { continue }
             // The utterance-initial silence is gone: the chunk opens on its first word
             // (or BOS had no silent frame left to drop).
@@ -71,7 +82,7 @@ final class KokoroAneV3StreamTests: XCTestCase {
 
         // A short text is a single element, identical to the detailed result.
         var single: [KokoroAneSynthesisResult] = []
-        for try await part in manager.synthesizeStream(text: "Hello world.") {
+        for try await part in manager.synthesizeStreaming(text: "Hello world.") {
             single.append(part)
         }
         XCTAssertEqual(single.count, 1)
@@ -79,9 +90,43 @@ final class KokoroAneV3StreamTests: XCTestCase {
         let hello = try await manager.synthesizeDetailed(text: "Hello world.")
         XCTAssertEqual(single.first?.inputIds, hello.inputIds)
 
+        // A long sentence is one pass: never cut at a clause, so it needs the base
+        // Albert, which the text API loads on demand for it.
+        var loaded = await store.isBaseAlbertLoaded
+        XCTAssertFalse(loaded, "the paragraph's sentences all fit the static buckets")
+        var long: [KokoroAneSynthesisResult] = []
+        for try await part in manager.synthesizeStreaming(text: Self.storm) {
+            long.append(part)
+        }
+        XCTAssertEqual(long.count, 1, "one 32-word sentence, one pass")
+        let storm = try XCTUnwrap(long.first)
+        XCTAssertGreaterThan(storm.encoderTokens, 64)
+        XCTAssertEqual(storm.samples.count, storm.acousticFrames * 600)
+        XCTAssertEqual(storm.normalizedText, Self.storm)
+        let stormPhonemes = try await manager.phonemes(for: Self.storm)
+        XCTAssertEqual(storm.phonemes, stormPhonemes)
+        XCTAssertEqual(KokoroAneManager.chunks(of: stormPhonemes, sources: nil, version: .v3).count, 1)
+        loaded = await store.isBaseAlbertLoaded
+        XCTAssertTrue(loaded, "the long sentence loaded the base Albert")
+        // Over 200 frames (10 s of speech): the base chain on every route.
+        XCTAssertGreaterThan(storm.acousticFrames, 200)
+        XCTAssertFalse(storm.usedFastVocoder)
+        // A sentence past the 64-token bucket but within 200 frames (76 tokens, ~190 frames)
+        // is one pass too: the base Albert, then the decoder bucket where the route has one.
+        let river = "The river was quiet that morning, and nobody spoke until the boats came in."
+        var riverParts: [KokoroAneSynthesisResult] = []
+        for try await part in manager.synthesizeStreaming(text: river) {
+            riverParts.append(part)
+        }
+        XCTAssertEqual(riverParts.count, 1, "never cut at the comma")
+        let riverPass = try XCTUnwrap(riverParts.first)
+        XCTAssertGreaterThan(riverPass.encoderTokens, 64)
+        XCTAssertLessThanOrEqual(riverPass.acousticFrames, 200)
+        XCTAssertEqual(riverPass.usedFastVocoder, bucketed)
+
         // Leaving the loop cancels the rest; the manager stays usable.
         var delivered = 0
-        for try await _ in manager.synthesizeStream(text: Self.paragraph) {
+        for try await _ in manager.synthesizeStreaming(text: Self.paragraph) {
             delivered += 1
             break
         }

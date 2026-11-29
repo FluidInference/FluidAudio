@@ -178,9 +178,23 @@ public enum SystemInfo {
     }
     #endif
 
-    // MARK: - Private helpers
+    // MARK: - Hardware identity
 
-    private static func sysctlString(_ key: String) -> String? {
+    /// The hardware model (`Mac16,5`, `iPhone17,1`, or the board id on iOS): `hw.model`, or
+    /// `utsname.machine` where sysctl has no such key. Stable across launches on one device, so
+    /// it can key a per-device cache.
+    static var hardwareModel: String {
+        if let model = sysctlString("hw.model"), !model.isEmpty { return model }
+        var system = utsname()
+        uname(&system)
+        return withUnsafeBytes(of: &system.machine) { bytes in
+            String(decoding: bytes.prefix { $0 != 0 }, as: UTF8.self)
+        }
+    }
+
+    // MARK: - Helpers
+
+    static func sysctlString(_ key: String) -> String? {
         #if canImport(Darwin)
         var size: size_t = 0
         guard sysctlbyname(key, nil, &size, nil, 0) == 0, size > 0 else { return nil }

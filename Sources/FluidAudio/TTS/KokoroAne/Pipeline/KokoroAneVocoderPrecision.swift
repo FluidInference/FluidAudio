@@ -4,7 +4,7 @@ import Foundation
 
 /// Compute precision of the Vocoder stage: the legacy chain's, and the ANE-v3 base chain's, which
 /// serves every pass above the decoder buckets (a single sentence over 200 frames, or any pass on a
-/// Metal-free routing).
+/// Metal-free routing without the folded generator packages).
 public enum KokoroAneVocoderPrecision: String, CaseIterable, Sendable {
     /// Decide per pass (the default). Where the Vocoder's route runs it on the Core ML CPU path
     /// (`.cpuOnly`, `.cpuAndNeuralEngine`), a pass of ``float32Frames`` acoustic frames or more runs

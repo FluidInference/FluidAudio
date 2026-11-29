@@ -65,21 +65,8 @@ enum PhonemeChunker {
         let count = characters.count
         var ranges: [Range<Int>] = []
 
-        // Chunks are trimmed like `trimmingCharacters(in: .whitespacesAndNewlines)`,
-        // which also strips U+200B. A closure, not the method reference
-        // `allSatisfy(CharacterSet.whitespacesAndNewlines.contains)`: Swift 6.4 `-O`
-        // inverts that reference once the module holds a second one, and release
-        // builds then trimmed the first and last word of every chunk.
-        let trimmedScalars = CharacterSet.whitespacesAndNewlines
-        func isTrimmed(_ character: Character) -> Bool {
-            character.unicodeScalars.allSatisfy { trimmedScalars.contains($0) }
-        }
         func appendChunk(_ range: Range<Int>) {
-            var lower = range.lowerBound
-            var upper = range.upperBound
-            while lower < upper, isTrimmed(characters[lower]) { lower += 1 }
-            while upper > lower, isTrimmed(characters[upper - 1]) { upper -= 1 }
-            if lower < upper { ranges.append(lower..<upper) }
+            if let trimmed = trimmed(range, in: characters) { ranges.append(trimmed) }
         }
 
         // Fast path: already within the cap (the common case).
@@ -123,6 +110,26 @@ enum PhonemeChunker {
             appendChunk(start..<count)
         }
         return ranges
+    }
+
+    /// `range` without its leading and trailing trimmed characters
+    /// (``isTrimmed(_:)``); `nil` when nothing is left.
+    static func trimmed(_ range: Range<Int>, in characters: [Character]) -> Range<Int>? {
+        var lower = range.lowerBound
+        var upper = range.upperBound
+        while lower < upper, isTrimmed(characters[lower]) { lower += 1 }
+        while upper > lower, isTrimmed(characters[upper - 1]) { upper -= 1 }
+        return lower < upper ? lower..<upper : nil
+    }
+
+    /// Chunks are trimmed like `trimmingCharacters(in: .whitespacesAndNewlines)`,
+    /// which also strips U+200B. A closure, not the method reference
+    /// `allSatisfy(CharacterSet.whitespacesAndNewlines.contains)`: Swift 6.4 `-O`
+    /// inverts that reference once the module holds a second one, and release
+    /// builds then trimmed the first and last word of every chunk.
+    static func isTrimmed(_ character: Character) -> Bool {
+        let trimmedScalars = CharacterSet.whitespacesAndNewlines
+        return character.unicodeScalars.allSatisfy { trimmedScalars.contains($0) }
     }
 }
 #endif

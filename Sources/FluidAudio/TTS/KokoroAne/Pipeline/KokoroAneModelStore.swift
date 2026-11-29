@@ -189,6 +189,10 @@ public actor KokoroAneModelStore {
     public nonisolated let version: KokoroAneVersion
     private var v3Pipeline: KokoroAneV3Pipeline?
     private var loadingTask: Task<Void, Error>?
+    /// v3: the flexible base Albert being loaded off the actor (``ensureBaseAlbert()``).
+    private var baseAlbertTask: Task<MLModel, Error>?
+    /// v3: ``prewarm()`` ran since the store loaded.
+    private var prewarmed = false
     private var models: [KokoroAneStage: MLModel] = [:]
     /// Legacy: the fp32 Vocoder loaded on demand next to the fp16 one under `.automatic` on the CPU path
     /// (``vocoderModel(acousticFrames:)``); `models[.vocoder]` holds the preloaded bundle.
@@ -299,16 +303,20 @@ public actor KokoroAneModelStore {
             let loadedVocab = try KokoroAneVocab.load(from: root.appendingPathComponent("vocab.json"))
             let voiceURL = try await KokoroAneV3Assets.ensureVoice(variant.defaultVoice, variant: variant, root: root)
             let defaultPack = try KokoroAneVoicePack.load(from: voiceURL)
-            let pipeline = try KokoroAneV3Pipeline(
+            let pipeline = try await KokoroAneV3Pipeline(
                 baseDirectory: root.appendingPathComponent("base"),
                 fastDirectory: root.appendingPathComponent("fast"),
                 decoderDirectory: root.appendingPathComponent("decoder"),
                 foldDirectory: usesFolded ? foldDirectory : nil,
                 computeUnits: computeUnits, vocoderPrecision: vocoderPrecision)
             if usesFolded, let foldDirectory {
+                // The load may have refused the packages (not Neural Engine resident, or failed to
+                // load; the reason is logged by `KokoroAneV3FoldedGenerator.load`).
+                let buckets = pipeline.foldedBuckets
                 logger.info(
-                    "ANE-v3 folded generator on: buckets "
-                        + "\(KokoroAneV3FoldedGenerator.buckets(in: foldDirectory)) from \(foldDirectory.path)")
+                    buckets.isEmpty
+                        ? "ANE-v3 folded generator off: base chain on the Metal-free route"
+                        : "ANE-v3 folded generator on: buckets \(buckets) from \(foldDirectory.path)")
             }
             try Task.checkCancellation()
             v3Pipeline = pipeline
@@ -446,11 +454,134 @@ public actor KokoroAneModelStore {
         }
     }
 
+    // MARK: - ANE-v3 deferred base Albert and prewarm
+
+    /// v3: whether the flexible base Albert, which inputs above the largest
+    /// static bucket (64 tokens) use, is loaded. The store loads it on the first
+    /// such request, or in the background after ``startLoadingBaseAlbert()``.
+    var isBaseAlbertLoaded: Bool {
+        v3Pipeline?.isBaseAlbertLoaded ?? false
+    }
+
+    /// v3: the folded ANE generator is loaded for this routing and no predict has
+    /// failed yet (``KokoroAneV3Pipeline/isFoldedGeneratorActive``).
+    var isFoldedGeneratorActive: Bool {
+        v3Pipeline?.isFoldedGeneratorActive ?? false
+    }
+
+    /// v3: start loading the base Albert off the actor, unless it is loaded or
+    /// loading already, and install it when the load completes, so
+    /// ``isBaseAlbertLoaded`` turns true without a request asking for it. No-op
+    /// before ``loadIfNeeded()`` and on the legacy runtime. A failed load is
+    /// logged here; the next request that needs the model tries again.
+    func startLoadingBaseAlbert() {
+        guard let pipeline = v3Pipeline, !pipeline.isBaseAlbertLoaded, baseAlbertTask == nil else { return }
+        baseAlbertTask = makeBaseAlbertTask(for: pipeline)
+        // Actor-isolated: awaits the detached load, then installs through the same path a
+        // request takes. `cleanup()` cancels the load, which surfaces here as `modelNotLoaded`.
+        Task {
+            do {
+                try await ensureBaseAlbert()
+            } catch is CancellationError {
+            } catch {
+                if v3Pipeline == nil {
+                    logger.info("v3 base Albert background load ended: the store was cleaned up")
+                } else {
+                    logger.warning("v3 base Albert background load failed: \(error.localizedDescription)")
+                }
+            }
+        }
+    }
+
+    /// v3: have the base Albert installed, loading it now or awaiting the load in
+    /// flight. A failed load is thrown to every waiter and forgotten, so the next
+    /// call tries again. ``cleanup()`` cancels a load in flight: a waiter whose
+    /// own task is still running then gets ``KokoroAneError/modelNotLoaded(_:)``,
+    /// the error a request on a cleaned-up store gets, not a `CancellationError`
+    /// that would read as its own cancellation.
+    func ensureBaseAlbert() async throws {
+        guard let pipeline = v3Pipeline else { throw KokoroAneError.modelNotLoaded("ANE-v3") }
+        if pipeline.isBaseAlbertLoaded { return }
+        let task = baseAlbertTask ?? makeBaseAlbertTask(for: pipeline)
+        baseAlbertTask = task
+        defer { if baseAlbertTask == task { baseAlbertTask = nil } }
+        let model: MLModel
+        do {
+            model = try await task.value
+        } catch is CancellationError where !Task.isCancelled {
+            throw KokoroAneError.modelNotLoaded("ANE-v3")
+        }
+        pipeline.installBaseAlbert(model)
+    }
+
+    /// The load runs detached so the actor stays free for short requests
+    /// meanwhile (`MLModel(contentsOf:)` blocks for ~410 ms on an M5 Pro). It
+    /// captures only the paths and routing, never the pipeline. If the compiled
+    /// bundle, or its source, went missing or unloadable since the store loaded
+    /// (an app may delete the sources after the first compile, #1043), the
+    /// pinned assets are verified again, fetching what is gone, and the load is
+    /// tried once more.
+    private func makeBaseAlbertTask(for pipeline: KokoroAneV3Pipeline) -> Task<MLModel, Error> {
+        let baseDirectory = pipeline.baseDirectory
+        let computeUnits = computeUnits
+        let variant = variant
+        let directory = directory
+        let logger = logger
+        return Task.detached(priority: .userInitiated) {
+            let start = Date()
+            do {
+                try Task.checkCancellation()
+                let model = try KokoroAneV3Pipeline.openBaseAlbert(
+                    baseDirectory: baseDirectory, computeUnits: computeUnits)
+                try Task.checkCancellation()
+                logger.info("Loaded the v3 base Albert in \(Int(Date().timeIntervalSince(start) * 1000)) ms")
+                return model
+            } catch let error as CancellationError {
+                throw error
+            } catch {
+                logger.warning(
+                    "v3 base Albert failed to load (\(error.localizedDescription)); re-checking the pinned assets")
+                _ = try await KokoroAneV3Assets.ensure(
+                    variant: variant, directory: directory,
+                    fastVocoder: KokoroAneV3Pipeline.usesFastVocoder(computeUnits))
+                try Task.checkCancellation()
+                return try KokoroAneV3Pipeline.openBaseAlbert(baseDirectory: baseDirectory, computeUnits: computeUnits)
+            }
+        }
+    }
+
+    /// v3: the stages were warmed by ``prewarm()`` since the store loaded; cleared
+    /// by ``cleanup()``.
+    var isPrewarmed: Bool { prewarmed }
+
+    /// v3: one discarded pass per static Albert bucket with the default voice
+    /// (``KokoroAneV3Pipeline/prewarm(style:)``), so the first request skips each
+    /// stage's first-call cost. Returns the wall time per stage; empty on the
+    /// legacy runtime, which loads everything up front, and on a second call
+    /// before ``cleanup()``, since the stages stay warm.
+    func prewarm() async throws -> [String: Double] {
+        guard version == .v3, !prewarmed else { return [:] }
+        guard let pipeline = v3Pipeline else { throw KokoroAneError.modelNotLoaded("ANE-v3") }
+        let pack = try await voicePack(variant.defaultVoice)
+        let (styleS, styleTimbre) = pack.slice(for: KokoroAneSentenceChunker.v3MaxPhonemes / 2)
+        let timings = try pipeline.prewarm(style: styleTimbre + styleS)
+        prewarmed = true
+        return timings
+    }
+
     func synthesizeV3(
         inputIds: [Int32], styleS: [Float], styleTimbre: [Float], speed: Float,
         pauses: [KokoroAnePauses.Span] = []
-    ) throws -> KokoroAneSynthesisResult {
-        guard let pipeline = v3Pipeline else { throw KokoroAneError.modelNotLoaded("ANE-v3") }
+    ) async throws -> KokoroAneSynthesisResult {
+        guard var pipeline = v3Pipeline else { throw KokoroAneError.modelNotLoaded("ANE-v3") }
+        // Inputs above the largest static bucket wait for the base Albert. The
+        // store may have been cleaned up and reloaded during the wait, so re-read
+        // the pipeline and check again.
+        while pipeline.needsBaseAlbert(tokenCount: inputIds.count) {
+            try await ensureBaseAlbert()
+            guard let current = v3Pipeline else { throw KokoroAneError.modelNotLoaded("ANE-v3") }
+            pipeline = current
+        }
         let result = try pipeline.synthesize(
             inputIds: inputIds, style: styleTimbre + styleS, speed: speed, pauses: pauses)
         lastVocoderPrecision = result.vocoderPrecision
@@ -695,10 +826,13 @@ public actor KokoroAneModelStore {
 
     public func cleanup() {
         loadingTask?.cancel()
+        baseAlbertTask?.cancel()
+        baseAlbertTask = nil
         vocoderFloat32Task?.cancel()
         vocoderFloat32Task = nil
         vocoderFloat32 = nil
         lastVocoderPrecision = nil
+        prewarmed = false
         v3Pipeline = nil
         models.removeAll()
         voicePacks.removeAll()

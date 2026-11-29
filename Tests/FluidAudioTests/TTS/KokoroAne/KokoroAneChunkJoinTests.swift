@@ -44,16 +44,29 @@ final class KokoroAneChunkJoinTests: XCTestCase {
         XCTAssertEqual(trimmed.predictedDurations, [0, 3, 1])
     }
 
-    func testFirstFrameFollowsTheSecond() {
-        // A faint burst in the first hop (CPU-route iSTFT) does not keep the silence.
+    func testFaintFirstFrameFollowsTheSecondButALoudOneStays() {
+        // A faint burst in the first hop (CPU-route iSTFT, -48 dBFS) does not keep the silence.
         let burst = result(levels: [0.004, 0, 0, 0.1, 0.1], durations: [4, 1])
         XCTAssertEqual(burst.droppingLeadingSilence().predictedDurations, [1, 1])
-        // A louder first hop followed by a silent frame is still BOS silence and goes too.
-        let loud = result(levels: [0.1, 0, 0.1, 0.1], durations: [3, 1])
-        XCTAssertEqual(loud.droppingLeadingSilence().predictedDurations, [1, 1])
+        // Up to the -40 dBFS burst ceiling the first frame still follows the second.
+        let belowCeiling = result(levels: [0.0099, 0, 0.1, 0.1], durations: [3, 1])
+        XCTAssertEqual(belowCeiling.droppingLeadingSilence().predictedDurations, [1, 1])
+        // At or above the ceiling the first frame is speech: it is never dropped, so a
+        // silent second frame is a gap inside the utterance and stays too.
+        for level in [Float(0.01), 0.011, 0.1] {
+            let loud = result(levels: [level, 0, 0.1, 0.1], durations: [3, 1])
+            XCTAssertEqual(loud.droppingLeadingSilence().predictedDurations, [3, 1], "\(level)")
+            XCTAssertEqual(loud.droppingLeadingSilence().samples, loud.samples, "\(level)")
+        }
+        // A loud first frame with BOS of one frame: nothing to drop either.
+        let single = result(levels: [0.1, 0.1], durations: [1, 1])
+        XCTAssertEqual(single.droppingLeadingSilence().predictedDurations, [1, 1])
         // Silent first frame before an onset in the second: only the first goes.
         let onset = result(levels: [0, 0.1, 0.1, 0.1], durations: [3, 1])
         XCTAssertEqual(onset.droppingLeadingSilence().predictedDurations, [2, 1])
+        // The ceiling is a parameter: raising it restores the old rule for the loud case.
+        let raised = result(levels: [0.1, 0, 0.1, 0.1], durations: [3, 1])
+        XCTAssertEqual(raised.droppingLeadingSilence(burstCeiling: 0.2).predictedDurations, [1, 1])
     }
 
     func testNothingToDropReturnsTheResultUnchanged() {

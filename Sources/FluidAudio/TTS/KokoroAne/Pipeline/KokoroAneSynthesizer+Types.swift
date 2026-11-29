@@ -128,21 +128,26 @@ public struct KokoroAneSynthesisResult: Sendable {
     /// joins carried 790 ms of pause against the single pass's 360–485 ms. Dropping
     /// the silence brings them to 455–495 ms. The frames come off the BOS duration, so
     /// `samples`, `acousticFrames` and `predictedDurations` stay consistent. The
-    /// first frame is dropped whenever the second is silent: the CPU-route iSTFT
-    /// sometimes writes a faint burst (-48 dBFS) into its first hop.
-    func droppingLeadingSilence(threshold: Float = 1e-3) -> KokoroAneSynthesisResult {
+    /// CPU-route iSTFT sometimes writes a faint burst (-48 dBFS) into its first
+    /// hop, so a first frame below `burstCeiling` (-40 dBFS) is dropped whenever
+    /// the second is silent; a first frame at or above it is speech and is kept,
+    /// whatever follows.
+    func droppingLeadingSilence(threshold: Float = 1e-3, burstCeiling: Float = 1e-2) -> KokoroAneSynthesisResult {
         guard acousticFrames > 0, samples.count % acousticFrames == 0, let bos = predictedDurations.first else {
             return self
         }
         let samplesPerFrame = samples.count / acousticFrames
         let cap = min(Int(bos), acousticFrames)
-        func silent(_ frame: Int) -> Bool {
+        func level(_ frame: Int) -> Float {
             let start = frame * samplesPerFrame
             let energy = samples[start..<(start + samplesPerFrame)].reduce(Float(0)) { $0 + $1 * $1 }
-            return (energy / Float(samplesPerFrame)).squareRoot() < threshold
+            return (energy / Float(samplesPerFrame)).squareRoot()
         }
+        func silent(_ frame: Int) -> Bool { level(frame) < threshold }
         var dropped = 0
-        while dropped < cap, (dropped == 0 && cap > 1) ? (silent(0) || silent(1)) : silent(dropped) {
+        while dropped < cap,
+            dropped == 0 && cap > 1 ? silent(0) || (level(0) < burstCeiling && silent(1)) : silent(dropped)
+        {
             dropped += 1
         }
         guard dropped > 0 else { return self }

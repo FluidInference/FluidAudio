@@ -201,6 +201,126 @@ final class KokoroAneV3FoldedGeneratorTests: XCTestCase {
         XCTAssertTrue(KokoroAneV3Pipeline.usesFoldedGenerator(cpuStages, foldDirectory: packages))
     }
 
+    /// The gate takes a package only when at least 95% of its placed ops prefer the Neural Engine.
+    /// Constants and other unplaced ops do not count, an unknown device counts against, and a plan
+    /// that places nothing is refused.
+    func testPlacementGateNeedsNinetyFivePercentOnTheNeuralEngine() {
+        XCTAssertEqual(Fold.minimumNeuralEngineFraction, 0.95)
+        func placement(ane: Int, gpu: Int = 0, cpu: Int = 0, other: Int = 0, unplaced: Int = 0) -> Fold.Placement {
+            Fold.Placement(neuralEngine: ane, gpu: gpu, cpu: cpu, other: other, unplaced: unplaced)
+        }
+        XCTAssertTrue(Fold.isNeuralEngineResident(placement(ane: 100)))
+        XCTAssertTrue(Fold.isNeuralEngineResident(placement(ane: 1)))
+        XCTAssertTrue(Fold.isNeuralEngineResident(placement(ane: 95, cpu: 5)), "exactly the threshold")
+        XCTAssertTrue(Fold.isNeuralEngineResident(placement(ane: 95, gpu: 5)))
+        XCTAssertTrue(
+            Fold.isNeuralEngineResident(placement(ane: 19, cpu: 1, unplaced: 1000)), "unplaced ops do not count")
+        XCTAssertFalse(Fold.isNeuralEngineResident(placement(ane: 94, cpu: 6)))
+        XCTAssertFalse(Fold.isNeuralEngineResident(placement(ane: 949, cpu: 51)), "94.9%")
+        XCTAssertFalse(Fold.isNeuralEngineResident(placement(ane: 94, gpu: 3, cpu: 3)))
+        XCTAssertFalse(Fold.isNeuralEngineResident(placement(ane: 94, other: 6)))
+        XCTAssertFalse(Fold.isNeuralEngineResident(placement(ane: 0, cpu: 100)))
+        XCTAssertFalse(Fold.isNeuralEngineResident(placement(ane: 0, unplaced: 50)), "nothing placed")
+        XCTAssertFalse(Fold.isNeuralEngineResident(Fold.Placement()))
+        XCTAssertEqual(placement(ane: 3, gpu: 1, unplaced: 7).placed, 4)
+        XCTAssertEqual(placement(ane: 3, gpu: 1, unplaced: 7).neuralEngineFraction, 0.75)
+        XCTAssertEqual(Fold.Placement().neuralEngineFraction, 0)
+    }
+
+    /// A remembered placement is reused only for the same bundle size, OS build and hardware;
+    /// a different size, build or device, or a missing or unreadable file, re-plans.
+    func testPlacementCacheIsKeyedByBundleOsAndHardware() throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(
+            "kokoro-fold-cache-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        // The key only measures the bundle directory's size: a stand-in of known bytes.
+        let bundle = directory.appendingPathComponent("KokoroGeneratorFold_120.mlmodelc", isDirectory: true)
+        try FileManager.default.createDirectory(
+            at: bundle.appendingPathComponent("weights"), withIntermediateDirectories: true)
+        try Data(repeating: 1, count: 1000).write(to: bundle.appendingPathComponent("model.mil"))
+        try Data(repeating: 2, count: 24).write(to: bundle.appendingPathComponent("weights/weight.bin"))
+        XCTAssertEqual(Fold.bundleBytes(at: bundle), 1024)
+        XCTAssertEqual(Fold.bundleBytes(at: directory.appendingPathComponent("missing")), 0)
+
+        let key = Fold.PlacementKey.current(forCompiledBundleAt: bundle)
+        XCTAssertEqual(key.bytes, 1024)
+        XCTAssertEqual(key.operatingSystem, ProcessInfo.processInfo.operatingSystemVersionString)
+        XCTAssertEqual(key.hardware, SystemInfo.hardwareModel)
+        XCTAssertFalse(key.hardware.isEmpty)
+        XCTAssertFalse(key.operatingSystem.isEmpty)
+
+        let name = "KokoroGeneratorFold_120"
+        XCTAssertEqual(Fold.readPlacementCache(in: directory), [:])
+        XCTAssertNil(Fold.cachedPlacement(for: name, compiledURL: bundle, in: [:]))
+        let placement = Fold.Placement(neuralEngine: 1641, gpu: 0, cpu: 0, other: 0, unplaced: 12)
+        Fold.writePlacementCache([name: Fold.PlacementRecord(key: key, placement: placement)], in: directory)
+        let file = directory.appendingPathComponent(Fold.placementCacheFile)
+        XCTAssertTrue(FileManager.default.fileExists(atPath: file.path))
+        let records = Fold.readPlacementCache(in: directory)
+        XCTAssertEqual(records, [name: Fold.PlacementRecord(key: key, placement: placement)])
+        XCTAssertEqual(Fold.cachedPlacement(for: name, compiledURL: bundle, in: records), placement)
+        XCTAssertNil(Fold.cachedPlacement(for: "KokoroGeneratorFold_200", compiledURL: bundle, in: records))
+
+        // A replaced package has another size.
+        try Data(repeating: 3, count: 8).write(to: bundle.appendingPathComponent("weights/extra.bin"))
+        XCTAssertNil(Fold.cachedPlacement(for: name, compiledURL: bundle, in: records))
+        try FileManager.default.removeItem(at: bundle.appendingPathComponent("weights/extra.bin"))
+        XCTAssertNotNil(Fold.cachedPlacement(for: name, compiledURL: bundle, in: records))
+        // Another OS build or another device re-plans.
+        for altered in [
+            Fold.PlacementKey(bytes: key.bytes, operatingSystem: key.operatingSystem + ".1", hardware: key.hardware),
+            Fold.PlacementKey(bytes: key.bytes, operatingSystem: key.operatingSystem, hardware: "Mac0,0"),
+        ] {
+            let stale = [name: Fold.PlacementRecord(key: altered, placement: placement)]
+            XCTAssertNil(Fold.cachedPlacement(for: name, compiledURL: bundle, in: stale))
+        }
+        // A file that does not parse is an empty cache, not an error.
+        try Data("not json".utf8).write(to: file)
+        XCTAssertEqual(Fold.readPlacementCache(in: directory), [:])
+        // The JSON is stable and sorted, so it diffs cleanly.
+        Fold.writePlacementCache([name: Fold.PlacementRecord(key: key, placement: placement)], in: directory)
+        let json = try String(contentsOf: file, encoding: .utf8)
+        XCTAssertTrue(json.contains("\"KokoroGeneratorFold_120\""))
+        XCTAssertTrue(json.contains("\"bytes\" : 1024"))
+        XCTAssertTrue(json.contains("\"neuralEngine\" : 1641"))
+    }
+
+    /// With the real packages: the first load plans and writes the cache; the next load reads it
+    /// back and does not touch the file.
+    func testPlacementVerdictIsRememberedAcrossLoads() async throws {
+        try XCTSkipUnless(
+            ProcessInfo.processInfo.environment["FLUIDAUDIO_RUN_KOKORO_V3"] == "1",
+            "Explicitly enable the bounded real-model integration check")
+        guard let packages = Self.packagesDirectory else { throw XCTSkip("No fold package directory") }
+        let buckets = Fold.buckets(in: packages)
+        try XCTSkipIf(buckets.isEmpty, "No fold packages in \(packages.path)")
+        let file = packages.appendingPathComponent(Fold.placementCacheFile)
+        try? FileManager.default.removeItem(at: file)
+        var start = Date()
+        let first = try await Fold.load(directory: packages, buckets: buckets)
+        let planned = Date().timeIntervalSince(start)
+        XCTAssertTrue(FileManager.default.fileExists(atPath: file.path), "the first load must write the cache")
+        let records = Fold.readPlacementCache(in: packages)
+        XCTAssertEqual(Set(records.keys), Set(buckets.map { Fold.bundlePrefix + String($0) }))
+        for bucket in buckets {
+            let name = Fold.bundlePrefix + String(bucket)
+            let compiled = packages.appendingPathComponent(name + ".mlmodelc")
+            XCTAssertEqual(records[name]?.key, Fold.PlacementKey.current(forCompiledBundleAt: compiled), name)
+            XCTAssertEqual(records[name].map { Fold.isNeuralEngineResident($0.placement) }, first != nil, name)
+        }
+        let written = try FileManager.default.attributesOfItem(atPath: file.path)[.modificationDate] as? Date
+        start = Date()
+        let second = try await Fold.load(directory: packages, buckets: buckets)
+        let remembered = Date().timeIntervalSince(start)
+        XCTAssertEqual(second?.buckets, first?.buckets)
+        let unchanged = try FileManager.default.attributesOfItem(atPath: file.path)[.modificationDate] as? Date
+        XCTAssertEqual(unchanged, written, "a cache hit must not rewrite the file")
+        print(
+            "fold load with the compute plan: \(String(format: "%.2f", planned)) s; "
+                + "with the remembered verdict: \(String(format: "%.2f", remembered)) s")
+    }
+
     // MARK: - Python export feeds
 
     private struct Capture {
@@ -414,5 +534,78 @@ final class KokoroAneV3FoldedGeneratorTests: XCTestCase {
         }
         await folded.cleanup()
         await base.cleanup()
+    }
+
+    /// A folded predict that throws disables the folded generator for the pipeline's life. That request
+    /// and every later one come out of the base Noise/Vocoder/Tail chain, sample for sample what a
+    /// pipeline without the packages produces, and report `usedFastVocoder` false.
+    func testThrownFoldedPredictFallsBackToTheBaseChain() async throws {
+        try XCTSkipUnless(
+            ProcessInfo.processInfo.environment["FLUIDAUDIO_RUN_KOKORO_V3"] == "1",
+            "Explicitly enable the bounded real-model integration check")
+        let directory = ProcessInfo.processInfo.environment["KOKORO_V3_TEST_CACHE"].map { URL(fileURLWithPath: $0) }
+        let root = try await KokoroAneV3Assets.ensure(
+            variant: .english, directory: directory, fastVocoder: false, foldedGenerator: true)
+        let packages = try XCTUnwrap(Fold.directory(v3Root: root), "folded generator disabled by the environment")
+        try XCTSkipIf(Fold.buckets(in: packages).isEmpty, "No fold packages in \(packages.path)")
+        // Real token ids from the English frontend, and the voice row that goes with them.
+        let manager = KokoroAneManager(
+            directory: directory, computeUnits: .aneTailCpu, version: .v3, foldedGenerator: false)
+        let reference = try await manager.synthesizeDetailed(text: "Your next meeting is the design review at four.")
+        await manager.cleanup()
+        let voice = KokoroAneVariant.english.defaultVoice
+        let pack = try KokoroAneVoicePack.load(
+            from: try await KokoroAneV3Assets.ensureVoice(voice, variant: .english, root: root))
+        let (styleS, styleTimbre) = pack.slice(for: KokoroAneVocab.phonemeLength(reference.phonemes))
+        let style = styleTimbre + styleS
+        func pipeline(folded: Bool) async throws -> KokoroAneV3Pipeline {
+            try await KokoroAneV3Pipeline(
+                baseDirectory: root.appendingPathComponent("base"), fastDirectory: root.appendingPathComponent("fast"),
+                decoderDirectory: root.appendingPathComponent("decoder"), foldDirectory: folded ? packages : nil,
+                computeUnits: .aneTailCpu)
+        }
+        let base = try await pipeline(folded: false)
+        XCTAssertEqual(base.foldedBuckets, [])
+        XCTAssertFalse(base.isFoldedGeneratorActive)
+        let expected = try base.synthesize(inputIds: reference.inputIds, style: style)
+        XCTAssertFalse(expected.usedFastVocoder)
+        XCTAssertEqual(expected.acousticFrames, reference.acousticFrames)
+
+        let folded = try await pipeline(folded: true)
+        try XCTSkipIf(folded.foldedBuckets.isEmpty, "The compute plan refused the packages on this Neural Engine")
+        XCTAssertTrue(folded.isFoldedGeneratorActive)
+        let healthy = try folded.synthesize(inputIds: reference.inputIds, style: style)
+        XCTAssertTrue(healthy.usedFastVocoder)
+        XCTAssertGreaterThan(healthy.stageMilliseconds["FoldedGenerator", default: 0], 0)
+        XCTAssertEqual(healthy.samples.count, expected.samples.count)
+        XCTAssertGreaterThan(Self.correlation(healthy.samples, expected.samples), 0.99)
+
+        folded.failNextFoldedPredict()
+        let fallback = try folded.synthesize(inputIds: reference.inputIds, style: style)
+        XCTAssertFalse(fallback.usedFastVocoder)
+        XCTAssertEqual(fallback.samples, expected.samples, "the failed request is the base chain's output")
+        XCTAssertFalse(folded.isFoldedGeneratorActive)
+        XCTAssertEqual(folded.foldedBuckets, [])
+        XCTAssertNil(fallback.stageMilliseconds["FoldedGenerator"])
+        XCTAssertNil(fallback.stageMilliseconds["FoldedTail"])
+        for stage in ["Noise", "Vocoder", "Tail"] {
+            XCTAssertGreaterThan(fallback.stageMilliseconds[stage, default: 0], 0, stage)
+        }
+        XCTAssertTrue(
+            fallback.stageMilliseconds.keys.contains { $0.hasPrefix("Decoder_") },
+            "the decoder ran before the predict failed")
+
+        // Disabled for good: later requests skip the decoder and native source too.
+        let later = try folded.synthesize(inputIds: reference.inputIds, style: style)
+        XCTAssertFalse(later.usedFastVocoder)
+        XCTAssertEqual(later.samples, expected.samples)
+        XCTAssertFalse(folded.isFoldedGeneratorActive)
+        let skipped = later.stageMilliseconds.keys.filter {
+            $0.hasPrefix("Decoder_") || $0.hasPrefix("Folded") || $0 == "NativeSource"
+        }
+        XCTAssertEqual(skipped, [])
+        for stage in ["Noise", "Vocoder", "Tail"] {
+            XCTAssertGreaterThan(later.stageMilliseconds[stage, default: 0], 0, stage)
+        }
     }
 }

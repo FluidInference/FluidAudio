@@ -20,7 +20,7 @@ import Foundation
 ///     (``synthesize(text:voice:speed:)`` / ``synthesizeDetailed(text:voice:speed:)``)
 ///     auto-chunks longer prompts at whitespace / pause punctuation (#712, #940);
 ///     ``KokoroAneVersion/v3`` renders one or more whole sentences per pass
-///     (``KokoroAneSentenceChunker``), and ``synthesizeStream(text:voice:speed:)``
+///     (``KokoroAneSentenceChunker``), and ``synthesizeStreaming(text:voice:speed:)``
 ///     delivers each chunk as it is synthesized. The low-level
 ///     ``synthesizeFromPhonemes(_:voice:speed:)`` stays strict
 ///     and throws ``KokoroAneError/phonemeSequenceTooLong(_:)`` past the cap.
@@ -96,7 +96,15 @@ public actor KokoroAneManager {
 
     /// Download (if missing), load the selected runtime + vocab + this manager's
     /// default voice pack. Optionally pre-warm additional voice packs.
-    public func initialize(preloadVoices: Set<String>? = nil) async throws {
+    ///
+    /// `prewarm` (``KokoroAneVersion/v3`` only) moves first-request work into this
+    /// call: ``KokoroAnePrewarm/stages`` runs one discarded prediction through each
+    /// Core ML stage at the static-bucket shapes, and ``KokoroAnePrewarm/baseAlbert``
+    /// starts loading the flexible base Albert, which only inputs above 64 tokens
+    /// use (phoneme input of that length, or a text sentence longer than 62
+    /// phonemes), in the background and installs it when the load completes.
+    /// Without it v3 loads that model on the first such request.
+    public func initialize(preloadVoices: Set<String>? = nil, prewarm: KokoroAnePrewarm = []) async throws {
         if let advisory = Self.osAdvisory(for: ProcessInfo.processInfo.operatingSystemVersion) {
             logger.warning(advisory)
         }
@@ -105,6 +113,10 @@ public actor KokoroAneManager {
         // with too, so an unknown name fails here with the variant's voice list instead
         // of on the first synthesis.
         _ = try await store.voicePack(defaultVoice)
+        if prewarm.contains(.baseAlbert) {
+            // Started first so the load overlaps the frontend and stage warm-up below.
+            await store.startLoadingBaseAlbert()
+        }
         // English G2P CoreML assets live in the kokoro repo under
         // `<models root>/kokoro/`. The Mandarin variant routes through the
         // in-process MandarinG2P pipeline (loaded by store.loadIfNeeded())
@@ -132,6 +144,17 @@ public actor KokoroAneManager {
         if let voices = preloadVoices {
             for voice in voices {
                 _ = try await store.voicePack(voice)
+            }
+        }
+        if prewarm.contains(.stages) {
+            let timings = try await store.prewarm()
+            if store.version == .legacy {
+                logger.info("Prewarm applies to the ANE-v3 runtime only; the legacy chain loads up front")
+            } else if timings.isEmpty {
+                logger.info("v3 stages already warm; prewarm skipped")
+            } else {
+                let stages = timings.sorted { $0.key < $1.key }.map { "\($0.key)=\(Int($0.value.rounded()))" }
+                logger.info("Prewarmed v3 stages (ms): \(stages.joined(separator: " "))")
             }
         }
     }
@@ -343,9 +366,10 @@ public actor KokoroAneManager {
     /// is synthesized, so playback can start before the whole text is rendered.
     ///
     /// The chunks are the ones ``synthesizeDetailed(text:voice:speed:)`` renders:
-    /// on ``KokoroAneVersion/v3`` one or more whole sentences of at most 62
-    /// phonemes (``KokoroAneSentenceChunker``), on the legacy runtime pieces of up
-    /// to 510 phonemes; a short text is a single chunk. Concatenating the elements
+    /// on ``KokoroAneVersion/v3`` whole sentences, packed to 62 phonemes while they
+    /// fit and never cut inside a sentence (``KokoroAneSentenceChunker``), on the
+    /// legacy runtime pieces of up to 510 phonemes; a short text is a single chunk.
+    /// Concatenating the elements
     /// (samples, ids, durations in order) gives the detailed result's audio. Each
     /// element carries its own `phonemes` and the full `normalizedText`.
     ///
@@ -354,7 +378,7 @@ public actor KokoroAneManager {
     /// further chunk starts, and the chunk in flight is abandoned at its next stage
     /// boundary without being delivered. Errors end the stream after the chunks
     /// already delivered. The manager stays usable afterwards.
-    public nonisolated func synthesizeStream(
+    public nonisolated func synthesizeStreaming(
         text: String,
         voice: String? = nil,
         speed: Float = KokoroAneConstants.defaultSpeed
@@ -409,9 +433,9 @@ public actor KokoroAneManager {
 
     /// `phonemes` split for one chain pass each, every chunk with the `sources`
     /// inside it rebased to the chunk. The legacy chain takes pieces up to the
-    /// 510-phoneme cap; v3 takes sentences packed to its 64-token static Albert
-    /// bucket (``KokoroAneSentenceChunker``), which keeps every pass on the ANE
-    /// buckets and the short vocoder path.
+    /// 510-phoneme cap; v3 takes whole sentences packed to its 64-token static
+    /// Albert bucket (``KokoroAneSentenceChunker``), which keeps most passes on the
+    /// ANE buckets and the short vocoder path, and a sentence past the bucket whole.
     static func chunks(
         of phonemes: String, sources: [Int: Character]?, version: KokoroAneVersion
     ) -> [(phonemes: String, sources: [Int: Character]?)] {

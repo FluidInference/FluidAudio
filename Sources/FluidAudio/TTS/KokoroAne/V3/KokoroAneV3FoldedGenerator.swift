@@ -46,6 +46,15 @@ struct KokoroAneV3FoldedGenerator {
     static let enabledEnvironmentKey = "FLUIDAUDIO_KOKORO_FOLDED_GENERATOR"
     /// Overrides the directory the compiled packages are looked up in (default `<v3 root>/fold`).
     static let directoryEnvironmentKey = "FLUIDAUDIO_KOKORO_FOLD_DIR"
+    /// `FLUIDAUDIO_KOKORO_FOLD_PLACEMENT_LOG=1` logs each package's per-device op counts at load.
+    static let placementLogEnvironmentKey = "FLUIDAUDIO_KOKORO_FOLD_PLACEMENT_LOG"
+    /// Least fraction of a package's placed ops that `MLComputePlan` must put on the Neural Engine
+    /// for the package to be used (``isNeuralEngineResident(_:)``). The packages use the engine's
+    /// native `sin`; where it is missing (M1/M2/A14, per mattmireles) Core ML moves ops to the CPU,
+    /// whose fp16 generator is 11-29 dB, or the package fails outright.
+    static let minimumNeuralEngineFraction = 0.95
+
+    private static let logger = AppLogger(category: "KokoroAneV3FoldedGenerator")
 
     /// Fold geometry of one package, in x_pre frames (two per acoustic frame).
     struct Geometry: Equatable, Sendable {
@@ -352,21 +361,215 @@ struct KokoroAneV3FoldedGenerator {
         return Array(Set(buckets)).sorted()
     }
 
+    // MARK: - Placement gate
+
+    /// Where `MLComputePlan` puts a package's ops, by preferred device.
+    struct Placement: Equatable, Sendable, Codable {
+        var neuralEngine = 0
+        var gpu = 0
+        var cpu = 0
+        /// Ops on a device this SDK has no case for: not the Neural Engine, which is all the gate asks.
+        var other = 0
+        /// Ops the plan gives no device: constants and anything the compiler folded away.
+        var unplaced = 0
+
+        /// Ops that run somewhere.
+        var placed: Int { neuralEngine + gpu + cpu + other }
+        /// Share of the placed ops on the Neural Engine; 0 when nothing is placed.
+        var neuralEngineFraction: Double { placed == 0 ? 0 : Double(neuralEngine) / Double(placed) }
+    }
+
+    /// Whether a package with `placement` runs on the Neural Engine closely enough to be trusted: at
+    /// least ``minimumNeuralEngineFraction`` of its placed ops. A plan that places nothing is refused.
+    static func isNeuralEngineResident(_ placement: Placement) -> Bool {
+        placement.placed > 0 && placement.neuralEngineFraction >= minimumNeuralEngineFraction
+    }
+
+    /// Per-device op counts of the compiled model at `url` under `units`, from its `MLComputePlan`
+    /// (every function, nested blocks included). One plan load per package, at init only.
+    @available(macOS 14.4, iOS 17.4, tvOS 17.4, *)
+    static func placement(ofCompiledModelAt url: URL, units: MLComputeUnits) async throws -> Placement {
+        let configuration = MLModelConfiguration()
+        configuration.computeUnits = units
+        let plan = try await MLComputePlan.load(contentsOf: url, configuration: configuration)
+        guard case .program(let program) = plan.modelStructure else {
+            throw KokoroAneV3Error.invalidInput("\(url.lastPathComponent) is not an ML program")
+        }
+        var placement = Placement()
+        func visit(_ block: MLModelStructure.Program.Block) {
+            for operation in block.operations {
+                switch plan.deviceUsage(for: operation)?.preferred {
+                case .neuralEngine: placement.neuralEngine += 1
+                case .gpu: placement.gpu += 1
+                case .cpu: placement.cpu += 1
+                case nil: placement.unplaced += 1
+                @unknown default: placement.other += 1
+                }
+                operation.blocks.forEach(visit)
+            }
+        }
+        for function in program.functions.values { visit(function.block) }
+        return placement
+    }
+
+    // MARK: - Placement verdict cache
+
+    /// `<fold directory>/placement-cache.json`: one ``PlacementRecord`` per package name.
+    static let placementCacheFile = "placement-cache.json"
+
+    /// What a remembered placement is good for: the same compiled bundle (its name is the record's
+    /// key, its size catches a replaced package), the same OS build and the same hardware. Any
+    /// change re-runs the compute plan, so an OS update or a new device re-checks the gate.
+    struct PlacementKey: Equatable, Codable, Sendable {
+        /// Bytes of the compiled bundle's files.
+        var bytes: Int
+        /// `ProcessInfo.operatingSystemVersionString`, which includes the build.
+        var operatingSystem: String
+        /// `SystemInfo.hardwareModel` (`Mac16,5`, `iPhone17,1`).
+        var hardware: String
+
+        /// The key of the compiled bundle at `url` on this OS build and device.
+        static func current(forCompiledBundleAt url: URL) -> PlacementKey {
+            PlacementKey(
+                bytes: bundleBytes(at: url), operatingSystem: ProcessInfo.processInfo.operatingSystemVersionString,
+                hardware: SystemInfo.hardwareModel)
+        }
+    }
+
+    /// A package's compute-plan placement and the key it was measured under. Persisting it means
+    /// later launches skip `MLComputePlan`, which compiles the package apart from the model (about
+    /// 5 s per package the first time in an executable, M5 Pro / macOS 27).
+    struct PlacementRecord: Equatable, Codable, Sendable {
+        var key: PlacementKey
+        var placement: Placement
+    }
+
+    /// Total size of the regular files under `url` (a compiled bundle is a directory).
+    static func bundleBytes(at url: URL) -> Int {
+        let keys: Set<URLResourceKey> = [.isRegularFileKey, .fileSizeKey]
+        guard let files = FileManager.default.enumerator(at: url, includingPropertiesForKeys: Array(keys)) else {
+            return 0
+        }
+        var bytes = 0
+        for case let file as URL in files {
+            guard let values = try? file.resourceValues(forKeys: keys), values.isRegularFile == true else { continue }
+            bytes += values.fileSize ?? 0
+        }
+        return bytes
+    }
+
+    /// The records in `directory`'s cache file; empty when there is none or it does not parse.
+    static func readPlacementCache(in directory: URL) -> [String: PlacementRecord] {
+        let url = directory.appendingPathComponent(placementCacheFile)
+        guard let data = try? Data(contentsOf: url) else { return [:] }
+        return (try? JSONDecoder().decode([String: PlacementRecord].self, from: data)) ?? [:]
+    }
+
+    /// Writes `records` to `directory`'s cache file. Best effort: a read-only directory keeps the
+    /// gate working, it just re-plans next launch.
+    static func writePlacementCache(_ records: [String: PlacementRecord], in directory: URL) {
+        let url = directory.appendingPathComponent(placementCacheFile)
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
+        do {
+            try encoder.encode(records).write(to: url, options: .atomic)
+        } catch {
+            logger.info("Could not remember the folded generator placement at \(url.path): \(error)")
+        }
+    }
+
+    /// The remembered placement of the package `name`, if its record's key is the compiled bundle
+    /// at `compiledURL` on this OS build and hardware.
+    static func cachedPlacement(
+        for name: String, compiledURL: URL, in records: [String: PlacementRecord]
+    ) -> Placement? {
+        guard let record = records[name], record.key == PlacementKey.current(forCompiledBundleAt: compiledURL) else {
+            return nil
+        }
+        return record.placement
+    }
+
+    /// Loads the packages for `buckets` and gates each on its compute plan. `nil`, with the reason
+    /// logged, when a package fails to load, has no plan, or is not ``isNeuralEngineResident(_:)``:
+    /// the pipeline then keeps the base Noise/Vocoder/Tail chain. Before macOS 14.4 / iOS 17.4 there
+    /// is no `MLComputePlan`, so only the load is checked. Each package's placement is remembered in
+    /// ``placementCacheFile`` next to it (``PlacementRecord``), so a later launch on the same bundle,
+    /// OS build and hardware skips the plan; a changed key re-plans.
+    static func load(directory: URL, buckets: [Int]) async throws -> KokoroAneV3FoldedGenerator? {
+        let generator: KokoroAneV3FoldedGenerator
+        do {
+            generator = try KokoroAneV3FoldedGenerator(directory: directory, buckets: buckets)
+        } catch let error as CancellationError {
+            throw error
+        } catch {
+            logger.warning("Folded generator off: \(error) loading from \(directory.path); using the base chain")
+            return nil
+        }
+        guard #available(macOS 14.4, iOS 17.4, tvOS 17.4, *) else { return generator }
+        let logsPlacement = ProcessInfo.processInfo.environment[placementLogEnvironmentKey] == "1"
+        var records = readPlacementCache(in: directory)
+        var remembered = false
+        defer { if remembered { writePlacementCache(records, in: directory) } }
+        for (bucket, compiled) in generator.compiledURLs.sorted(by: { $0.key < $1.key }) {
+            let name = bundlePrefix + String(bucket)
+            let placement: Placement
+            let start = DispatchTime.now().uptimeNanoseconds
+            let cached = cachedPlacement(for: name, compiledURL: compiled, in: records)
+            if let cached {
+                placement = cached
+            } else {
+                do {
+                    placement = try await Self.placement(ofCompiledModelAt: compiled, units: .cpuAndNeuralEngine)
+                } catch let error as CancellationError {
+                    throw error
+                } catch {
+                    logger.warning(
+                        "Folded generator off: no compute plan for \(name) (\(error)); using the base chain")
+                    return nil
+                }
+                records[name] = PlacementRecord(key: .current(forCompiledBundleAt: compiled), placement: placement)
+                remembered = true
+            }
+            if logsPlacement {
+                // The plan is compiled apart from the model and cached per executable: ~5 s per
+                // package the first time, ~0.1 s after (M5 Pro, macOS 27); a remembered record skips it.
+                let seconds = Double(DispatchTime.now().uptimeNanoseconds - start) / 1e9
+                logger.info(
+                    "\(name) placement: \(placement.neuralEngine) Neural Engine, \(placement.gpu) GPU, "
+                        + "\(placement.cpu) CPU, \(placement.other) other, \(placement.unplaced) unplaced ops "
+                        + "(\(cached == nil ? "plan" : "remembered") in \(String(format: "%.2f", seconds)) s)")
+            }
+            guard isNeuralEngineResident(placement) else {
+                logger.warning(
+                    "Folded generator off: \(name) places "
+                        + "\(String(format: "%.1f", placement.neuralEngineFraction * 100))% of its ops on the "
+                        + "Neural Engine (\(placement.cpu) CPU, \(placement.gpu) GPU of \(placement.placed)), "
+                        + "below \(String(format: "%.0f", minimumNeuralEngineFraction * 100))%; using the base chain")
+                return nil
+            }
+        }
+        return generator
+    }
+
     private let models: [Int: MLModel]
     private let geometries: [Int: Geometry]
+    /// The compiled bundle each package was loaded from, for its compute plan.
+    private let compiledURLs: [Int: URL]
 
     /// Buckets this generator serves, ascending.
     var buckets: [Int] { geometries.keys.sorted() }
 
     /// Loads `KokoroGeneratorFold_<bucket>` for each bucket on `.cpuAndNeuralEngine` and checks its
-    /// input shapes against ``Geometry/forBucket(_:)``.
+    /// input shapes against ``Geometry/forBucket(_:)``. No placement gate: see ``load(directory:buckets:)``.
     init(directory: URL, buckets: [Int]) throws {
         var models: [Int: MLModel] = [:]
         var geometries: [Int: Geometry] = [:]
+        var compiledURLs: [Int: URL] = [:]
         for bucket in buckets {
             let name = Self.bundlePrefix + String(bucket)
             guard let geometry = Geometry.forBucket(bucket) else { throw KokoroAneV3Error.missingModel(name) }
-            let model = try KokoroAneV3Pipeline.openModel(in: directory, name: name, units: .cpuAndNeuralEngine)
+            let (model, compiled) = try KokoroAneV3Pipeline.loadModel(
+                in: directory, name: name, units: .cpuAndNeuralEngine)
             let inputs = model.modelDescription.inputDescriptionsByName
             let expected: [String: [Int]] = [
                 "x_pre": [geometry.rows, Self.xPreChannels, 1, geometry.width0],
@@ -388,9 +591,11 @@ struct KokoroAneV3FoldedGenerator {
             }
             models[bucket] = model
             geometries[bucket] = geometry
+            compiledURLs[bucket] = compiled
         }
         self.models = models
         self.geometries = geometries
+        self.compiledURLs = compiledURLs
     }
 
     func geometry(for bucket: Int) -> Geometry? { geometries[bucket] }
