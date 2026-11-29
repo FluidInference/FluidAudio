@@ -17,7 +17,6 @@ import Foundation
 /// space-to-depth copy of the harmonic spectrum (`har_s2d`), because Core ML split the in-graph
 /// shuffle between the CPU and the ANE and the hand-off garbled it (3-8 dB; 45 dB with this layout).
 ///
-/// Adapted from mattmireles/kokoro-coreml `scripts/probe_generator_ane_fold.py` (Apache-2.0).
 /// Export and parity checks: model-lab `models/kokoro-ane-fold`.
 struct KokoroAneV3FoldedGenerator: Sendable {
     /// `ups[0]` rate: one x_pre frame becomes 10 stage-1 samples.
@@ -52,8 +51,8 @@ struct KokoroAneV3FoldedGenerator: Sendable {
     static let placementLogEnvironmentKey = "FLUIDAUDIO_KOKORO_FOLD_PLACEMENT_LOG"
     /// Least fraction of a package's placed ops that `MLComputePlan` must put on the Neural Engine
     /// for the package to be used (``isNeuralEngineResident(_:)``). The packages use the engine's
-    /// native `sin`; where it is missing (M1/M2/A14, per mattmireles) Core ML moves ops to the CPU,
-    /// whose fp16 generator is 11-29 dB, or the package fails outright.
+    /// native `sin`; where it is missing (M1/M2/A14) Core ML moves ops to the CPU, whose fp16
+    /// generator is 11-29 dB, or the package fails outright.
     static let minimumNeuralEngineFraction = 0.95
 
     private static let logger = AppLogger(category: "KokoroAneV3FoldedGenerator")

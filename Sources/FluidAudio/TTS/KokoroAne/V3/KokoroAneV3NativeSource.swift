@@ -3,7 +3,7 @@ import Accelerate
 import Foundation
 
 /// Native equivalent of the toolkit's deterministic CoreMLSineGenV2 and forward STFT.
-/// Inspired by mattmireles/kokoro-coreml's vDSP source/STFT separation (Apache-2.0).
+/// The source and the forward STFT are separate vDSP stages.
 /// Uses checkpoint-exported DFT coefficients and retains our deterministic noise convention.
 struct KokoroAneV3NativeSource: Sendable {
     struct Parameters: Decodable, Sendable {

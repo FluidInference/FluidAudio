@@ -5,10 +5,9 @@
 Available in **FluidAudio v0.17.6**. Opt in with `version: .v3`. Existing callers continue to use `.legacy`.
 ANE-v3 requires macOS 15 or iOS 18 and uses a hybrid pipeline: static
 Albert and masked decoder graphs on CPU/ANE, native Accelerate source/STFT
-processing, and a generator adapted from
-[mattmireles/kokoro-coreml](https://github.com/mattmireles/kokoro-coreml): a
-CPU/GPU graph on the Metal route, an all-ANE folded graph on the Metal-free
-route (see [Folded ANE generator](#folded-ane-generator-metal-free-route)).
+processing, and a generator in two forms: a CPU/GPU graph on the Metal route,
+an all-ANE folded graph on the Metal-free route (see
+[Folded ANE generator](#folded-ane-generator-metal-free-route)).
 Core ML chooses hardware within each requested compute-unit policy; this
 is not an ANE-only runtime. V3 accepts the default compute policy,
 `.aneTailGpu` or `.aneTailCpu`, and follows the same OS-dependent default as
@@ -77,8 +76,7 @@ at the `conv_post` logits; `KokoroAneV3FoldedGenerator` folds the inputs
 conv reads, the `sm`/`zm` masks), unfolds the logits and runs the exp / sin /
 inverse-STFT tail (n_fft 20, hop 5, periodic Hann, normalised like
 `KokoroTail_v2`, so no `generatorColaGain`) in Accelerate. Export, geometry and
-parity checks: model-lab `models/kokoro-ane-fold` (adapted from
-mattmireles/kokoro-coreml `scripts/probe_generator_ane_fold.py`, Apache-2.0).
+parity checks: model-lab `models/kokoro-ane-fold`.
 
 On a Metal-free routing (`tail` not `.cpuAndGPU`), requests up to 200 frames run
 Decoder + native source + folded generator and report `usedFastVocoder == true`;
@@ -163,8 +161,8 @@ packages and their two compute plans), 0.19 s on the next launch with the
 remembered verdict; with the file removed the same executable re-plans in
 0.39 s from the OS's per-executable plan cache, which a rebuilt app loses.
 Verified on M5 Pro / macOS 27.0 only: the packages use the native `sin`
-Snake; ANE generations without it (M1, M2, A14 per mattmireles) are untested
-and may need the `poly` export.
+Snake; ANE generations without native `sin` (M1, M2, A14) are untested and
+may need the `poly` export.
 
 The unit tests (`KokoroAneV3FoldedGeneratorTests`) cover the geometry (120, 160
 and 200), the bucket discovery and choice (121-160 frames go to 160), masks,
