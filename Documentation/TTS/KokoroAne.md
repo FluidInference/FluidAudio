@@ -51,7 +51,7 @@ routes. Both routes speak at the legacy chain's level, which matches the
 PyTorch reference: the fast generator used to be 1.5x louder (+3.5 dB, #1182). Pass `computeUnits: .aneTailGpu`
 to keep the GPU route on OS 27.
 
-### Folded ANE generator (Metal-free route)
+### Folded ANE generator (Metal-free route) (beta)
 
 `KokoroGeneratorFold_<bucket>`, one per decoder bucket (`KokoroAneV3Assets.bucketPairs`:
 100, 120, 140, 160, 180, 200 and 240 frames), is the iSTFTNet generator (the
@@ -160,9 +160,11 @@ process: 18.2 s on a new executable's first launch (the ANE compile of both
 packages and their two compute plans), 0.19 s on the next launch with the
 remembered verdict; with the file removed the same executable re-plans in
 0.39 s from the OS's per-executable plan cache, which a rebuilt app loses.
-Verified on M5 Pro / macOS 27.0 only: the packages use the native `sin`
-Snake; ANE generations without native `sin` (M1, M2, A14) are untested and
-may need the `poly` export.
+**Beta.** The folded generator has been tested only on an M5 Pro running
+macOS 27.0. The packages use the native `sin` Snake; ANE generations without
+native `sin` (M1, M2, A14) are untested and may need the `poly` export. The
+placement gate keeps the base chain on a chip that does not place the package
+on the Neural Engine, and `foldedGenerator: false` opts out entirely.
 
 The unit tests (`KokoroAneV3FoldedGeneratorTests`) cover the geometry (120, 160
 and 200), the bucket discovery and choice (121-160 frames go to 160), masks,

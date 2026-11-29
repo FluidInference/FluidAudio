@@ -18,6 +18,9 @@ import Foundation
 /// shuffle between the CPU and the ANE and the hand-off garbled it (3-8 dB; 45 dB with this layout).
 ///
 /// Export and parity checks: model-lab `models/kokoro-ane-fold`.
+///
+/// Beta: tested only on an M5 Pro running macOS 27.0. Other Neural Engine generations go
+/// through the placement gate and fall back to the base chain.
 struct KokoroAneV3FoldedGenerator: Sendable {
     /// `ups[0]` rate: one x_pre frame becomes 10 stage-1 samples.
     static let stage1Rate = 10
