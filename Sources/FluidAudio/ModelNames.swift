@@ -25,9 +25,10 @@ public enum Repo: String, CaseIterable, Sendable {
     /// five-value weights as a sparsity mask plus fp16 palettes (321 MB,
     /// iOS 18+). Loaded through `AsrModelVersion.phonon2`.
     case phonon2 = "FluidInference/phonon-2-coreml"
-    /// Phonon-2.5 multilingual, dense LUT3 encoder for CPU/GPU execution.
-    /// Published conversion and validation: FluidInference/mobius#113.
-    case phonon25 = "Muesli-HQ/phonon-2.5-coreml"
+    /// Phonon-2.5 multilingual. The encoder uses the sparse five-value layout with
+    /// silu/sigmoid in exact exp form, so it runs on the Neural Engine with transcripts
+    /// identical to the GPU build. Conversion: FluidInference/mobius#113 plus `--exact-sigmoid`.
+    case phonon25 = "ferdinandl007/phonon-2.5-ane-coreml"
     /// Underdog Bark 3.0 (Conway Research): post-training of parakeet-tdt-0.6b-v3
     /// (via moondream/parakeet-ultra), English, verbatim. Same tokenizer, window and
     /// decoder/joint contract as v3; the encoder keeps the checkpoint's exact
@@ -358,7 +359,7 @@ public enum Repo: String, CaseIterable, Sendable {
         case .diarizer:
             return "df2625ac79a7ac6b65ad868fee6d80f320da4232"
         case .phonon25:
-            return "a042ef89966d289df295709b58ffdabb50bd2510"
+            return "a3de99843d5a0c69ea83ba83aa2ff60f28783da8"
         default:
             return "main"
         }

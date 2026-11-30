@@ -16,8 +16,8 @@ public enum AsrModelVersion: Sendable {
     /// English only. Same architecture and contract as v3; the encoder ships
     /// as exact five-value palettes (iOS 18+).
     case phonon2
-    /// Phonon-2.5 multilingual: v3-family contract with a dense LUT3 encoder.
-    /// The encoder defaults to CPU/GPU; ANE activation parity is not validated.
+    /// Phonon-2.5 multilingual: v3-family contract. The encoder runs on the Neural
+    /// Engine by default, like v3, with transcripts identical to the GPU build.
     case phonon25
     /// Underdog Bark 3.0 (Conway Research): post-training of v3, English, verbatim.
     /// Same architecture and contract as v3; the encoder ships as exact five-value
@@ -215,24 +215,14 @@ extension AsrModels {
         let computeUnits: MLComputeUnits
     }
 
-    /// Select encoder placement separately from decoder/joint configuration.
-    /// Phonon-2.5's published dense encoder has passed the GPU gate, while the
-    /// sparse ANE conversion has not. Keep ANE opt-in unavailable for this model:
-    /// without an explicit request its encoder runs on CPU/GPU, or on the CPU
-    /// when the configuration is CPU-only (background-safe / CI configurations).
+    /// Select encoder placement separately from decoder/joint configuration:
+    /// an explicit request wins, otherwise the configuration's compute units.
     static func resolvedEncoderComputeUnits(
         for version: AsrModelVersion,
         configuration: MLComputeUnits,
         requested: MLComputeUnits? = nil
-    ) throws -> MLComputeUnits {
-        guard version == .phonon25 else { return requested ?? configuration }
-        let units = requested ?? (configuration == .cpuOnly ? .cpuOnly : .cpuAndGPU)
-        guard units == .cpuAndGPU || units == .cpuOnly else {
-            throw AsrModelsError.loadingFailed(
-                "Phonon-2.5 supports the GPU encoder or CPU-only diagnostics; "
-                    + "ANE encoder parity is not validated. Use encoderComputeUnits: .cpuAndGPU.")
-        }
-        return units
+    ) -> MLComputeUnits {
+        requested ?? configuration
     }
 
     private static func createModelSpecs(
@@ -259,11 +249,9 @@ extension AsrModels {
             // M-series) for ~+8% end-to-end RTFx, WER-neutral. ANE remains the default
             // because it is far more power-efficient on iOS; opt into GPU for
             // throughput-oriented / plugged-in workloads. See docs/perf/parakeet-v3-encoder.md.
-            // Phonon-2.5 is the exception: CPU/GPU by default, ANE placements rejected
-            // (see resolvedEncoderComputeUnits).
             ModelSpec(
                 fileName: fileNames.encoder,
-                computeUnits: try resolvedEncoderComputeUnits(
+                computeUnits: resolvedEncoderComputeUnits(
                     for: version, configuration: config.computeUnits, requested: encoderComputeUnits)
             ),
         ]
@@ -389,8 +377,6 @@ extension AsrModels {
     ) throws -> AsrModels {
         try checkPlatformSupport(for: version)
         let config = configuration ?? defaultConfiguration()
-        _ = try resolvedEncoderComputeUnits(
-            for: version, configuration: config.computeUnits, requested: encoderComputeUnits)
         let names = getModelFileNames(version: version, encoderPrecision: encoderPrecision)
         func component(_ name: String, units: MLComputeUnits) throws -> MLModel {
             let url = directory.appendingPathComponent(name)
@@ -436,7 +422,7 @@ extension AsrModels {
     /// - Parameters:
     ///   - directory: Directory containing the model files
     ///   - configuration: Optional MLModel configuration. When provided, the configuration's
-    ///                   computeUnits will be respected (Phonon-2.5's encoder: see below). When
+    ///                   computeUnits will be respected. When
     ///                   nil, platform-optimized defaults are used (per-model optimization).
     ///   - version: ASR model version to load (defaults to v3)
     ///   - encoderComputeUnits: Optional override for the conformer encoder's compute units.
@@ -445,15 +431,12 @@ extension AsrModels {
     ///                   on the GPU (~+8% RTFx, WER-neutral on Apple Silicon) for
     ///                   throughput-oriented workloads; ANE stays the default for power
     ///                   efficiency on iOS. See docs/perf/parakeet-v3-encoder.md.
-    ///                   Phonon-2.5 only accepts `.cpuAndGPU` (its default) or `.cpuOnly`
-    ///                   (also chosen when the configuration is CPU-only); ANE placements throw.
     ///
     /// - Returns: Loaded ASR models
     ///
     /// - Note: The default configuration pins the preprocessor to CPU and every other
     ///         Parakeet component to `.cpuAndNeuralEngine` to avoid GPU dispatch, which keeps
-    ///         background execution permitted on iOS. Phonon-2.5 is an exception:
-    ///         its encoder defaults to CPU/GPU and is intended for foreground use.
+    ///         background execution permitted on iOS.
     public static func load(
         from directory: URL,
         configuration: MLModelConfiguration? = nil,
@@ -784,7 +767,7 @@ extension AsrModels {
                 DownloadSpec(fileName: Names.preprocessorFile, computeUnits: .cpuOnly),
                 DownloadSpec(
                     fileName: fileNames.encoder,
-                    computeUnits: try resolvedEncoderComputeUnits(
+                    computeUnits: resolvedEncoderComputeUnits(
                         for: version, configuration: defaultUnits, requested: encoderComputeUnits)),
                 DownloadSpec(fileName: fileNames.decoder, computeUnits: defaultUnits),
                 DownloadSpec(fileName: fileNames.joint, computeUnits: defaultUnits),
@@ -859,7 +842,7 @@ extension AsrModels {
     ) async throws -> AsrModels {
         // Same order as loadLocal/load: platform before encoder placement, both before any download.
         try checkPlatformSupport(for: version)
-        let resolvedEncoder = try resolvedEncoderComputeUnits(
+        let resolvedEncoder = resolvedEncoderComputeUnits(
             for: version, configuration: (configuration ?? defaultConfiguration()).computeUnits,
             requested: encoderComputeUnits)
         let targetDir = try await download(
