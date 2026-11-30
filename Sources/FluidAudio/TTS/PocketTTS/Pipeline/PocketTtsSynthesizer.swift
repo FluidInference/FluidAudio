@@ -192,7 +192,8 @@ public struct PocketTtsSynthesizer {
         temperature: Float? = nil,
         seed: UInt64? = nil,
         maxTokensPerChunk: Int = PocketTtsConstants.maxTokensPerChunk,
-        language: PocketTtsLanguage = .english
+        language: PocketTtsLanguage = .english,
+        endPolicy: PocketTtsEndPolicyMaker? = nil
     ) async throws -> AsyncThrowingStream<AudioFrame, Error> {
         let temperature = temperature ?? language.defaultTemperature
         let store = try currentModelStore()
@@ -203,7 +204,8 @@ public struct PocketTtsSynthesizer {
             temperature: temperature,
             seed: seed,
             maxTokensPerChunk: maxTokensPerChunk,
-            language: language
+            language: language,
+            endPolicy: endPolicy
         )
     }
 
@@ -225,7 +227,8 @@ public struct PocketTtsSynthesizer {
         temperature: Float? = nil,
         seed: UInt64? = nil,
         maxTokensPerChunk: Int = PocketTtsConstants.maxTokensPerChunk,
-        language: PocketTtsLanguage = .english
+        language: PocketTtsLanguage = .english,
+        endPolicy: PocketTtsEndPolicyMaker? = nil
     ) async throws -> AsyncThrowingStream<AudioFrame, Error> {
         let temperature = temperature ?? language.defaultTemperature
         let store = try currentModelStore()
@@ -295,7 +298,8 @@ public struct PocketTtsSynthesizer {
             seedValue: seedValue,
             chunkCount: chunkCount,
             temperature: temperature,
-            language: language
+            language: language,
+            endPolicy: endPolicy
         )
 
         return makeStream(generator: generator)
@@ -422,6 +426,7 @@ public struct PocketTtsSynthesizer {
         let chunkCount: Int
         let temperature: Float
         let language: PocketTtsLanguage
+        let endPolicy: PocketTtsEndPolicyMaker?
 
         init(
             constants: PocketTtsConstantsBundle,
@@ -442,8 +447,10 @@ public struct PocketTtsSynthesizer {
             seedValue: UInt64,
             chunkCount: Int,
             temperature: Float,
-            language: PocketTtsLanguage
+            language: PocketTtsLanguage,
+            endPolicy: PocketTtsEndPolicyMaker? = nil
         ) {
+            self.endPolicy = endPolicy
             self.constants = constants
             self.voiceData = voiceData
             self.chunks = chunks
@@ -548,12 +555,16 @@ public struct PocketTtsSynthesizer {
                     let cachePosition = try PocketTtsSynthesizer.kvCachePosition(in: kvState)
                     let maxGenLen = PocketTtsSynthesizer.boundedGenerationFrameCount(
                         text: chunk.text, cachePosition: cachePosition)
-                    var eosStep: Int?
+                    var endStep: Int?
                     var sequence = try PocketTtsSynthesizer.createBosStartSequence(
                         bosEmbedding: constants.bosEmbedding,
                         splitKV: flowlmLayerKeys.isSplitKV)
                     let totalFramesAfterEos =
                         framesAfterEos + PocketTtsConstants.extraFramesAfterDetection
+                    // The caller's end policy, or the default EOS rule.
+                    var end: any PocketTtsEndPolicy =
+                        endPolicy?(chunk.text, totalFramesAfterEos)
+                        ?? PocketTtsEosEnd(framesAfterEos: totalFramesAfterEos)
 
                     for step in 0..<maxGenLen {
                         if Task.isCancelled { break }
@@ -562,17 +573,6 @@ public struct PocketTtsSynthesizer {
                             sequence: sequence,
                             kvState: &kvState
                         )
-
-                        if eosLogit > PocketTtsConstants.eosThreshold && eosStep == nil
-                            && step >= PocketTtsConstants.minFramesBeforeEos
-                        {
-                            eosStep = step
-                            PocketTtsSynthesizer.logger.info(
-                                "Stream chunk \(chunkIdx + 1) EOS at step \(step)")
-                        }
-                        if let eos = eosStep, step >= eos + totalFramesAfterEos {
-                            break
-                        }
 
                         let latent = try await flowDecodeStep(
                             transformerOut: transformerOut
@@ -589,15 +589,23 @@ public struct PocketTtsSynthesizer {
                                 utteranceIndex: nil
                             ))
 
+                        if end.ended(afterFrame: frameSamples, step: step, eosLogit: eosLogit) {
+                            endStep = step
+                            PocketTtsSynthesizer.logger.info(
+                                "Stream chunk \(chunkIdx + 1) ended at step \(step)")
+                            break
+                        }
+
                         sequence = try PocketTtsSynthesizer.createSequenceFromLatent(latent)
                     }
 
                     if !Task.isCancelled {
+                        // The end step's own frame was made: one frame past it, as `eosStep + framesAfterEos`.
                         try PocketTtsSynthesizer.validateGenerationCompleted(
                             generatedFrameLimit: maxGenLen,
                             cachePosition: cachePosition,
-                            eosStep: eosStep,
-                            framesAfterEos: totalFramesAfterEos)
+                            eosStep: endStep,
+                            framesAfterEos: 1)
                     }
 
                     if Task.isCancelled { break }

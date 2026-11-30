@@ -213,7 +213,8 @@ public actor PocketTtsManager {
         text: String,
         voice: String? = nil,
         temperature: Float? = nil,
-        maxTokensPerChunk: Int = PocketTtsConstants.maxTokensPerChunk
+        maxTokensPerChunk: Int = PocketTtsConstants.maxTokensPerChunk,
+        endPolicy: PocketTtsEndPolicyMaker? = nil
     ) async throws -> AsyncThrowingStream<PocketTtsSynthesizer.AudioFrame, Error> {
         let temperature = temperature ?? language.defaultTemperature
         guard isInitialized else {
@@ -229,7 +230,8 @@ public actor PocketTtsManager {
                 voice: selectedVoice,
                 temperature: temperature,
                 maxTokensPerChunk: maxTokensPerChunk,
-                language: language
+                language: language,
+                endPolicy: endPolicy
             )
         }
     }
@@ -243,13 +245,15 @@ public actor PocketTtsManager {
     ///   - voiceData: Voice conditioning data (e.g., from cloneVoice).
     ///   - temperature: Generation temperature (default: the language pack's
     ///     `defaultTemperature`, 0.7 for most packs and 0.3 for `.english`).
+    ///   - endPolicy: Makes each chunk's end policy (default: `PocketTtsEosEnd`).
     /// - Returns: An `AsyncThrowingStream` of audio frames. Throws if a model
     ///   inference error occurs during generation.
     public func synthesizeStreaming(
         text: String,
         voiceData: PocketTtsVoiceData,
         temperature: Float? = nil,
-        maxTokensPerChunk: Int = PocketTtsConstants.maxTokensPerChunk
+        maxTokensPerChunk: Int = PocketTtsConstants.maxTokensPerChunk,
+        endPolicy: PocketTtsEndPolicyMaker? = nil
     ) async throws -> AsyncThrowingStream<PocketTtsSynthesizer.AudioFrame, Error> {
         let temperature = temperature ?? language.defaultTemperature
         guard isInitialized else {
@@ -264,7 +268,8 @@ public actor PocketTtsManager {
                 voiceData: voiceData,
                 temperature: temperature,
                 maxTokensPerChunk: maxTokensPerChunk,
-                language: language
+                language: language,
+                endPolicy: endPolicy
             )
         }
     }
