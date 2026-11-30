@@ -563,7 +563,9 @@ public struct PocketTtsSynthesizer {
                             kvState: &kvState
                         )
 
-                        if eosLogit > PocketTtsConstants.eosThreshold && eosStep == nil {
+                        if eosLogit > PocketTtsConstants.eosThreshold && eosStep == nil
+                            && step >= PocketTtsConstants.minFramesBeforeEos
+                        {
                             eosStep = step
                             PocketTtsSynthesizer.logger.info(
                                 "Stream chunk \(chunkIdx + 1) EOS at step \(step)")
@@ -678,7 +680,9 @@ public struct PocketTtsSynthesizer {
                         if Task.isCancelled { break }
                         let (transformerOut, eosLogit) = try await flowLMStep(
                             sequence: sequence, kvState: &kvState)
-                        if eosLogit > PocketTtsConstants.eosThreshold && eosStep == nil {
+                        if eosLogit > PocketTtsConstants.eosThreshold && eosStep == nil
+                            && step >= PocketTtsConstants.minFramesBeforeEos
+                        {
                             eosStep = step
                         }
                         if let eos = eosStep, step >= eos + totalFramesAfterEos { break }
