@@ -43,6 +43,9 @@ public enum PocketTtsConstants {
     public static let temperature: Float = 0.7
     /// flowlm_step EOS logit threshold — above this means the model is done speaking.
     public static let eosThreshold: Float = -4.0
+    /// EOS is ignored on the first frames of a chunk, as upstream Kyutai's `_MIN_FRAMES_BEFORE_EOS`: before speech
+    /// starts, the EOS logit of some voices crosses the threshold, and a short text then ends before its words are spoken.
+    public static let minFramesBeforeEos: Int = 6
     public static let shortTextPadFrames: Int = 3
     public static let longTextExtraFrames: Int = 1
     public static let extraFramesAfterDetection: Int = 2
