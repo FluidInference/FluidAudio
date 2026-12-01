@@ -57,7 +57,7 @@ import FluidAudio
 
 let manager = try await Supertonic3Manager.downloadAndCreate(
     computeUnits: .cpuAndNeuralEngine,
-    vectorEstimator: .aneBucketed(.int4)   // optional; default .fp16Dynamic
+    vectorEstimator: .aneBucketed(.int6)   // optional; this is the default
 )
 
 let style = try Supertonic3VoiceStyle.load(
@@ -78,7 +78,7 @@ text                       voice style JSON (M1.json …)
   v                                v
 Supertonic3TextChunker       Supertonic3VoiceStyle.load
   |  (paragraph → sentence       |  (style_ttl  [1, 50, 256]
-  |   → comma → word, 70          |   style_dp  [1,  8,  16])
+  |   → comma → word, 110         |   style_dp  [1,  8,  16])
   |   chars Latin / 57 CJK)       |
   v                                |
 Supertonic3UnicodeProcessor        |
@@ -115,7 +115,7 @@ times, feeding each `denoised_latent` back in as the next step's
 | `Assets/Supertonic3ModelStore.swift` | Actor — loads the 4 `.mlmodelc` bundles + `tts.json` + `unicode_indexer.json` |
 | `Assets/Supertonic3ResourceDownloader.swift` | HuggingFace pull for `FluidInference/supertonic-3-coreml` |
 | `Pipeline/Preprocess/Supertonic3UnicodeProcessor.swift` | NFKD normalize + emoji strip + symbol replace + `<lang>` wrap + 65536-entry codepoint → token-id lookup, pads to fixed T=128 |
-| `Pipeline/Preprocess/Supertonic3TextChunker.swift` | Sentence-aware chunker (70 chars Latin, 57 CJK) for long utterances |
+| `Pipeline/Preprocess/Supertonic3TextChunker.swift` | Sentence-aware chunker (110 chars Latin, 70 with int4, 57 CJK) for long utterances |
 | `Pipeline/Synthesize/Supertonic3Synthesizer.swift` | 4-stage CoreML driver — text_encoder + duration_predictor → 8-step vector_estimator → vocoder |
 | `Pipeline/Synthesize/Supertonic3LatentSampler.swift` | Noisy-latent + latent-mask sampling for the flow-matching loop |
 | `Pipeline/Synthesize/Supertonic3MultiArray.swift` | `MLMultiArray` ergonomics shared by the synthesizer stages |
@@ -140,9 +140,9 @@ Mirrors the upstream `UnicodeProcessor` from
 
 The `text_encoder` + `duration_predictor` models pin the T axis at
 **128**; longer inputs are truncated and shorter ones zero-padded. The
-chunker keeps each pass under 70 (Latin) / 57 (CJK) characters. About 110
-Latin characters would fit the 128-token window, but output quality drops as
-a chunk nears it, so the caps stay lower (#669).
+chunker keeps each pass under 110 Latin characters (70 with an int4
+VectorEstimator, see below) or 57 CJK characters, and splits further any chunk
+whose NFKD codepoints plus `<lang>` tags would not fit the 128-token window.
 
 ## Voice styles
 
@@ -223,14 +223,14 @@ CLI flag. Two independent axes:
 builds land ~94–96% on the Neural Engine (~2.7× faster end-to-end). The
 synthesizer pads each chunk's latent up to the smallest bucket ≥ its length and
 trims back before the vocoder; the bucket model is loaded lazily. Per-chunk
-length is bounded by the 70/57-char chunker, so the **L128** bucket covers the
-common case.
+length is bounded by the chunker (110/70/57 characters), so the **L128** or
+**L256** bucket covers it.
 
 | `Supertonic3VectorEstimator` | `--ve-variant` | shape | device | bundle |
 |---|---|---|---|---|
 | `.fp16Dynamic` | `fp16` | RangeDim | CPU/GPU | `VectorEstimator_v2.mlmodelc` (repo root) |
 | `.dynamic(q)` | `dyn-int8` / `dyn-int6` / `dyn-int4` | RangeDim | CPU/GPU | `VectorEstimatorVariants/VectorEstimator_v2_int{8,6,4}.mlmodelc` |
-| `.aneBucketed(q)` (default `int4`) | `int8` / `int6` / `int4` | fixed L=128/256/512 | **ANE** | `VectorEstimatorVariants/VectorEstimator_v2_L{128,256,512}_int{8,6,4}.mlmodelc` |
+| `.aneBucketed(q)` (default `int6`) | `int8` / `int6` / `int4` | fixed L=128/256/512 | **ANE** | `VectorEstimatorVariants/VectorEstimator_v2_L{128,256,512}_int{8,6,4}.mlmodelc` |
 
 **Quantization → size only** (placement and latency are unchanged — ANE compute
 is precision-independent). All are post-training, weight-only:
@@ -265,23 +265,23 @@ synthesizer picks the smallest bucket that fits.
   concatenates per-chunk audio with `silenceDuration` (default 0.05 s)
   in between — fine for paragraphs, but per-chunk prosody continuity
   is not preserved.
-- **Chunk length and the int4 VectorEstimator.** The 70-character cap exists
-  because the default `.aneBucketed(.int4)` VectorEstimator loses words on
-  longer chunks. The int6 and int8 builds do not. Eight 126–176-character
-  English sentences (voice M1), transcribed with Parakeet v3 (#1191):
+- **Chunk length and the VectorEstimator.** The int4 builds lose words on
+  longer chunks; int6, int8 and fp16 do not. Eight 126–176-character English
+  sentences (voice M1), transcribed with Parakeet v3 (#1191):
 
   | VectorEstimator | Cap 70 | Cap 90 | Cap 110 | Cap 140 |
   |---|---:|---:|---:|---:|
-  | `.aneBucketed(.int4)` (default) | 0.5% | 3.6% | 4.1% | 7.3% |
-  | `.aneBucketed(.int6)` | | | | 0.0% |
+  | `.aneBucketed(.int4)` | 0.5% | 3.6% | 4.1% | 7.3% |
+  | `.aneBucketed(.int6)` (default) | | | 0.0% | 0.0% |
   | `.aneBucketed(.int8)` | | | | 0.0% |
   | `.fp16Dynamic` | 0.0% | | | 0.0% |
 
-  For long-form text, use `.aneBucketed(.int6)` (+48 MB over int4) and pass
-  `maxChunkLength: 110` to `synthesize`, so most sentences are split once or
-  not at all. Any chunk that would not fit the 128-token window is split
+  So the default is `.aneBucketed(.int6)` (48 MB more than int4, same speed)
+  with 110-character chunks, which keeps most sentences in one or two pieces;
+  int4 builds keep the 70-character cap. Pass `maxChunkLength` to `synthesize`
+  to override. Any chunk that would not fit the 128-token window is split
   further, so a large cap never cuts text off (English tops out near 119
-  characters).
+  characters). Korean and Japanese stay at 57 characters (not re-measured).
 - **WER on whitespace-free scripts.** Korean / Japanese have no word
   boundaries; `WERCalculator` splits on whitespace and reports
   near-100% WER. Trust CER on those rows.

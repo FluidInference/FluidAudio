@@ -142,4 +142,16 @@ final class Supertonic3TextChunkerTests: XCTestCase {
             Supertonic3Synthesizer.chunksFittingTextWindow(text: text, language: "en", maxLen: maxLen),
             Supertonic3TextChunker.chunk(text: text, maxLen: maxLen))
     }
+
+    func testDefaultCapFollowsTheVectorEstimator() {
+        XCTAssertEqual(Supertonic3VectorEstimator.default, .aneBucketed(.int6))
+        let cap = Supertonic3Constants.defaultMaxChunkLength
+        XCTAssertEqual(cap("en", .default), Supertonic3Constants.maxChunkLengthLatinLong)
+        XCTAssertEqual(cap("de", .aneBucketed(.int8)), Supertonic3Constants.maxChunkLengthLatinLong)
+        XCTAssertEqual(cap("en", .fp16Dynamic), Supertonic3Constants.maxChunkLengthLatinLong)
+        // int4 builds lose words on longer chunks (#1191).
+        XCTAssertEqual(cap("en", .aneBucketed(.int4)), Supertonic3Constants.maxChunkLengthLatin)
+        XCTAssertEqual(cap("en", .dynamic(.int4)), Supertonic3Constants.maxChunkLengthLatin)
+        XCTAssertEqual(cap("ja", .default), Supertonic3Constants.maxChunkLengthCJK)
+    }
 }

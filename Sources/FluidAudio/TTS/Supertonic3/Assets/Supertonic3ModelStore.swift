@@ -21,7 +21,7 @@ public actor Supertonic3ModelStore {
 
     private let directory: URL?
     private let computeUnits: MLComputeUnits
-    private let veOption: Supertonic3VectorEstimator
+    let veOption: Supertonic3VectorEstimator
 
     private var repoDirectory: URL?
     private var textEncoderModel: MLModel?

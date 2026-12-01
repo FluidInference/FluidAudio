@@ -43,9 +43,8 @@ struct Supertonic3Synthesizer {
     ) async throws -> (samples: [Float], duration: Float) {
         let maxLen =
             maxChunkLength
-            ?? (Supertonic3Constants.cjkLanguages.contains(language)
-                ? Supertonic3Constants.maxChunkLengthCJK
-                : Supertonic3Constants.maxChunkLengthLatin)
+            ?? Supertonic3Constants.defaultMaxChunkLength(
+                language: language, vectorEstimator: store.veOption)
 
         let chunks = Self.chunksFittingTextWindow(text: text, language: language, maxLen: maxLen)
         guard !chunks.isEmpty else { throw Supertonic3Error.emptyText }

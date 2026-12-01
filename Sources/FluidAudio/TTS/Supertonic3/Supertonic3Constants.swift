@@ -79,13 +79,16 @@ public enum Supertonic3Constants {
     /// (CLI `--silence`).
     public static let defaultSilenceDuration: Float = 0.05
 
-    /// Max characters per chunk when synthesizing long English/Latin text.
-    /// Although `textTFixed = 128` would *fit* ~110 chars, the model's output
-    /// degrades as a chunk approaches that token window (a 105-char single
-    /// chunk scored 17.6% WER vs 0% at 71 chars), so the cap is held at 70 to
-    /// keep every chunk in the clean regime. Longer text is split by
-    /// `Supertonic3TextChunker` before reaching the encoder. See #669.
+    /// Max characters per chunk for English/Latin text with an int4
+    /// VectorEstimator. The int4 builds lose words as a chunk grows (a 105-char
+    /// chunk scored 17.6% WER vs 0% at 71 chars, #669; 0.5% at 70 vs 7.3% at
+    /// 140 over eight sentences, #1191), so the cap is held at 70.
     public static let maxChunkLengthLatin: Int = 70
+
+    /// Max characters per chunk for English/Latin text with an int6, int8 or
+    /// fp16 VectorEstimator, which stayed at 0–0.5% WER on 110- and
+    /// 140-character chunks (#1191). Fewer splits keep sentences in one piece.
+    public static let maxChunkLengthLatinLong: Int = 110
 
     /// Tighter chunk cap for Korean / Japanese. CJK expands to more codepoints
     /// per visible character after NFKD, so the same token-window budget holds
@@ -105,5 +108,14 @@ public enum Supertonic3Constants {
 
     /// Languages that should use the tighter `maxChunkLengthCJK` (57-char) chunker.
     public static let cjkLanguages: Set<String> = ["ko", "ja"]
+
+    /// Default chunk cap for `language` with `vectorEstimator`: 57 for Korean and
+    /// Japanese, 70 for other languages with an int4 build, 110 otherwise.
+    public static func defaultMaxChunkLength(
+        language: String, vectorEstimator: Supertonic3VectorEstimator
+    ) -> Int {
+        if cjkLanguages.contains(language) { return maxChunkLengthCJK }
+        return vectorEstimator.losesWordsOnLongChunks ? maxChunkLengthLatin : maxChunkLengthLatinLong
+    }
 }
 #endif
