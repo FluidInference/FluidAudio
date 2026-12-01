@@ -109,9 +109,10 @@ public struct TTS {
         var supertonicTotalSteps: Int = Supertonic3Constants.defaultTotalSteps
         var supertonicSpeed: Float = Supertonic3Constants.defaultSpeed
         var supertonicSilence: Float = Supertonic3Constants.defaultSilenceDuration
+        var supertonicMaxChunkLength: Int? = nil
         // VectorEstimator build: fp16 | int8/int6/int4 (ANE-bucketed) |
-        // dyn-int8/dyn-int6/dyn-int4 (dynamic CPU/GPU). Default fp16.
-        var supertonicVE: Supertonic3VectorEstimator = .aneBucketed(.int4)
+        // dyn-int8/dyn-int6/dyn-int4 (dynamic CPU/GPU). Default int6 (ANE-bucketed).
+        var supertonicVE: Supertonic3VectorEstimator = .default
         // LuxTTS zero-shot voice-cloning args.
         var luxttsPromptAudioPath: String? = nil
         var luxttsPromptText: String? = nil
@@ -304,6 +305,11 @@ public struct TTS {
                     supertonicSilence = v
                     i += 1
                 }
+            case "--max-chunk-length":
+                if i + 1 < arguments.count, let v = Int(arguments[i + 1]), v > 0 {
+                    supertonicMaxChunkLength = v
+                    i += 1
+                }
             case "--alpha":
                 if i + 1 < arguments.count, let v = Float(arguments[i + 1]) {
                     styletts2Alpha = v
@@ -493,6 +499,7 @@ public struct TTS {
                 voiceStylePath: supertonicVoiceStylePath, voiceName: voice,
                 totalSteps: supertonicTotalSteps, speed: supertonicSpeed,
                 silenceDuration: supertonicSilence,
+                maxChunkLength: supertonicMaxChunkLength,
                 vectorEstimator: supertonicVE,
                 metricsPath: metricsPath, cpuOnly: cpuOnly)
         case .luxtts:
@@ -1403,7 +1410,7 @@ public struct TTS {
         func q(_ s: String) -> Supertonic3Quantization? { Supertonic3Quantization(rawValue: s) }
         switch raw {
         case "fp16", "fp16dynamic": return .fp16Dynamic
-        case "default", "": return .aneBucketed(.int4)
+        case "default", "": return .default
         case "int8", "int6", "int4", "ane-int8", "ane-int6", "ane-int4":
             return q(String(raw.split(separator: "-").last!)).map { .aneBucketed($0) }
         case "dyn-int8", "dyn-int6", "dyn-int4", "dynamic-int8", "dynamic-int6", "dynamic-int4":
@@ -1417,6 +1424,7 @@ public struct TTS {
         voiceStylePath: String?, voiceName: String,
         totalSteps: Int, speed: Float,
         silenceDuration: Float,
+        maxChunkLength: Int?,
         vectorEstimator: Supertonic3VectorEstimator,
         metricsPath: String?, cpuOnly: Bool
     ) async {
@@ -1459,7 +1467,7 @@ public struct TTS {
             let result = try await manager.synthesize(
                 text: text, language: language, style: style,
                 totalSteps: totalSteps, speed: speed,
-                silenceDuration: silenceDuration)
+                silenceDuration: silenceDuration, maxChunkLength: maxChunkLength)
             let tSynth1 = Date()
 
             let outURL = resolveInputURL(output)
@@ -1803,6 +1811,8 @@ public struct TTS {
                                      --total-steps 8            denoising step count (default 8)
                                      --speed 1.05               duration multiplier (default 1.05)
                                      --silence 0.05             inter-chunk silence seconds (default 0.05)
+                                     --ve-variant int6          VectorEstimator: int6 (default), int8, int4, fp16, dyn-int8…
+                                     --max-chunk-length <n>     characters per chunk (default 110; 70 with int4; 57 ko, ja)
                                      --cpu-only                 disable Neural Engine
                                    LuxTTS (zero-shot voice cloning, 48 kHz):
                                      --prompt-audio <clip.wav>  required — voice prompt (<= 5 s used)

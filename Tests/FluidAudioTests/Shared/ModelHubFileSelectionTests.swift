@@ -159,6 +159,35 @@ final class ModelHubFileSelectionTests: XCTestCase {
         XCTAssertFalse(TreeStubURLProtocol.treeRequests.contains { $0.contains("mlpackage") })
     }
 
+    // MARK: - supertonic3 root: no loose root .json sweep (#1191)
+
+    func testSupertonic3RootDownloadSkipsLooseRootJson() async throws {
+        // The supertonic-3 repo root carries both `Config.json` and `config.json`,
+        // which collide on a case-insensitive volume. Only the required root files
+        // (`tts.json`, `unicode_indexer.json`) and model bundles may be fetched.
+        let required = ModelNames.Supertonic3.requiredFiles(veVariant: nil)
+        let bundles = required.filter { $0.hasSuffix(".mlmodelc") }.sorted()
+        let rootFiles = required.filter { !$0.hasSuffix(".mlmodelc") }.sorted()
+        var root: [[String: Any]] = bundles.map { ["path": $0, "type": "directory"] }
+        root += rootFiles.map { ["path": $0, "type": "file", "size": 10] }
+        root += ["Config.json", "config.json", "manifest.json", "requirements.txt", "README.md"].map {
+            ["path": $0, "type": "file", "size": 10]
+        }
+        var trees: [String: [[String: Any]]] = ["": root]
+        for bundle in bundles {
+            trees[bundle] = [["path": "\(bundle)/coremldata.bin", "type": "file", "size": 10]]
+        }
+        TreeStubURLProtocol.trees = trees
+        TreeStubURLProtocol.fileBody = body(10)
+
+        try await ModelHub.download(.supertonic3, to: workDir, configuration: stubConfiguration)
+
+        XCTAssertEqual(
+            try downloadedFiles(repoFolder: Repo.supertonic3.folderName),
+            (rootFiles + bundles.map { "\($0)/coremldata.bin" }).sorted()
+        )
+    }
+
     // MARK: - subPath repo (prefix stripping, subPath metadata rules, #649 fallback)
 
     func testSubPathRepoStripsPrefixAppliesMetadataRulesAndFallsBackToRootAux() async throws {

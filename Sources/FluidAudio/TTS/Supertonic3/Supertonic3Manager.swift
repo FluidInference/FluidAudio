@@ -47,8 +47,8 @@ public actor Supertonic3Manager {
 
     /// - Parameters:
     ///   - vectorEstimator: which VectorEstimator build to download/run. Default
-    ///     `.fp16Dynamic` preserves prior behavior; `.aneBucketed(.int4)` etc.
-    ///     opt into the smaller, ANE-resident fixed-length builds.
+    ///     `.aneBucketed(.int6)` (ANE-resident, clean on 110-character chunks);
+    ///     `.aneBucketed(.int4)` is 48 MB smaller but chunks text at 70 characters.
     public init(
         directory: URL? = nil,
         computeUnits: MLComputeUnits = .cpuAndNeuralEngine,
@@ -110,13 +110,19 @@ public actor Supertonic3Manager {
     ///   - silenceDuration: Silence inserted between chunks when the text
     ///     is split into multiple chunks. Default 0.05 s — see
     ///     `Supertonic3Constants.defaultSilenceDuration`.
+    ///   - maxChunkLength: Character cap per chunk. `nil` uses
+    ///     `Supertonic3Constants.defaultMaxChunkLength(language:vectorEstimator:)`
+    ///     (110, or 70 with an int4 build; 57 for ko/ja). Larger caps
+    ///     split sentences less often; a chunk that would not fit the 128-token
+    ///     text window is split further, so no text is cut off.
     public func synthesize(
         text: String,
         language: String,
         style: Supertonic3VoiceStyle,
         totalSteps: Int = Supertonic3Constants.defaultTotalSteps,
         speed: Float = Supertonic3Constants.defaultSpeed,
-        silenceDuration: Float = Supertonic3Constants.defaultSilenceDuration
+        silenceDuration: Float = Supertonic3Constants.defaultSilenceDuration,
+        maxChunkLength: Int? = nil
     ) async throws -> (samples: [Float], duration: Float) {
         guard let synthesizer = synthesizer else {
             throw Supertonic3Error.notInitialized
@@ -124,7 +130,7 @@ public actor Supertonic3Manager {
         return try await synthesizer.synthesize(
             text: text, language: language, style: style,
             totalSteps: totalSteps, speed: speed,
-            silenceDuration: silenceDuration)
+            silenceDuration: silenceDuration, maxChunkLength: maxChunkLength)
     }
 
     public func cleanup() async {

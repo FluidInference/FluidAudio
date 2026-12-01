@@ -90,10 +90,20 @@ public enum Supertonic3VectorEstimator: Sendable, Equatable {
     case dynamic(Supertonic3Quantization)
     case aneBucketed(Supertonic3Quantization)
 
-    /// Default: ANE-bucketed int4 — ~94% on the ANE, ~2.7× faster end-to-end,
-    /// 4-bit k-means palettization that is perceptually clean. The historical
-    /// fp16 dynamic build stays available via `--ve-variant fp16`.
-    public static let `default`: Supertonic3VectorEstimator = .aneBucketed(.int4)
+    /// Default: ANE-bucketed int6 — ~94% on the ANE, ~2.7× faster end-to-end.
+    /// Unlike int4 it stays clean on long chunks, so text is split at 110
+    /// characters instead of 70 (#1191). `.aneBucketed(.int4)` is 48 MB
+    /// smaller; the historical fp16 dynamic build stays available via
+    /// `--ve-variant fp16`.
+    public static let `default`: Supertonic3VectorEstimator = .aneBucketed(.int6)
+
+    /// The int4 builds lose words on chunks much over 70 characters (#1191).
+    var losesWordsOnLongChunks: Bool {
+        switch self {
+        case .dynamic(.int4), .aneBucketed(.int4): return true
+        default: return false
+        }
+    }
 
     /// `nil` for FP16; the rawValue (`"int8"`/`"int6"`/`"int4"`) otherwise.
     var precisionSuffix: String? {

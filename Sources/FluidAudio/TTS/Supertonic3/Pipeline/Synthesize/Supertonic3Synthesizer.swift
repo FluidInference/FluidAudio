@@ -38,14 +38,15 @@ struct Supertonic3Synthesizer {
         style: Supertonic3VoiceStyle,
         totalSteps: Int,
         speed: Float,
-        silenceDuration: Float
+        silenceDuration: Float,
+        maxChunkLength: Int? = nil
     ) async throws -> (samples: [Float], duration: Float) {
         let maxLen =
-            Supertonic3Constants.cjkLanguages.contains(language)
-            ? Supertonic3Constants.maxChunkLengthCJK
-            : Supertonic3Constants.maxChunkLengthLatin
+            maxChunkLength
+            ?? Supertonic3Constants.defaultMaxChunkLength(
+                language: language, vectorEstimator: store.veOption)
 
-        let chunks = Supertonic3TextChunker.chunk(text: text, maxLen: maxLen)
+        let chunks = Self.chunksFittingTextWindow(text: text, language: language, maxLen: maxLen)
         guard !chunks.isEmpty else { throw Supertonic3Error.emptyText }
 
         let sampleRate = await store.config.ae.sampleRate
@@ -70,6 +71,26 @@ struct Supertonic3Synthesizer {
         }
 
         return (samples, durationCat)
+    }
+
+    /// Chunk `text` at `maxLen` characters, then split again any chunk whose
+    /// preprocessed form (NFKD codepoints plus the `<lang>` tags) would not fit
+    /// the `textTFixed` window, which the encoder would otherwise truncate.
+    static func chunksFittingTextWindow(text: String, language: String, maxLen: Int) -> [String] {
+        let window = Supertonic3Constants.textTFixed
+        var result: [String] = []
+        for chunk in Supertonic3TextChunker.chunk(text: text, maxLen: max(1, maxLen)) {
+            let scalars = Supertonic3UnicodeProcessor.preprocess(text: chunk, lang: language)
+                .unicodeScalars.count
+            if scalars <= window || chunk.count <= 1 {
+                result.append(chunk)
+                continue
+            }
+            // Shrink the cap in proportion to the overflow and retry.
+            let smaller = max(1, min(chunk.count - 1, chunk.count * window / scalars - 1))
+            result += chunksFittingTextWindow(text: chunk, language: language, maxLen: smaller)
+        }
+        return result
     }
 
     // MARK: - Single-chunk inference (batch size 1)

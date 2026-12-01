@@ -443,9 +443,14 @@ public enum Repo: String, CaseIterable, Sendable {
     /// `KokoroAneResourceDownloader.ensureLexiconCache` /
     /// `ensureEnglishLexicon` instead, so a bare `ModelHub.download(.kokoro)`
     /// no longer leaves `us_lexicon_cache.json` in the cache.
+    ///
+    /// Supertonic-3 opts out too (#1191): its repo root has both `Config.json`
+    /// and `config.json`, which collide on a case-insensitive volume (macOS,
+    /// the iOS Simulator) and fail the download. The two root files it reads,
+    /// `tts.json` and `unicode_indexer.json`, are in its required files.
     var sweepsRootMetadata: Bool {
         switch self {
-        case .kokoro:
+        case .kokoro, .supertonic3:
             return false
         default:
             return true
