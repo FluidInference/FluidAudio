@@ -12,8 +12,8 @@ final class Phonon25Tests: XCTestCase {
     func testRegistrationAndV3Contract() {
         let version = AsrModelVersion.phonon25
         XCTAssertEqual(version.repo, .phonon25)
-        XCTAssertEqual(version.repo.remotePath, "Muesli-HQ/phonon-2.5-coreml")
-        XCTAssertEqual(version.repo.revision, "a042ef89966d289df295709b58ffdabb50bd2510")
+        XCTAssertEqual(version.repo.remotePath, "ferdinandl007/phonon-2.5-ane-coreml")
+        XCTAssertEqual(version.repo.revision, "a3de99843d5a0c69ea83ba83aa2ff60f28783da8")
         XCTAssertEqual(version.repo.folderName, "phonon-2.5")
         XCTAssertNotEqual(version.repo.folderName, Repo.phonon2.folderName)
         XCTAssertEqual(version.blankId, AsrModelVersion.v3.blankId)
@@ -47,59 +47,37 @@ final class Phonon25Tests: XCTestCase {
         }
     }
 
-    func testEncoderPlacementDoesNotChangeOtherModelsOrComponents() throws {
-        let units = try AsrModels.resolvedEncoderComputeUnits(for: .phonon25, configuration: .cpuAndNeuralEngine)
-        XCTAssertEqual(units, .cpuAndGPU)
+    func testEncoderPlacementFollowsTheConfigurationLikeOtherModels() {
         XCTAssertEqual(AsrModels.defaultConfiguration().computeUnits, .cpuAndNeuralEngine)
-        for version: AsrModelVersion in [.v2, .v3, .redux, .ultra, .phonon2, .bark3, .bark3Clean] {
+        for version: AsrModelVersion in [.v2, .v3, .redux, .ultra, .phonon2, .phonon25, .bark3, .bark3Clean] {
             XCTAssertEqual(
-                try AsrModels.resolvedEncoderComputeUnits(for: version, configuration: .cpuAndNeuralEngine),
+                AsrModels.resolvedEncoderComputeUnits(for: version, configuration: .cpuAndNeuralEngine),
                 .cpuAndNeuralEngine)
             XCTAssertEqual(
-                try AsrModels.resolvedEncoderComputeUnits(
+                AsrModels.resolvedEncoderComputeUnits(
                     for: version, configuration: .cpuAndNeuralEngine, requested: .cpuAndGPU), .cpuAndGPU)
-        }
-        XCTAssertEqual(
-            try AsrModels.resolvedEncoderComputeUnits(for: .phonon25, configuration: .all, requested: .cpuOnly),
-            .cpuOnly)
-        // A CPU-only configuration (background-safe, CI) keeps the Phonon-2.5 encoder on the CPU.
-        XCTAssertEqual(try AsrModels.resolvedEncoderComputeUnits(for: .phonon25, configuration: .cpuOnly), .cpuOnly)
-        XCTAssertEqual(try AsrModels.resolvedEncoderComputeUnits(for: .phonon25, configuration: .all), .cpuAndGPU)
-        for units: MLComputeUnits in [.all, .cpuAndNeuralEngine] {
-            XCTAssertThrowsError(
-                try AsrModels.resolvedEncoderComputeUnits(for: .phonon25, configuration: .cpuOnly, requested: units))
+            // A CPU-only configuration (background-safe, CI) keeps the encoder on the CPU.
+            XCTAssertEqual(AsrModels.resolvedEncoderComputeUnits(for: version, configuration: .cpuOnly), .cpuOnly)
         }
     }
 
-    func testUnsupportedEncoderRequestFailsBeforeDownloadOrLocalFileAccess() async throws {
-        // Every loader checks the platform first; testPlatformGuard covers that path.
+    func testNeuralEnginePlacementIsAccepted() throws {
         try XCTSkipUnless(platformSupportsPhonon25, "Phonon-2.5 requires iOS 18 / macOS 15 / tvOS 18")
-        // Downloads go to `<parent>/phonon-2.5`, so watch a fresh parent. Offline mode turns any download attempt
-        // into a different error, so a missing pre-check can't pass on load()'s identical message.
-        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
-        let target = root.appendingPathComponent(Repo.phonon25.folderName)
-        let wasOffline = ModelHub.offlineMode
-        ModelHub.offlineMode = true
-        defer { ModelHub.offlineMode = wasOffline }
-        do {
-            _ = try await AsrModels.downloadAndLoad(to: target, version: .phonon25, encoderComputeUnits: .all)
-            XCTFail("ANE-capable placement must not download or load Phonon-2.5")
-        } catch {
-            XCTAssertTrue(error.localizedDescription.contains("ANE encoder parity"), error.localizedDescription)
-        }
-        XCTAssertFalse(FileManager.default.fileExists(atPath: root.path))
+        // With no files present, the only failure is the missing model, not the placement.
+        let empty = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         XCTAssertThrowsError(
-            try AsrModels.loadLocal(from: target, version: .phonon25, encoderComputeUnits: .cpuAndNeuralEngine)
+            try AsrModels.loadLocal(from: empty, version: .phonon25, encoderComputeUnits: .cpuAndNeuralEngine)
         ) { error in
-            XCTAssertTrue(error.localizedDescription.contains("ANE encoder parity"), error.localizedDescription)
+            guard case AsrModelsError.modelNotFound = error else {
+                return XCTFail("expected modelNotFound, got \(error)")
+            }
         }
-        XCTAssertFalse(FileManager.default.fileExists(atPath: root.path))
     }
 
     /// Uses only real published weights and public recordings, never generated models/audio.
     /// Supply a dedicated managed cache directory named `phonon-2.5`, not another app's active cache:
     /// ModelHub may repair/delete corrupt or revision-mismatched entries there.
-    func testPublishedGPUModelWithPublicSpeech() async throws {
+    func testPublishedModelWithPublicSpeech() async throws {
         let environment = ProcessInfo.processInfo.environment
         guard let modelDirectory = environment["FLUIDAUDIO_PHONON25_MODELS"],
             let fixtureDirectory = environment["FLUIDAUDIO_PHONON25_FIXTURES"]
@@ -115,14 +93,14 @@ final class Phonon25Tests: XCTestCase {
             return
         }
         let local = try AsrModels.loadLocal(from: directory, version: .phonon25)
-        XCTAssertEqual(local.encoder?.configuration.computeUnits, .cpuAndGPU)
+        XCTAssertEqual(local.encoder?.configuration.computeUnits, .cpuAndNeuralEngine)
         XCTAssertEqual(local.preprocessor.configuration.computeUnits, .cpuOnly)
         XCTAssertEqual(local.decoder.configuration.computeUnits, .cpuAndNeuralEngine)
         XCTAssertEqual(local.joint.configuration.computeUnits, .cpuAndNeuralEngine)
         XCTAssertEqual(local.vocabulary.count, 8192)
         // Exercise the registered, revision-aware managed loader as well as loadLocal.
         let models = try await AsrModels.downloadAndLoad(to: directory, version: .phonon25)
-        XCTAssertEqual(models.encoder?.configuration.computeUnits, .cpuAndGPU)
+        XCTAssertEqual(models.encoder?.configuration.computeUnits, .cpuAndNeuralEngine)
         let manager = AsrManager(config: .default, models: models)
         let fixtures = [
             ("1089-134686-0000.wav", "stew for dinner"),

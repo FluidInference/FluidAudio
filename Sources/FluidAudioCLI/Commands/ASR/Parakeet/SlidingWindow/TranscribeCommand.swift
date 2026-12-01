@@ -1409,7 +1409,7 @@ enum TranscribeCommand {
                 --streaming                    Use streaming mode with chunk simulation
                 --metadata                     Show confidence, start time, and end time
                 --word-timestamps              Show word-level timestamps in results
-                --encoder-compute-units <u>    Encoder placement: ane (default; phonon25: gpu), gpu, cpu, all
+                --encoder-compute-units <u>    Encoder placement: ane (default), gpu, cpu, all
                 --output-json <path>           Save full transcription to JSON; a directory when
                                                --files-from has more than one entry
                 --model-version <name>         v2, v3, redux, ultra, phonon2, phonon25, bark3, bark3-clean, tdt-ctc-110m, tdt-ja, unified, nemotron-unified (default: v3)

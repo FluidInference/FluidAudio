@@ -1121,7 +1121,6 @@ extension ASRBenchmark {
                                            (default: disabled on v3, enabled otherwise)
                 --mel-context              Force-enable the mel-context prepend (v3 opt-in)
                 --encoder-compute-units <u> Encoder placement: ane (default), gpu (~+8% RTFx on Apple Silicon, WER-neutral), cpu, all
-                                           (phonon25: gpu (default) or cpu only)
                 --help, -h                Show this help message
 
             Description:
