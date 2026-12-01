@@ -96,7 +96,7 @@ enum Supertonic3TextChunker {
         _ sentence: String, maxLen: Int, into chunks: inout [String]
     ) {
         var current = ""
-        for rawPart in sentence.components(separatedBy: ",") {
+        for rawPart in splitAtCommas(sentence) {
             let part = rawPart.trimmingCharacters(in: .whitespacesAndNewlines)
             if part.isEmpty { continue }
 
@@ -113,6 +113,27 @@ enum Supertonic3TextChunker {
             current = current.isEmpty ? part : "\(current), \(part)"
         }
         flush(&current, into: &chunks)
+    }
+
+    /// Split at commas, except one between two digits: it belongs to a number
+    /// (`3,500`, or `12,50` in languages with a decimal comma).
+    private static func splitAtCommas(_ sentence: String) -> [String] {
+        let chars = Array(sentence)
+        var parts: [String] = []
+        var current = ""
+
+        for (i, char) in chars.enumerated() {
+            let isInsideNumber =
+                i > 0 && chars[i - 1].isNumber && i + 1 < chars.count && chars[i + 1].isNumber
+            guard char == ",", !isInsideNumber else {
+                current.append(char)
+                continue
+            }
+            parts.append(current)
+            current = ""
+        }
+        parts.append(current)
+        return parts
     }
 
     private static func packWords(

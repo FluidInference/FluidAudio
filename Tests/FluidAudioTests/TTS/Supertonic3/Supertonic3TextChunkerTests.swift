@@ -65,6 +65,37 @@ final class Supertonic3TextChunkerTests: XCTestCase {
         XCTAssertTrue(chunks.allSatisfy { $0.count <= 50 })
     }
 
+    func testCommasInsideNumbersStayWithTheirDigits() {
+        XCTAssertEqual(
+            Supertonic3TextChunker.chunk(
+                text: "The company sold 3,500,000 units in the last quarter, which is more than in any year before.",
+                maxLen: Supertonic3Constants.maxChunkLengthLatin),
+            [
+                "The company sold 3,500,000 units in the last quarter",
+                "which is more than in any year before.",
+            ])
+        // German writes a decimal comma.
+        XCTAssertEqual(
+            Supertonic3TextChunker.chunk(
+                text: "Der Preis stieg im letzten Monat auf 12,50 Euro, obwohl die Nachfrage gesunken ist.",
+                maxLen: Supertonic3Constants.maxChunkLengthLatin),
+            [
+                "Der Preis stieg im letzten Monat auf 12,50 Euro",
+                "obwohl die Nachfrage gesunken ist.",
+            ])
+    }
+
+    func testNumberIsNotCutBetweenChunks() {
+        XCTAssertEqual(
+            Supertonic3TextChunker.chunk(
+                text: "The stadium was full last night and the attendance was reported as 12,500 people.",
+                maxLen: Supertonic3Constants.maxChunkLengthLatin),
+            [
+                "The stadium was full last night and the attendance was reported as",
+                "12,500 people.",
+            ])
+    }
+
     // MARK: - Word fallback
 
     func testVeryLongCommaFreeRunFallsBackToWordBoundaries() {
