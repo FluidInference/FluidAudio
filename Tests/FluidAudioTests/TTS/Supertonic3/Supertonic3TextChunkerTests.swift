@@ -115,4 +115,31 @@ final class Supertonic3TextChunkerTests: XCTestCase {
         XCTAssertEqual(chunks[0], "First paragraph.")
         XCTAssertEqual(chunks[1], "Second paragraph.")
     }
+
+    // MARK: - Text window guard (#1191)
+
+    func testRaisedCapStillFitsTheTextWindow() {
+        // At 110 characters this Vietnamese sentence expands past the 128-token
+        // window after NFKD; the encoder would cut the tail off.
+        let text =
+            "Người dân thành phố đã xếp hàng từ sáng sớm để mua vé xem trận chung kết bóng đá được tổ chức tối nay."
+        let chunks = Supertonic3Synthesizer.chunksFittingTextWindow(text: text, language: "vi", maxLen: 110)
+        for chunk in chunks {
+            let tokens = Supertonic3UnicodeProcessor.preprocess(text: chunk, lang: "vi").unicodeScalars.count
+            XCTAssertLessThanOrEqual(tokens, Supertonic3Constants.textTFixed, chunk)
+        }
+        XCTAssertEqual(
+            chunks.joined(separator: " ").split(separator: " "), text.split(separator: " "),
+            "no words are dropped")
+    }
+
+    func testDefaultCapIsUnchangedByTheWindowGuard() {
+        let text =
+            "The stadium was full last night and the attendance was reported as 12,500 people. "
+            + "Tickets sold out within an hour, and many fans watched from the bars nearby."
+        let maxLen = Supertonic3Constants.maxChunkLengthLatin
+        XCTAssertEqual(
+            Supertonic3Synthesizer.chunksFittingTextWindow(text: text, language: "en", maxLen: maxLen),
+            Supertonic3TextChunker.chunk(text: text, maxLen: maxLen))
+    }
 }

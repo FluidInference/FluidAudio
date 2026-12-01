@@ -110,13 +110,18 @@ public actor Supertonic3Manager {
     ///   - silenceDuration: Silence inserted between chunks when the text
     ///     is split into multiple chunks. Default 0.05 s — see
     ///     `Supertonic3Constants.defaultSilenceDuration`.
+    ///   - maxChunkLength: Character cap per chunk. `nil` uses the language's
+    ///     default (`maxChunkLengthLatin` / `maxChunkLengthCJK`). Larger caps
+    ///     split sentences less often; a chunk that would not fit the 128-token
+    ///     text window is split further, so no text is cut off.
     public func synthesize(
         text: String,
         language: String,
         style: Supertonic3VoiceStyle,
         totalSteps: Int = Supertonic3Constants.defaultTotalSteps,
         speed: Float = Supertonic3Constants.defaultSpeed,
-        silenceDuration: Float = Supertonic3Constants.defaultSilenceDuration
+        silenceDuration: Float = Supertonic3Constants.defaultSilenceDuration,
+        maxChunkLength: Int? = nil
     ) async throws -> (samples: [Float], duration: Float) {
         guard let synthesizer = synthesizer else {
             throw Supertonic3Error.notInitialized
@@ -124,7 +129,7 @@ public actor Supertonic3Manager {
         return try await synthesizer.synthesize(
             text: text, language: language, style: style,
             totalSteps: totalSteps, speed: speed,
-            silenceDuration: silenceDuration)
+            silenceDuration: silenceDuration, maxChunkLength: maxChunkLength)
     }
 
     public func cleanup() async {
