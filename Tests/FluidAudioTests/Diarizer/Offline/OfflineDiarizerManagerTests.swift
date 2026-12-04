@@ -28,7 +28,7 @@ final class OfflineDiarizerManagerProgressTests: XCTestCase {
     // MARK: - Progress callback integration
 
     func testProgressCallbackFiresAndIsMonotonic() async throws {
-        let modelsDir = OfflineDiarizerModels.defaultModelsDirectory()
+        let modelsDir = MLModelConfigurationUtils.defaultModelsDirectory(for: .diarizer)
         let allPresent = ModelNames.OfflineDiarizer.requiredModels.allSatisfy {
             FileManager.default.fileExists(atPath: modelsDir.appendingPathComponent($0).path)
         }
@@ -66,7 +66,7 @@ final class OfflineDiarizerManagerProgressTests: XCTestCase {
     }
 
     func testProgressCallbackIsOptional() async throws {
-        let modelsDir = OfflineDiarizerModels.defaultModelsDirectory()
+        let modelsDir = MLModelConfigurationUtils.defaultModelsDirectory(for: .diarizer)
         let allPresent = ModelNames.OfflineDiarizer.requiredModels.allSatisfy {
             FileManager.default.fileExists(atPath: modelsDir.appendingPathComponent($0).path)
         }
