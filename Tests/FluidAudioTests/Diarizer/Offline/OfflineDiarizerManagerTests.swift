@@ -28,15 +28,7 @@ final class OfflineDiarizerManagerProgressTests: XCTestCase {
     // MARK: - Progress callback integration
 
     func testProgressCallbackFiresAndIsMonotonic() async throws {
-        let modelsDir = OfflineDiarizerModels.defaultModelsDirectory()
-        let allPresent = ModelNames.OfflineDiarizer.requiredModels.allSatisfy {
-            FileManager.default.fileExists(atPath: modelsDir.appendingPathComponent($0).path)
-        }
-        guard allPresent else {
-            throw XCTSkip("Offline diarizer models not available")
-        }
-
-        let manager = OfflineDiarizerManager()
+        let manager = try await managerWithCachedModels()
         let audio = try DiarizationTestFixtures.fixtureAudio(sampleRate: 16_000)
 
         let updatesLock = OSAllocatedUnfairLock<[(Int, Int)]>(initialState: [])
@@ -66,20 +58,35 @@ final class OfflineDiarizerManagerProgressTests: XCTestCase {
     }
 
     func testProgressCallbackIsOptional() async throws {
-        let modelsDir = OfflineDiarizerModels.defaultModelsDirectory()
-        let allPresent = ModelNames.OfflineDiarizer.requiredModels.allSatisfy {
-            FileManager.default.fileExists(atPath: modelsDir.appendingPathComponent($0).path)
-        }
-        guard allPresent else {
-            throw XCTSkip("Offline diarizer models not available")
-        }
-
-        let manager = OfflineDiarizerManager()
+        let manager = try await managerWithCachedModels()
         let audio = try DiarizationTestFixtures.fixtureAudio(sampleRate: 16_000)
         _ = try await manager.process(audio: audio)
     }
 
     // MARK: - Helpers
+
+    private func managerWithCachedModels() async throws -> OfflineDiarizerManager {
+        let repo = Repo.diarizer
+        let directory = MLModelConfigurationUtils.defaultModelsDirectory(for: repo)
+        let revision = ModelRegistry.mapRevision(repo.remotePath, default: repo.revision)
+        guard ModelCache.matchesRevision(at: directory, revision: revision),
+            ModelCache.isCacheComplete(at: directory, requiredFiles: ModelNames.OfflineDiarizer.requiredModels)
+        else {
+            throw XCTSkip("Offline diarizer models not cached for the current revision")
+        }
+
+        // Model loading can remove cached files during recovery.
+        let files = FileManager.default
+        let temporary = files.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try files.createDirectory(at: temporary, withIntermediateDirectories: false)
+        addTeardownBlock { try FileManager.default.removeItem(at: temporary) }
+        try files.copyItem(
+            at: directory.resolvingSymlinksInPath(), to: temporary.appendingPathComponent(repo.folderName))
+
+        let manager = OfflineDiarizerManager()
+        try await manager.prepareModels(directory: temporary)
+        return manager
+    }
 
     private func totalChunks(sampleCount: Int, config: OfflineDiarizerConfig) -> Int {
         max(1, (sampleCount + config.samplesPerStep - 1) / config.samplesPerStep)
