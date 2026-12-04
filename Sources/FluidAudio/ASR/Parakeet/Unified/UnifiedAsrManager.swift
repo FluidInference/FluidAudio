@@ -497,7 +497,8 @@ public actor UnifiedAsrManager {
                 dst.baseAddress!.update(from: src.baseAddress! + chunkStart, count: validCount)
             }
         }
-        let (mel, melLength) = try swiftMel.features(window: buffer, validCount: validCount)
+        let (mel, melLength) = try swiftMel.features(
+            window: buffer, validCount: validCount, endsAudio: chunkEnd == samples.count)
 
         let encoderOutput = try await encoder.prediction(
             from: UnifiedEncoderFeatureProvider(mel: mel, melLength: melLength, promptId: promptIdArray)

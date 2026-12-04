@@ -380,7 +380,9 @@ public actor StreamingUnifiedAsrManager {
                 dst.baseAddress!.update(from: src.baseAddress! + localStart, count: validCount)
             }
         }
-        let (mel, melLength) = try swiftMel.features(window: buffer, validCount: validCount)
+        // The final flush (no held-back right context) is the end of the stream.
+        let (mel, melLength) = try swiftMel.features(
+            window: buffer, validCount: validCount, endsAudio: plan.holdbackFrames == 0)
 
         // 3. Streaming encoder (chunked attention mask baked in)
         let encoderOutput = try await encoder.prediction(
