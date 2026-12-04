@@ -46,10 +46,13 @@ struct UnifiedMelExtractor {
     ///     `validCount` samples are real audio (the rest is padding), matching how
     ///     the managers fill the CoreML preprocessor's `audio_signal` input.
     ///   - validCount: number of real samples at the head of `window`.
+    ///   - endsAudio: the window holds the end of the recording; see `validFrameCount`.
     /// - Returns: `mel` shaped `[1, nMels, totalFrames]` and `melLength` (`[1]`,
     ///   int32) holding the number of valid mel frames — identical contract to the
     ///   CoreML preprocessor outputs.
-    func features(window: [Float], validCount: Int) throws -> (mel: MLMultiArray, length: MLMultiArray) {
+    func features(
+        window: [Float], validCount: Int, endsAudio: Bool = false
+    ) throws -> (mel: MLMultiArray, length: MLMultiArray) {
         // Time-major [totalFrames * nMels] raw log-mel over the full window.
         var flat = mel.computeFlatTransposed(
             audio: window,
@@ -65,7 +68,8 @@ struct UnifiedMelExtractor {
         // so the final tensor frame is always normalized to 0. Getting this off by
         // one only nudges WER at large chunks but balloons it at tiny chunks,
         // whose decoded frames sit right at this boundary.
-        let validFrames = min(validCount / hopLength, totalFrames)
+        let validFrames = Self.validFrameCount(
+            validCount: validCount, hopLength: hopLength, totalFrames: totalFrames, endsAudio: endsAudio)
         normalizePerFeature(&flat, frames: totalFrames, validFrames: validFrames)
 
         let melArray = try MLMultiArray(
@@ -83,6 +87,19 @@ struct UnifiedMelExtractor {
         let lengthArray = try MLMultiArray(shape: [1], dataType: .int32)
         lengthArray[0] = NSNumber(value: validFrames)
         return (melArray, lengthArray)
+    }
+
+    /// Valid mel frames for `validCount` real samples.
+    ///
+    /// Mid-stream windows use `floor(L / hop)` (see `features`). A window that ends
+    /// the recording counts the frame centred on its last samples too, NeMo's
+    /// `floor(L / hop) + 1`: the RNNT emits a word's tokens a frame or two after the
+    /// word itself, so without that frame a recording whose length is within 10 ms
+    /// past a multiple of 80 ms (one encoder frame, 1 in 8 lengths) loses its last
+    /// encoder frame, and with it the last word or the final punctuation.
+    static func validFrameCount(validCount: Int, hopLength: Int, totalFrames: Int, endsAudio: Bool) -> Int {
+        guard validCount > 0 else { return 0 }
+        return min(validCount / hopLength + (endsAudio ? 1 : 0), totalFrames)
     }
 
     /// NeMo `normalize_batch(..., normalize_type="per_feature")`: for each mel bin,
