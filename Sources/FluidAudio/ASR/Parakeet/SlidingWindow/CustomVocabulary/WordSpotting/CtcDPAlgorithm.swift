@@ -232,6 +232,16 @@ enum CtcDPAlgorithm {
         keywordTokens.filter { $0 != wildcardTokenId }.count
     }
 
+    /// Unreachable DP cells are not acoustic evidence. Check the raw score
+    /// before dividing: normalizing the finite sentinel makes token count
+    /// decide which impossible alignment appears better.
+    static func normalizedAlignmentScore(_ rawScore: Float, tokenCount: Int) -> Float {
+        guard rawScore.isFinite, rawScore > -Float.greatestFiniteMagnitude / 2 else {
+            return -.infinity
+        }
+        return rawScore / Float(max(1, tokenCount))
+    }
+
     // MARK: - Word Spotting
 
     /// Constrained CTC word spotting within a temporal window.
@@ -290,7 +300,10 @@ enum CtcDPAlgorithm {
         let actualEndFrame = ends[bestEnd]
 
         let normFactor = nonWildcardCount(keywordTokens)
-        let normalizedScore = normFactor > 0 ? bestScore / Float(normFactor) : bestScore
+        let normalizedScore = normalizedAlignmentScore(bestScore, tokenCount: normFactor)
+        guard normalizedScore.isFinite else {
+            return (-.infinity, clampedStart, clampedStart)
+        }
 
         let globalStart = clampedStart + bestStart
         let globalEnd = clampedStart + actualEndFrame
@@ -328,7 +341,7 @@ enum CtcDPAlgorithm {
         )
 
         let wildcardFreeCount = nonWildcardCount(keywordTokens)
-        let normFactor = wildcardFreeCount > 0 ? Float(wildcardFreeCount) : 1.0
+        let normFactor = max(1, wildcardFreeCount)
 
         var candidates: [(score: Float, startFrame: Int, endFrame: Int)] = []
 
@@ -336,10 +349,13 @@ enum CtcDPAlgorithm {
 
         for t in N...T {
             let rawScore = scores[t]
-            let normalizedScore = rawScore / normFactor
+            let normalizedScore = normalizedAlignmentScore(rawScore, tokenCount: normFactor)
+            guard normalizedScore.isFinite else { continue }
 
-            let prevScore = t > N ? scores[t - 1] / normFactor : -Float.greatestFiniteMagnitude
-            let nextScore = t < T ? scores[t + 1] / normFactor : -Float.greatestFiniteMagnitude
+            let prevScore = t > N
+                ? normalizedAlignmentScore(scores[t - 1], tokenCount: normFactor) : -.infinity
+            let nextScore = t < T
+                ? normalizedAlignmentScore(scores[t + 1], tokenCount: normFactor) : -.infinity
 
             let isLocalMax = normalizedScore >= prevScore && normalizedScore > nextScore
             let meetsThreshold = normalizedScore >= minScore
@@ -355,13 +371,14 @@ enum CtcDPAlgorithm {
             var bestEnd = 0
             var bestScore = -Float.greatestFiniteMagnitude
             for t in N...T {
-                let normalizedScore = scores[t] / normFactor
+                let normalizedScore = normalizedAlignmentScore(scores[t], tokenCount: normFactor)
+                guard normalizedScore.isFinite else { continue }
                 if normalizedScore > bestScore {
                     bestScore = normalizedScore
                     bestEnd = t
                 }
             }
-            if bestScore >= minScore {
+            if bestEnd > 0 && bestScore.isFinite && bestScore >= minScore {
                 let startFrame = starts[bestEnd]
                 let actualEndFrame = ends[bestEnd]
                 candidates.append((score: bestScore, startFrame: startFrame, endFrame: actualEndFrame))

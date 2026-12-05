@@ -167,7 +167,22 @@ extension VocabularyRescorer {
         let boostedVocabScore = vocabCtcScore + adaptiveCbwValue
 
         // CTC-vs-CTC comparison
-        let shouldReplace = boostedVocabScore > originalCtcScore
+        guard let shouldReplace = CtcScoreComparison.shouldReplace(
+            original: originalCtcScore, vocabulary: vocabCtcScore, boost: adaptiveCbwValue
+        ) else {
+            debugLog("  [CTC unavailable] Skipping '\(candidate.originalPhrase)' vs '\(candidate.vocabTerm)'")
+            return CTCMatchResult(
+                shouldReplace: false,
+                comparisonWasPerformed: false,
+                originalScore: originalCtcScore,
+                boostedVocabScore: boostedVocabScore,
+                rawVocabularyCTCScore: vocabCtcScore.isFinite ? vocabCtcScore : nil,
+                rawOriginalCTCScore: originalCtcScore.isFinite ? originalCtcScore : nil,
+                effectiveBoost: adaptiveCbwValue.isFinite ? adaptiveCbwValue : nil,
+                replacement: candidate.vocabTerm,
+                reason: "CTC comparison unavailable: missing alignment or non-finite score"
+            )
+        }
 
         // Debug output
         let label = candidate.spanLength > 1 ? "[MULTI] " : ""
