@@ -174,8 +174,12 @@ public final class BpeTokenizer: Sendable {
             if let id = vocab[token] {
                 return id
             }
-            // Unknown token - return <unk> ID if available
-            return addedTokens["<unk>"] ?? vocab["<unk>"] ?? 0
+            return unknownTokenId
         }
+    }
+
+    /// The ID `encode` emits for a piece outside the vocabulary: `<unk>`, or 0 when the vocabulary lacks one.
+    var unknownTokenId: Int {
+        addedTokens["<unk>"] ?? vocab["<unk>"] ?? 0
     }
 }

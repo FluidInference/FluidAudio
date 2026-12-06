@@ -87,6 +87,11 @@ public final class CtcTokenizer: Sendable {
         bpeTokenizer.encode(text, addSpecialTokens: false, prependWordBoundary: false)
     }
 
+    /// The ID `encode` emits for a piece outside the vocabulary.
+    var unknownTokenId: Int {
+        bpeTokenizer.unknownTokenId
+    }
+
     /// Return both tokenizations (with and without leading word boundary),
     /// deduplicated. The first entry is always the standard tokenization
     /// (leading `▁`); the second is the mid-utterance variant if it differs.
