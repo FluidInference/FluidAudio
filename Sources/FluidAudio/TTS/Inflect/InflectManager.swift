@@ -168,9 +168,10 @@ public actor InflectManager {
     // MARK: - Helpers
 
     /// Split an IPA string into chunks whose encoded token sequence fits the
-    /// encoder's token axis.
+    /// encoder's token axis. Counts Unicode scalars, not `Character`s, because
+    /// ``InflectSymbols`` gives a combining mark (`n̩` = n + U+0329) its own token.
     static func phonemeChunks(_ ipa: String) -> [String] {
-        PhonemeChunker.chunk(ipa, maxLength: InflectConstants.maxPhonemeChunkChars)
+        PhonemeChunker.chunk(ipa, maxLength: InflectConstants.maxPhonemeChunkChars, countsUnicodeScalars: true)
     }
 
     /// Inter-chunk silence, keyed on the preceding chunk's final punctuation

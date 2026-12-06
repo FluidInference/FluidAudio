@@ -31,8 +31,9 @@ public enum InflectConstants {
     /// Largest bucket — a chunk whose predicted duration exceeds this throws.
     public static var maxFrames: Int { frameBuckets.last! }
 
-    /// Max phoneme characters per synthesis chunk. Interspersed with blanks
-    /// this stays under the 512-token encoder axis (`2·255 + 1 = 511`); the
+    /// Max phoneme Unicode scalars per synthesis chunk (a combining mark counts
+    /// on its own, as it encodes to its own token). Interspersed with blanks
+    /// this stays under the 512-token encoder axis (`2·240 + 1 = 481`); the
     /// text path splits longer input at punctuation/whitespace.
     public static let maxPhonemeChunkChars = 240
 
