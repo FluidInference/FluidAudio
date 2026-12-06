@@ -306,10 +306,10 @@ public struct CustomVocabularyContext: Sendable {
 
     /// Load vocabulary from file and tokenize with CTC tokenizer.
     ///
-    /// This is a convenience method that loads a vocabulary file and tokenizes
-    /// each term with the CTC tokenizer for use with vocabulary boosting. The
-    /// file may be either the structured JSON config (which supports per-term
-    /// `minSimilarity` and vocabulary-level thresholds, see ``load(from:)``) or
+    /// Existing nonempty CTC token IDs are kept; only terms without them are
+    /// tokenized. Supplied IDs must match the tokenizer for `ctcVariant`.
+    /// The file may be either the structured JSON config (which supports
+    /// per-term `minSimilarity` and vocabulary-level thresholds, see ``load(from:)``) or
     /// the simple one-term-per-line text format (see ``loadFromSimpleFormat(from:)``).
     /// The format is detected from the file contents.
     ///
@@ -334,32 +334,24 @@ public struct CustomVocabularyContext: Sendable {
             from: CtcModels.defaultCacheDirectory(for: ctcVariant)
         )
 
-        // Tokenize each term with CTC tokenizer, preserving per-term settings.
-        let tokenizedTerms = loadedVocab.terms.compactMap { term -> CustomVocabularyTerm? in
-            let tokenIds = ctcTokenizer.encode(term.text)
+        return (loadedVocab.tokenizingCtcOnlyVocabulary(using: ctcTokenizer.encode), ctcModels)
+    }
+
+    /// Build the file loader's CTC-only context. TDT token IDs are not carried
+    /// into this context, even when supplied in the vocabulary file.
+    func tokenizingCtcOnlyVocabulary(using encode: (String) -> [Int]) -> CustomVocabularyContext {
+        let tokenizedTerms = terms.compactMap { term -> CustomVocabularyTerm? in
+            let tokenIds = term.ctcTokenIds.flatMap { $0.isEmpty ? nil : $0 } ?? encode(term.text)
             guard !tokenIds.isEmpty else { return nil }
             return CustomVocabularyTerm(
                 text: term.text,
                 weight: term.weight,
                 aliases: term.aliases,
-                tokenIds: nil,
                 ctcTokenIds: tokenIds,
                 minSimilarity: term.minSimilarity
             )
         }
-
-        // Preserve vocabulary-level thresholds parsed from the JSON config so
-        // a structured file is honored end-to-end (the simple-text path keeps
-        // the defaults it always used).
-        let tokenizedVocab = CustomVocabularyContext(
-            terms: tokenizedTerms,
-            alpha: loadedVocab.alpha,
-            minCtcScore: loadedVocab.minCtcScore,
-            minSimilarity: loadedVocab.minSimilarity,
-            minCombinedConfidence: loadedVocab.minCombinedConfidence,
-            minTermLength: loadedVocab.minTermLength
-        )
-        return (tokenizedVocab, ctcModels)
+        return replacingTerms(tokenizedTerms)
     }
 
     /// Load a vocabulary file, auto-detecting the structured JSON config vs the

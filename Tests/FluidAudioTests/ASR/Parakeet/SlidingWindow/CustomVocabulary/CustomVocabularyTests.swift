@@ -196,6 +196,43 @@ final class CustomVocabularyTests: XCTestCase {
         XCTAssertNil(try XCTUnwrap(byText["Andre"]).minSimilarity)
     }
 
+    func testJsonVocabularyKeepsExistingCtcTokenIds() throws {
+        let json = """
+            {
+              "minSimilarity": 0.6,
+              "terms": [
+                {"text": "Bose", "ctcTokenIds": [7, 8, 9], "tokenIds": [20],
+                 "weight": 2, "aliases": ["boz"], "minSimilarity": 0.4},
+                {"text": "NVIDIA"},
+                {"text": "PyTorch", "ctcTokenIds": []}
+              ]
+            }
+            """
+        let url = FileManager.default.temporaryDirectory
+            .appendingPathComponent("vocab-ctc-\(UUID().uuidString).json")
+        try json.write(to: url, atomically: true, encoding: .utf8)
+        defer { try? FileManager.default.removeItem(at: url) }
+
+        let loaded = try CustomVocabularyContext.loadVocabularyFile(at: url)
+        var encoded: [String] = []
+        let result = loaded.tokenizingCtcOnlyVocabulary { term in
+            encoded.append(term)
+            return self.fakeEncode(term)
+        }
+
+        XCTAssertEqual(encoded, ["NVIDIA", "PyTorch"])
+        XCTAssertEqual(
+            result.terms.map(\.ctcTokenIds),
+            [[7, 8, 9], fakeEncode("NVIDIA"), fakeEncode("PyTorch")]
+        )
+        let first = try XCTUnwrap(result.terms.first)
+        XCTAssertNil(first.tokenIds)
+        XCTAssertEqual(first.weight, 2)
+        XCTAssertEqual(first.aliases, ["boz"])
+        XCTAssertEqual(first.minSimilarity ?? -1, 0.4, accuracy: 0.001)
+        XCTAssertEqual(result.minSimilarity, 0.6, accuracy: 0.001)
+    }
+
     func testLoadVocabularyFileDetectsJSONWithLeadingWhitespace() throws {
         let json = "\n\n   {\"terms\": [{\"text\": \"Caivex\", \"minSimilarity\": 0.4}]}"
         let url = FileManager.default.temporaryDirectory
