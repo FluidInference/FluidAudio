@@ -192,23 +192,7 @@ enum KokoroAneV3Arrays {
 
     /// Read a Float32 MLMultiArray output into a Swift `[Float]` (flat).
     static func readFloats(_ arr: MLMultiArray) -> [Float] {
-        if !isContiguous(arr) { return (0..<arr.count).map { arr[$0].floatValue } }
-        let count = arr.count
-        if arr.dataType == .float32 {
-            let p = arr.dataPointer.bindMemory(to: Float.self, capacity: count)
-            return Array(UnsafeBufferPointer(start: p, count: count))
-        }
-        if arr.dataType == .float16 {
-            let p = arr.dataPointer.bindMemory(to: UInt16.self, capacity: count)
-            var out = [Float](repeating: 0, count: count)
-            out.withUnsafeMutableBufferPointer { outBuf in
-                guard let destinationBase = outBuf.baseAddress else { return }
-                convertF16toF32(src: p, dst: destinationBase, count: count)
-            }
-            return out
-        }
-        // Generic fallback.
-        return (0..<count).map { Float(truncating: arr[$0]) }
+        KokoroAneArrays.readFloats(arr)
     }
 }
 #endif
