@@ -131,7 +131,7 @@ public actor InflectManager {
         noiseSeed: UInt64 = 0
     ) async throws -> [Float] {
         guard let synthesizer else { throw InflectError.notInitialized }
-        let chunks = PhonemeChunker.chunk(ipa, maxLength: InflectConstants.maxPhonemeChunkChars)
+        let chunks = Self.phonemeChunks(ipa)
         guard !chunks.isEmpty else {
             throw InflectError.inputProcessingFailed("no speakable phonemes in input")
         }
@@ -166,6 +166,13 @@ public actor InflectManager {
     }
 
     // MARK: - Helpers
+
+    /// Split an IPA string into chunks whose encoded token sequence fits the
+    /// encoder's token axis. Counts Unicode scalars, not `Character`s, because
+    /// ``InflectSymbols`` gives a combining mark (`n̩` = n + U+0329) its own token.
+    static func phonemeChunks(_ ipa: String) -> [String] {
+        PhonemeChunker.chunk(ipa, maxLength: InflectConstants.maxPhonemeChunkChars, countsUnicodeScalars: true)
+    }
 
     /// Inter-chunk silence, keyed on the preceding chunk's final punctuation
     /// (mirrors upstream `boundary_pause_seconds`).
