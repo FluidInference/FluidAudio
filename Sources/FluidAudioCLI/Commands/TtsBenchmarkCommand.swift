@@ -55,13 +55,15 @@ public enum TtsBenchmarkCommand {
     fileprivate enum AsrChoice {
         case skip
         case parakeet
-        case cohere(modelDir: URL, language: CohereAsrConfig.Language, computeUnits: MLComputeUnits?)
+        case cohere(
+            modelDir: URL, model: CohereAsrConfig.Model, language: CohereAsrConfig.Language,
+            computeUnits: MLComputeUnits?)
 
         var label: String {
             switch self {
             case .skip: return "skip"
             case .parakeet: return "parakeet-tdt"
-            case .cohere(_, let lang, let cu):
+            case .cohere(_, _, let lang, let cu):
                 return "cohere-transcribe-\(lang.rawValue)/\(cu.map(Self.computeLabel) ?? "default")"
             }
         }
@@ -102,6 +104,7 @@ public enum TtsBenchmarkCommand {
         var skipAsr = false
         var asrBackendName: String?
         var cohereModelDirArg: String?
+        var cohereModelArg: String?
         var asrLanguageArg: String?
         var cohereComputeUnitsArg: String?
         var referencePath: String?
@@ -173,6 +176,11 @@ public enum TtsBenchmarkCommand {
             case "--cohere-model-dir":
                 if i + 1 < arguments.count {
                     cohereModelDirArg = arguments[i + 1]
+                    i += 1
+                }
+            case "--cohere-model":
+                if i + 1 < arguments.count {
+                    cohereModelArg = arguments[i + 1]
                     i += 1
                 }
             case "--asr-language":
@@ -292,6 +300,7 @@ public enum TtsBenchmarkCommand {
                 skipAsrFlag: skipAsr,
                 backendName: asrBackendName,
                 cohereModelDir: cohereModelDirArg,
+                cohereModel: cohereModelArg,
                 asrLanguage: asrLanguageArg,
                 cohereComputeUnits: cohereComputeUnitsArg,
                 corpusLabel: corpusLabel,
@@ -1103,7 +1112,7 @@ public enum TtsBenchmarkCommand {
             logger.info(String(format: "  macro CER:      %.2f%%", macroCer * 100))
             // Word-level WER is meaningless on whitespace-free scripts (zh, ja).
             // Surface that explicitly so readers don't trust ~100% WER for zh.
-            if case .cohere(_, let lang, _) = asrChoice,
+            if case .cohere(_, _, let lang, _) = asrChoice,
                 lang == .chinese || lang == .japanese
             {
                 logger.info(
@@ -1335,6 +1344,7 @@ public enum TtsBenchmarkCommand {
         skipAsrFlag: Bool,
         backendName: String?,
         cohereModelDir: String?,
+        cohereModel: String?,
         asrLanguage: String?,
         cohereComputeUnits: String?,
         corpusLabel: String,
@@ -1346,11 +1356,26 @@ public enum TtsBenchmarkCommand {
         }
         switch normalized {
         case "cohere":
-            let dir = try await resolveCohereModelDir(cohereModelDir)
+            let model: CohereAsrConfig.Model
+            if let cohereModel {
+                guard let parsed = CohereAsrConfig.Model(rawValue: cohereModel.lowercased()) else {
+                    throw NSError(
+                        domain: "TtsBenchmark", code: 3,
+                        userInfo: [
+                            NSLocalizedDescriptionKey:
+                                "Unknown --cohere-model '\(cohereModel)' (expected "
+                                + CohereAsrConfig.Model.allCases.map(\.rawValue).joined(separator: ", ") + ")"
+                        ])
+                }
+                model = parsed
+            } else {
+                model = .transcribeMarch2026
+            }
+            let dir = try await resolveCohereModelDir(cohereModelDir, model: model)
             let language = inferCohereLanguage(
                 explicit: asrLanguage, corpus: corpusLabel)
             let units = try resolveCohereComputeUnits(cohereComputeUnits)
-            return .cohere(modelDir: dir, language: language, computeUnits: units)
+            return .cohere(modelDir: dir, model: model, language: language, computeUnits: units)
         case "parakeet":
             return .parakeet
         case nil:
@@ -1363,21 +1388,24 @@ public enum TtsBenchmarkCommand {
     }
 
     /// Resolve a Cohere Transcribe model directory (must contain
-    /// `cohere_encoder.mlmodelc`, `cohere_decoder_cache_external_v2.mlmodelc`,
+    /// `cohere_encoder.mlmodelc`, `cohere_decoder_cache_external_v3.mlmodelc`,
     /// and `vocab.json`).
     ///
     /// Order of resolution:
     ///   1. Explicit `--cohere-model-dir <path>`.
-    ///   2. The default cache location at
-    ///      `~/Library/Application Support/FluidAudio/Models/cohere-transcribe/q8`,
-    ///      matching `Repo.cohereTranscribeCoreml.folderName`. Auto-downloaded
-    ///      from HuggingFace if missing.
+    ///   2. The default cache location for the checkpoint,
+    ///      `~/Library/Application Support/FluidAudio/Models/<model.repo.folderName>`
+    ///      (`cohere-transcribe/q8` for 03-2026, `cohere-transcribe-2.0-nano/q8`,
+    ///      `cohere-transcribe-2.0/f16`). Auto-downloaded from HuggingFace if
+    ///      missing.
     ///
     /// `Repo.cohereTranscribeCoreml` ships `vocab.json` in `requiredModels`, and
     /// that file lives at the repo root rather than under the `q8/` subPath.
     /// `ModelHub.download` now sweeps the repo root for required
     /// auxiliary files (issue #649), so auto-download resolves it correctly.
-    private static func resolveCohereModelDir(_ override: String?) async throws -> URL {
+    private static func resolveCohereModelDir(
+        _ override: String?, model: CohereAsrConfig.Model
+    ) async throws -> URL {
         if let override {
             return resolveURL(override, isDirectory: true)
         }
@@ -1387,7 +1415,7 @@ public enum TtsBenchmarkCommand {
         // `ModelHub.download` appends `repo.folderName` (cohere-transcribe/q8), so
         // pass the Models base dir and let it land the bundle at `target`.
         let modelsBase = appSupport.appendingPathComponent("FluidAudio/Models")
-        let target = modelsBase.appendingPathComponent("cohere-transcribe/q8")
+        let target = modelsBase.appendingPathComponent(model.repo.folderName)
         let needed = Array(ModelNames.CohereTranscribe.requiredModels)
         func missingFiles() -> [String] {
             needed.filter { name in
@@ -1396,7 +1424,7 @@ public enum TtsBenchmarkCommand {
             }
         }
         if !missingFiles().isEmpty {
-            try await ModelHub.download(.cohereTranscribeCoreml, to: modelsBase)
+            try await ModelHub.download(model.repo, to: modelsBase)
         }
         let missing = missingFiles()
         guard missing.isEmpty else {
@@ -1505,7 +1533,7 @@ public enum TtsBenchmarkCommand {
                 },
                 cleanup: { await asr.cleanup() }
             )
-        case .cohere(let modelDir, let language, let computeUnits):
+        case .cohere(let modelDir, let model, let language, let computeUnits):
             guard #available(macOS 14, iOS 17, *) else {
                 throw NSError(
                     domain: "TtsBenchmark", code: 2,
@@ -1515,12 +1543,13 @@ public enum TtsBenchmarkCommand {
                     ])
             }
             logger.info(
-                "Loading Cohere Transcribe (lang=\(language.englishName), "
+                "Loading Cohere Transcribe \(model.rawValue) (lang=\(language.englishName), "
                     + "compute=\(computeUnits.map(describeComputeUnits) ?? "default")) from \(modelDir.path)")
             let models = try await CoherePipeline.loadModels(
                 encoderDir: modelDir,
                 decoderDir: modelDir,
                 vocabDir: modelDir,
+                model: model,
                 decoderVariant: .v3,
                 computeUnits: computeUnits)
             logger.info(
@@ -1582,14 +1611,13 @@ public enum TtsBenchmarkCommand {
                                           parakeet  English-only (default for en)
                                           cohere    Multilingual (default for non-en)
                                           none      Same as --skip-asr
+              --cohere-model <id>       Cohere Transcribe checkpoint the files were
+                                        exported from: 03-2026 (default), 2.0-nano, 2.0
               --cohere-model-dir <path> Path to a directory containing Cohere
                                         Transcribe encoder/decoder/vocab.json.
-                                        Required when --asr-backend cohere is
-                                        active (auto-download is not wired —
-                                        vocab.json lives at the repo root, not
-                                        under /q8). Default: cache at
+                                        Default: the checkpoint's cache dir under
                                         ~/Library/Application Support/FluidAudio/
-                                        Models/cohere-transcribe/q8
+                                        Models/ (auto-downloaded when missing)
               --asr-language <code>     Override Cohere language code (default:
                                         inferred from corpus name). One of:
                                         en, zh, ja, ko, vi, fr, de, es, it, pt,

@@ -107,6 +107,15 @@ public enum Repo: String, CaseIterable, Sendable {
     case multilingualG2p = "FluidInference/charsiu-g2p-byt5-coreml"
     case parakeetTdtCtc110m = "FluidInference/parakeet-tdt-ctc-110m-coreml"
     case cohereTranscribeCoreml = "FluidInference/cohere-transcribe-03-2026-coreml/q8"
+    /// Cohere Transcribe 2.0 Nano (450M, 14 languages, language detection,
+    /// verbatim/clean modes): INT8 encoder + FP16 static cache-external decoder
+    /// under the same file names as the 03-2026 repo, so `CoherePipeline`
+    /// loads both. See ASR/Cohere.
+    case cohereTranscribe2NanoCoreml = "FluidInference/cohere-transcribe-2.0-nano-coreml/q8"
+    /// Cohere Transcribe 2.0 (the 03-2026-sized sibling of the Nano). FP16
+    /// only: its weights do not survive INT8 quantization (per-channel or
+    /// blockwise), unlike the Nano's.
+    case cohereTranscribe2Coreml = "FluidInference/cohere-transcribe-2.0-coreml/f16"
     /// Canary-1B-v2 (NVIDIA) — attention encoder-decoder (AED) ASR, 25 European
     /// languages, 16384-token SentencePiece BPE. 4-stage CoreML pipeline:
     /// fp32/CPU preprocessor (waveform→mel) + FastConformer encoder + autoregressive
@@ -276,6 +285,10 @@ public enum Repo: String, CaseIterable, Sendable {
             return "parakeet-tdt-ctc-110m-coreml"
         case .cohereTranscribeCoreml:
             return "cohere-transcribe-03-2026-coreml/q8"
+        case .cohereTranscribe2NanoCoreml:
+            return "cohere-transcribe-2.0-nano-coreml/q8"
+        case .cohereTranscribe2Coreml:
+            return "cohere-transcribe-2.0-coreml/f16"
         case .nemotronUnified:
             return "nemotron-labs-unified-asr-0.6b-coreml/coreml"
         case .canary1bV2:
@@ -330,6 +343,10 @@ public enum Repo: String, CaseIterable, Sendable {
             return "FluidInference/parakeet-tdt-ctc-110m-coreml"
         case .cohereTranscribeCoreml:
             return "FluidInference/cohere-transcribe-03-2026-coreml"
+        case .cohereTranscribe2NanoCoreml:
+            return "FluidInference/cohere-transcribe-2.0-nano-coreml"
+        case .cohereTranscribe2Coreml:
+            return "FluidInference/cohere-transcribe-2.0-coreml"
         case .nemotronUnified:
             return "FluidInference/nemotron-labs-unified-asr-0.6b-coreml"
         case .styletts2:
@@ -394,8 +411,10 @@ public enum Repo: String, CaseIterable, Sendable {
             return "optimized/dih2"
         case .lseendDihard3:
             return "optimized/dih3"
-        case .cohereTranscribeCoreml:
+        case .cohereTranscribeCoreml, .cohereTranscribe2NanoCoreml:
             return "q8"
+        case .cohereTranscribe2Coreml:
+            return "f16"
         case .nemotronUnified:
             return "coreml"
         case .styletts2:
@@ -502,6 +521,10 @@ public enum Repo: String, CaseIterable, Sendable {
             return "ls-eend/dih3"
         case .cohereTranscribeCoreml:
             return "cohere-transcribe/q8"
+        case .cohereTranscribe2NanoCoreml:
+            return "cohere-transcribe-2.0-nano/q8"
+        case .cohereTranscribe2Coreml:
+            return "cohere-transcribe-2.0/f16"
         case .nemotronUnified:
             return "nemotron-labs-unified-asr/coreml"
         case .styletts2:
@@ -1851,8 +1874,11 @@ public enum ModelNames {
 
     /// Cohere Transcribe model names
     /// Encoder-decoder ASR with 14-language support (35-second window architecture).
+    /// The 03-2026, 2.0 Nano and 2.0 repos all ship these file names; the
+    /// checkpoint is told apart by `CohereAsrConfig.Model`, and the runtime
+    /// reads layer and KV-head counts from the decoder's inputs.
     ///
-    /// Two decoder variants are published:
+    /// Three decoder variants are published for 03-2026 (2.0 ships v3 only):
     ///   - `decoderCacheExternal` (v1) — FP16, dynamic `attention_mask`
     ///     (`RangeDim(1, 108)`). CPU/GPU only — dynamic shapes block ANE.
     ///   - `decoderCacheExternalV2` — FP32, fixed `attention_mask` shape
@@ -2180,6 +2206,10 @@ public enum ModelNames {
             return ModelNames.LSEEND.requiredModels
         case .multilingualG2p:
             return ModelNames.MultilingualG2P.requiredModels
+        case .cohereTranscribe2NanoCoreml, .cohereTranscribe2Coreml:
+            // The 2.0 repos publish the static v3 decoder only; there is no
+            // v1/v2 variant to select.
+            return ModelNames.CohereTranscribe.requiredModels
         case .cohereTranscribeCoreml:
             switch variant {
             case "v2": return ModelNames.CohereTranscribe.requiredModelsV2

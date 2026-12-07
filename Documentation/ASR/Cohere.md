@@ -3,31 +3,110 @@
 > **Beta**
 >
 > Encoder-decoder ASR using [Cohere Transcribe 03-2026](https://huggingface.co/CohereLabs/cohere-transcribe-03-2026)
+> or [Cohere Transcribe 2.0 Nano](https://huggingface.co/CohereLabs/cohere-transcribe-2.0-nano)
 > converted to CoreML. The FluidAudio integration uses a mixed-precision pipeline
-> (INT8 encoder + FP16 cache-external decoder) exposed through
-> `CoherePipeline`.
+> (INT8 encoder + FP16 cache-external decoder; the full 2.0 model is FP16 only)
+> exposed through `CoherePipeline`. Pick the checkpoint with
+> `CohereAsrConfig.Model` (`.transcribeMarch2026`, the default, `.transcribe2Nano`
+> or `.transcribe2`); all three repos ship the same file names, so `loadModels`
+> checks the decoder's layer and KV-head counts against the chosen checkpoint
+> and refuses a mismatch.
+
+## Cohere Transcribe 2.0 and 2.0 Nano
+
+[Cohere Transcribe 2.0 Nano](https://huggingface.co/CohereLabs/cohere-transcribe-2.0-nano)
+(450M parameters, Apache-2.0, released 2026-12-07) covers the same 14
+languages as 03-2026 with a quarter of the parameters and, per its model card,
+a better average word error rate. It adds language detection and a choice of
+verbatim or clean transcripts. Its Core ML export shares the file names and
+the decoder contract of the 03-2026 export, so `CoherePipeline` runs both; pass
+`model: .transcribe2Nano` to `loadModels` and the pipeline builds the 2.0
+prompt.
+
+| | 03-2026 | 2.0 Nano | 2.0 |
+|---|---|---|---|
+| Encoder | 48-layer Conformer, width 1280, LayerNorm | 24-layer FastConformer, width 768, RMSNorm, RoPE, QK-norm, SwiGLU | as Nano, 48 layers, width 1280 |
+| Decoder | 8 layers, 8 heads | 4 layers, 8 query / 4 KV heads (GQA), RoPE | 8 layers, 8 query / 4 KV heads, RoPE |
+| Prompt | 10 tokens, language required | 6 tokens: `▁ <\|startofcontext\|> <\|startoftranscript\|> <\|pnc\|> <\|verbatim\|>\|<\|clean\|> <\|xx\|>\|<\|unklang\|>` | same as Nano |
+| Language | `language:` must be set | `language: nil` lets the model detect it (upstream: as good as the label on clips ≥ 4 s) | same as Nano |
+| Transcript mode | – | `transcriptMode: .verbatim` (default) or `.clean` | same as Nano |
+| Encoder weights | INT8 1.8 GB | INT8 345 MB (fp16 685 MB) | FP16 3.7 GB only (INT8 destroys its output, see below) |
+| FP16 decoder | 291 MB | 160 MB | 289 MB |
+| Encoder per 35 s window (ANE, M5 Pro) | ~1.2 s | 70–95 ms (41 ms in a Python Core ML harness) | ~1.3 s (Python Core ML harness) |
+| Decoder (ANE) | 0.34 s warm for a 16.9 s clip (table below) | ~2.5 ms per token | ~8.5 ms per token (Python harness) |
+| Release CLI, whole `transcribeLong` call (M5 Pro) | 16.9 s clip ~1.5 s (compute-units table below) | 23.7 s French clip 0.37–0.48 s (49–64x); 147 s English 1.7–2.3 s (63–85x); 107 s Japanese, pause chunks, 1.6–1.8 s (60–65x) | 23.7 s clip 1.70 s (14x); 147 s English 6.6 s (22x); 107 s Japanese 10.4 s (10x) |
+| Max RSS, release CLI, 3 calls (`/usr/bin/time -l`) | 7.4 GB (table below) | 80 MB | 4.2 GB |
+| Default anti-loop filters | repetition penalty 1.1, no-repeat 3-gram | none (plain greedy, as upstream) | none |
+
+Both decoders are static 256-slot cache-external graphs (`DecoderVariant.v3`);
+the runtime reads the layer count from the `k_cache_N` inputs and the KV-head
+count from the `k_cache_0` shape, so the 4-layer 4-KV-head Nano decoder and the
+8-layer 8-head 03-2026 decoder run through one loop. The 2.0 encoder uses the
+upstream subsampling arithmetic for the valid frame count
+(`CohereAsrConfig.Model.encoderValidFrames`), not the proportional estimate of
+the 03-2026 port.
+
+Parity against `transformers` 5.27.0 (fp32, greedy) on the 28 FLEURS clips
+shipped in the upstream repo's `tests/` (two per language, with the language
+given): both Nano encoders are token-identical on 26/28. Both drop a trailing
+period on one English clip; the FP16 encoder also writes `τον` for `το` once
+in a 177-token Greek clip, the INT8 encoder instead ends one French clip two
+words early. The full 2.0 model in FP16 is token-identical on 28/28. The Swift
+CLI with FluidAudio's own mel front-end reproduces the Python Core ML harness
+clip for clip. Word timestamps (the 2.0 alignment heads) are not exported yet.
+
+The full 2.0 model ships in FP16 only. Its encoder carries massive-activation
+channels (values near 7,000 next to O(1) ones from layer 8 on); INT8 weights,
+per-channel or blockwise, change where those activations form and the output
+collapses (per-frame cosine against fp32 down to 0 even with fp32 compute),
+while the Nano's weights tolerate per-channel INT8. The export also rewrites
+every RMSNorm so fp16 does not overflow on those channels; see the conversion
+notes in model-lab.
+
+```swift
+let models = try await CoherePipeline.loadModels(
+    encoderDir: dir, decoderDir: dir, vocabDir: dir,
+    model: .transcribe2Nano)
+let result = try await CoherePipeline().transcribeLong(
+    audio: samples, models: models,
+    language: nil,            // detect; or .japanese etc.
+    transcriptMode: .clean)   // or .verbatim
+```
+
+```bash
+swift run -c release fluidaudiocli cohere-transcribe audio.wav \
+    --model 2.0-nano --model-dir /path/to/cohere-transcribe-2.0-nano-coreml/q8 \
+    --language auto --transcript-mode clean
+```
+
+With `language: nil` the long-form path cannot know whether the speech is
+Japanese or Chinese, so it uses the 35 s sliding window rather than the
+pause-aligned chunks those languages get when named (#1140).
 
 ## Model
 
 **CoreML models**:
-- INT8 hybrid (recommended): [FluidInference/cohere-transcribe-q8-cache-external-coreml](https://huggingface.co/FluidInference/cohere-transcribe-q8-cache-external-coreml) — 1.8 GB encoder, iOS 18+
-- FP16 reference: [FluidInference/cohere-transcribe-cache-external-coreml](https://huggingface.co/FluidInference/cohere-transcribe-cache-external-coreml) — 3.6 GB encoder, iOS 17+
+- 03-2026 INT8 hybrid (default, `Repo.cohereTranscribeCoreml`): [FluidInference/cohere-transcribe-03-2026-coreml](https://huggingface.co/FluidInference/cohere-transcribe-03-2026-coreml) `q8/` — 1.8 GB encoder, iOS 18+
+- 03-2026 FP16 reference: [FluidInference/cohere-transcribe-cache-external-coreml](https://huggingface.co/FluidInference/cohere-transcribe-cache-external-coreml) — 3.6 GB encoder, iOS 17+
+- 2.0 Nano: [FluidInference/cohere-transcribe-2.0-nano-coreml](https://huggingface.co/FluidInference/cohere-transcribe-2.0-nano-coreml) — `q8/` INT8 encoder (345 MB) + FP16 decoder, `f16/` FP16 encoder (685 MB)
+- 2.0: [FluidInference/cohere-transcribe-2.0-coreml](https://huggingface.co/FluidInference/cohere-transcribe-2.0-coreml) — `f16/` FP16 encoder (3.7 GB) + FP16 decoder (289 MB)
 
 The integration splits the encoder and decoder across precisions. Pass
 `encoderDir` + `decoderDir` to `CoherePipeline.loadModels` when the two
 variants live in different directories.
 
-## Architecture
+## Architecture (03-2026; the 2.0 differences are in the table above)
 
 - **Encoder**: 48-layer Conformer, hidden size 1280, mel input `[1, 128, 3500]`
   (35 s at 10 ms hop), output `[1, 438, 1024]` (FP16)
 - **Decoder**: 8-layer transformer with external KV cache (Parakeet pattern),
   hidden size 1024, 8 heads × 128 head-dim
 - **Cache window**: 256 slots (v3 decoder, default); 108 slots in the v1/v2
-  exports. The prompt (10 tokens) and the output share the cache: the last
-  prompt step already yields the first output, so the longest output per
-  35 s window is `cacheLength − 9` (99 with v2, 247 with v3). The runtime
-  reads the length from the loaded decoder's `k_cache_0` shape.
+  exports. The prompt and the output share the cache: the last prompt step
+  already yields the first output, so the longest output per 35 s window is
+  `cacheLength − promptLength + 1`: 247 with v3 and the 10-token 03-2026
+  prompt (99 with v2), 251 with the 6-token 2.0 prompt (103 with v2). The
+  runtime reads the length from the loaded decoder's `k_cache_0` shape.
 - **Vocabulary**: 16,384 SentencePiece tokens
 - **Max audio**: 35 s per call (single chunk)
 
@@ -67,8 +146,8 @@ via `CohereAsrConfig.maxAudioSeconds = 35.0`.
 
 ## Supported Languages
 
-14 languages. Cohere Transcribe uses a conditioned prompt that hard-codes the
-language — pass `language:` explicitly.
+14 languages. The prompt names the language: pass `language:` explicitly for
+03-2026; the 2.0 models also accept `language: nil` and detect it.
 
 | Code | Language | Code | Language | Code | Language |
 |------|----------|------|----------|------|----------|
@@ -353,16 +432,19 @@ Takeaways:
   the single-chunk path and silently truncates input > 35 s. The CLI commands
   (`cohere-transcribe`, `cohere-benchmark`, `tts-benchmark`) all use
   `transcribeLong` and no longer skip > 35 s files.
-- **Language must be specified**: no automatic language ID. Pass
+- **03-2026 needs the language**: no automatic language ID there. Pass
   `CohereAsrConfig.Language` on every call; the wrong language produces
-  degenerate output.
+  degenerate output. The 2.0 models detect it when `language` is `nil`
+  (omitting the argument still means English); on long audio detection
+  uses the sliding window, so name Japanese or Chinese to get pause chunks.
 - **EOS token = 3** (not 151643). All bundled models use the correct value.
 
 ## Files
 
 | Component | Description |
 |---|---|
-| `cohere_encoder.mlmodelc` | 48-layer Conformer encoder (INT8 or FP16) |
-| `cohere_decoder_cache_external.mlmodelc` | 8-layer decoder, external KV cache |
+| `cohere_encoder.mlmodelc` | Encoder: 48-layer Conformer for 03-2026 and 2.0, 24 layers for 2.0 Nano (INT8 or FP16) |
+| `cohere_decoder_cache_external_v3.mlmodelc` | Static 256-slot cache-external decoder, all checkpoints (8 layers for 03-2026 and 2.0, 4 for 2.0 Nano; the runtime reads the layout) |
+| `cohere_decoder_cache_external.mlmodelc` | 03-2026 v1 decoder, dynamic cache (8 layers) |
 | `vocab.json` | id → piece map (16,384 entries) |
 | `tokenizer.model` | SentencePiece tokenizer |

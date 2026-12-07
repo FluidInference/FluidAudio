@@ -213,6 +213,29 @@ final class CoherePipelineMaskTests: XCTestCase {
         XCTAssertEqual(CoherePipeline.maxExtent(shape: [1, 8, 108, 128], shapeConstraint: nil, dimension: 2), 108)
     }
 
+    func testDecoderLayerCountFromCacheInputs() {
+        let legacy = (0..<8).flatMap { ["k_cache_\($0)", "v_cache_\($0)"] } + ["input_id", "attention_mask"]
+        XCTAssertEqual(CoherePipeline.decoderLayerCount(inputNames: legacy), 8)
+        let nano = [
+            "v_cache_3", "k_cache_0", "k_cache_1", "k_cache_2", "k_cache_3", "v_cache_0", "v_cache_1", "v_cache_2",
+        ]
+        XCTAssertEqual(CoherePipeline.decoderLayerCount(inputNames: nano), 4)
+        // A layer without both halves ends the count; no caches means zero.
+        XCTAssertEqual(CoherePipeline.decoderLayerCount(inputNames: ["k_cache_0", "v_cache_0", "k_cache_1"]), 1)
+        XCTAssertEqual(CoherePipeline.decoderLayerCount(inputNames: ["input_id"]), 0)
+    }
+
+    func testTranscribe2ReposShipOnlyTheV3DecoderWhateverTheVariant() {
+        for variant in [nil, "v1", "v2", "v3"] {
+            XCTAssertEqual(
+                ModelNames.getRequiredModelNames(for: .cohereTranscribe2NanoCoreml, variant: variant),
+                ModelNames.CohereTranscribe.requiredModels, "variant \(variant ?? "nil")")
+            XCTAssertEqual(
+                ModelNames.getRequiredModelNames(for: .cohereTranscribe2Coreml, variant: variant),
+                ModelNames.CohereTranscribe.requiredModels, "variant \(variant ?? "nil")")
+        }
+    }
+
     func testRequiredModelsFollowDecoderVariant() {
         XCTAssertEqual(
             ModelNames.getRequiredModelNames(for: .cohereTranscribeCoreml, variant: nil),

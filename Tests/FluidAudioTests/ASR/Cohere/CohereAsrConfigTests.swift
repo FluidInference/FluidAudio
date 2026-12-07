@@ -138,7 +138,91 @@ final class CohereAsrConfigTests: XCTestCase {
         XCTAssertEqual(CohereAsrConfig.Language.japanese.englishName, "Japanese")
     }
 
-    // MARK: - Model Architecture
+    // MARK: - Model (checkpoint) differences
+
+    func testModelRawValuesAndRepos() {
+        XCTAssertEqual(CohereAsrConfig.Model(rawValue: "03-2026"), .transcribeMarch2026)
+        XCTAssertEqual(CohereAsrConfig.Model(rawValue: "2.0-nano"), .transcribe2Nano)
+        XCTAssertEqual(CohereAsrConfig.Model(rawValue: "2.0"), .transcribe2)
+        XCTAssertEqual(CohereAsrConfig.Model.transcribeMarch2026.repo, .cohereTranscribeCoreml)
+        XCTAssertEqual(CohereAsrConfig.Model.transcribe2Nano.repo, .cohereTranscribe2NanoCoreml)
+        XCTAssertEqual(CohereAsrConfig.Model.transcribe2.repo, .cohereTranscribe2Coreml)
+        XCTAssertEqual(
+            Repo.cohereTranscribe2NanoCoreml.rawValue, "FluidInference/cohere-transcribe-2.0-nano-coreml/q8")
+        XCTAssertEqual(Repo.cohereTranscribe2Coreml.rawValue, "FluidInference/cohere-transcribe-2.0-coreml/f16")
+    }
+
+    func testLegacyPromptIsUnchanged() throws {
+        // The 03-2026 prompt is the 10-token sequence the shipped export was validated with.
+        let prompt = try CohereAsrConfig.Model.transcribeMarch2026.promptSequence(language: .english)
+        XCTAssertEqual(prompt, CohereAsrConfig.Language.english.promptSequence)
+        XCTAssertEqual(prompt, [13764, 7, 4, 16, 62, 62, 5, 9, 11, 13])
+        // Ignores the transcript mode: there is no slot for it.
+        XCTAssertEqual(
+            try CohereAsrConfig.Model.transcribeMarch2026.promptSequence(language: .english, mode: .clean), prompt)
+        XCTAssertFalse(CohereAsrConfig.Model.transcribeMarch2026.detectsLanguage)
+        XCTAssertFalse(CohereAsrConfig.Model.transcribeMarch2026.supportsTranscriptModes)
+    }
+
+    func testLegacyModelNeedsALanguage() {
+        XCTAssertThrowsError(try CohereAsrConfig.Model.transcribeMarch2026.promptSequence(language: nil))
+    }
+
+    func testTranscribe2PromptMatchesUpstreamTemplate() throws {
+        // processor_config.json prompt_template:
+        // ▁ <|startofcontext|> <|startoftranscript|> <|pnc|> <|{transcript_mode}|> <|{language}|>
+        // (ids from tokenizer.json; the first six tokens of transformers' decoder_input_ids).
+        for model in [CohereAsrConfig.Model.transcribe2Nano, .transcribe2] {
+            XCTAssertEqual(try model.promptSequence(language: .english), [13764, 7, 4, 5, 221, 62])
+            XCTAssertEqual(try model.promptSequence(language: .japanese, mode: .clean), [13764, 7, 4, 5, 222, 98])
+            XCTAssertEqual(try model.promptSequence(language: nil), [13764, 7, 4, 5, 221, 21])
+            XCTAssertTrue(model.detectsLanguage)
+            XCTAssertTrue(model.supportsTranscriptModes)
+        }
+        XCTAssertEqual(CohereAsrConfig.TranscriptMode.verbatim.tokenId, 221)
+        XCTAssertEqual(CohereAsrConfig.TranscriptMode.clean.tokenId, 222)
+        XCTAssertEqual(CohereAsrConfig.SpecialTokens.unknownLanguage, 21)
+    }
+
+    func testDecoderLayoutIdentifiesEachCheckpoint() {
+        XCTAssertEqual(CohereAsrConfig.Model.matching(decoderLayers: 8, kvHeads: 8), .transcribeMarch2026)
+        XCTAssertEqual(CohereAsrConfig.Model.matching(decoderLayers: 4, kvHeads: 4), .transcribe2Nano)
+        XCTAssertEqual(CohereAsrConfig.Model.matching(decoderLayers: 8, kvHeads: 4), .transcribe2)
+        XCTAssertNil(CohereAsrConfig.Model.matching(decoderLayers: 4, kvHeads: 8))
+        for model in CohereAsrConfig.Model.allCases {
+            let layout = model.decoderLayout
+            XCTAssertEqual(CohereAsrConfig.Model.matching(decoderLayers: layout.layers, kvHeads: layout.kvHeads), model)
+        }
+    }
+
+    func testAntiLoopFiltersDefaultOnlyForTheLegacyModel() {
+        // The 03-2026 port's penalties stay; 2.0 decodes plain greedy like upstream,
+        // so its verbatim mode can keep repeated words.
+        XCTAssertEqual(CohereAsrConfig.Model.transcribeMarch2026.defaultRepetitionPenalty, 1.1)
+        XCTAssertEqual(CohereAsrConfig.Model.transcribeMarch2026.defaultNoRepeatNgram, 3)
+        for model in [CohereAsrConfig.Model.transcribe2Nano, .transcribe2] {
+            XCTAssertEqual(model.defaultRepetitionPenalty, 1.0)
+            XCTAssertEqual(model.defaultNoRepeatNgram, 0)
+        }
+    }
+
+    func testTranscribe2EncoderFramesFollowTheSubsampler() {
+        // transformers `_get_subsampling_output_length`: three times floor((n - 1) / 2) + 1.
+        let model = CohereAsrConfig.Model.transcribe2Nano
+        XCTAssertEqual(model.encoderValidFrames(featureLength: 3500, encoderSeqLen: 438), 438)
+        XCTAssertEqual(model.encoderValidFrames(featureLength: 1002, encoderSeqLen: 438), 126)
+        XCTAssertEqual(model.encoderValidFrames(featureLength: 160, encoderSeqLen: 438), 20)
+        XCTAssertEqual(model.encoderValidFrames(featureLength: 1, encoderSeqLen: 438), 1)
+        // Never past the encoder output, never below one frame.
+        XCTAssertEqual(model.encoderValidFrames(featureLength: 9999, encoderSeqLen: 438), 438)
+        XCTAssertEqual(model.encoderValidFrames(featureLength: 0, encoderSeqLen: 438), 1)
+        // 03-2026 keeps the proportional estimate.
+        XCTAssertEqual(
+            CohereAsrConfig.Model.transcribeMarch2026.encoderValidFrames(featureLength: 1002, encoderSeqLen: 438),
+            CoherePipeline.encoderValidFrames(featureLength: 1002, encoderSeqLen: 438))
+    }
+
+    // MARK: - Model Architecture (03-2026 constants)
 
     func testEncoderParameters() {
         XCTAssertEqual(CohereAsrConfig.encoderHiddenSize, 1280)

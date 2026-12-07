@@ -20,10 +20,12 @@ enum CohereTranscribeCommand {
         var encoderDir: String?
         var decoderDir: String?
         var vocabDir: String?
-        var language: CohereAsrConfig.Language = .english
+        var language: CohereAsrConfig.Language? = .english
+        var transcriptMode: CohereAsrConfig.TranscriptMode = .verbatim
+        var model: CohereAsrConfig.Model = .transcribeMarch2026
         var maxTokens: Int?
-        var repetitionPenalty: Float = 1.1
-        var noRepeatNgram = 3
+        var repetitionPenalty: Float?
+        var noRepeatNgram: Int?
         var computeUnits = CohereComputeUnitsOption()
         var decoderVariant: CoherePipeline.DecoderVariant = .v3
         var repeatCount = 1
@@ -60,13 +62,39 @@ enum CohereTranscribeCommand {
                     i += 1
                 }
             case "--language", "-l":
-                if i + 1 < arguments.count,
+                if i + 1 < arguments.count, arguments[i + 1].lowercased() == "auto" {
+                    language = nil
+                    i += 1
+                } else if i + 1 < arguments.count,
                     let lang = CohereAsrConfig.Language(rawValue: arguments[i + 1].lowercased())
                 {
                     language = lang
                     i += 1
                 } else {
                     logger.error("Unknown language '\(arguments[safe: i + 1] ?? "<nil>")'")
+                    exit(1)
+                }
+            case "--model":
+                if i + 1 < arguments.count,
+                    let m = CohereAsrConfig.Model(rawValue: arguments[i + 1].lowercased())
+                {
+                    model = m
+                    i += 1
+                } else {
+                    logger.error(
+                        "Unknown model '\(arguments[safe: i + 1] ?? "<nil>")' (expected "
+                            + CohereAsrConfig.Model.allCases.map(\.rawValue).joined(separator: ", ") + ")")
+                    exit(1)
+                }
+            case "--transcript-mode":
+                if i + 1 < arguments.count,
+                    let mode = CohereAsrConfig.TranscriptMode(rawValue: arguments[i + 1].lowercased())
+                {
+                    transcriptMode = mode
+                    i += 1
+                } else {
+                    logger.error(
+                        "Unknown transcript mode '\(arguments[safe: i + 1] ?? "<nil>")' (expected verbatim or clean)")
                     exit(1)
                 }
             case "--max-tokens":
@@ -108,6 +136,19 @@ enum CohereTranscribeCommand {
             i += 1
         }
 
+        // Reject what the chosen checkpoint cannot do before the models load.
+        if language == nil, !model.detectsLanguage {
+            logger.error(
+                "--language auto needs a 2.0 model (--model 2.0-nano or 2.0); Cohere Transcribe "
+                    + "\(model.rawValue) does not detect the language.")
+            exit(1)
+        }
+        if transcriptMode != .verbatim, !model.supportsTranscriptModes {
+            logger.warning(
+                "--transcript-mode \(transcriptMode.rawValue) is ignored by Cohere Transcribe "
+                    + "\(model.rawValue); only the 2.0 models have transcript modes.")
+        }
+
         // Resolve encoder/decoder/vocab directories: explicit flags win,
         // otherwise all default to --model-dir.
         let encDir = encoderDir ?? modelDir
@@ -125,7 +166,9 @@ enum CohereTranscribeCommand {
             encoderDir: URL(fileURLWithPath: encDir),
             decoderDir: URL(fileURLWithPath: decDir),
             vocabDir: URL(fileURLWithPath: vocDir),
+            model: model,
             language: language,
+            transcriptMode: transcriptMode,
             maxTokens: maxTokens,
             repetitionPenalty: repetitionPenalty,
             noRepeatNgram: noRepeatNgram,
@@ -140,10 +183,12 @@ enum CohereTranscribeCommand {
         encoderDir: URL,
         decoderDir: URL,
         vocabDir: URL,
-        language: CohereAsrConfig.Language,
+        model: CohereAsrConfig.Model,
+        language: CohereAsrConfig.Language?,
+        transcriptMode: CohereAsrConfig.TranscriptMode,
         maxTokens: Int?,
-        repetitionPenalty: Float,
-        noRepeatNgram: Int,
+        repetitionPenalty: Float?,
+        noRepeatNgram: Int?,
         computeUnits: CohereComputeUnitsOption,
         decoderVariant: CoherePipeline.DecoderVariant,
         repeatCount: Int
@@ -163,7 +208,19 @@ enum CohereTranscribeCommand {
             logger.info("Encoder dir:  \(encoderDir.path)")
             logger.info("Decoder dir:  \(decoderDir.path)")
             logger.info("Vocab dir:    \(vocabDir.path)")
-            logger.info("Language:     \(language.englishName) (\(language.rawValue))")
+            logger.info("Model:        Cohere Transcribe \(model.rawValue)")
+            if let language {
+                logger.info("Language:     \(language.englishName) (\(language.rawValue))")
+            } else {
+                logger.info("Language:     auto (<|unklang|>)")
+            }
+            if model.supportsTranscriptModes {
+                logger.info("Mode:         \(transcriptMode.rawValue)")
+            }
+            logger.info(
+                "Penalties:    repetition \(repetitionPenalty ?? model.defaultRepetitionPenalty), "
+                    + "no-repeat n-gram \(noRepeatNgram ?? model.defaultNoRepeatNgram)"
+                    + (repetitionPenalty == nil && noRepeatNgram == nil ? " (model defaults)" : ""))
 
             logger.info("Decoder:      \(decoderVariant)")
 
@@ -172,6 +229,7 @@ enum CohereTranscribeCommand {
                 encoderDir: encoderDir,
                 decoderDir: decoderDir,
                 vocabDir: vocabDir,
+                model: model,
                 decoderVariant: decoderVariant,
                 computeUnits: computeUnits.shared,
                 encoderComputeUnits: computeUnits.encoder,
@@ -193,6 +251,7 @@ enum CohereTranscribeCommand {
                     audio: samples,
                     models: models,
                     language: language,
+                    transcriptMode: transcriptMode,
                     maxNewTokens: maxTokens,
                     repetitionPenalty: repetitionPenalty,
                     noRepeatNgram: noRepeatNgram)
@@ -262,12 +321,19 @@ enum CohereTranscribeCommand {
                 vocab.json  (in --vocab-dir / --model-dir)
 
             Decode options:
+                --model <id>                    Checkpoint the models were exported from:
+                                                 03-2026 (default), 2.0-nano, 2.0
                 --language, -l <code>           en / fr / de / es / it / pt / nl / pl / el /
-                                                 ar / ja / zh / ko / vi  (default: en)
+                                                 ar / ja / zh / ko / vi  (default: en), or
+                                                 auto to let 2.0 detect the language
+                --transcript-mode <mode>        2.0 only: verbatim (default) or clean
                 --max-tokens <n>                Max decoded tokens per 35 s window
-                                                (default: all the cache holds — 99 v2, 247 v3)
-                --repetition-penalty <f>        CTRL-style penalty, 1.0 disables (default: 1.1)
-                --no-repeat-ngram <n>           Forbid repeating n-grams, 0 disables (default: 3)
+                                                (default: all the cache holds: 247 for 03-2026,
+                                                 251 for 2.0 on the 256-slot v3 decoder; 99 / 103 on v2)
+                --repetition-penalty <f>        CTRL-style penalty, 1.0 disables
+                                                (default: 1.1 for 03-2026, off for 2.0)
+                --no-repeat-ngram <n>           Forbid repeating n-grams, 0 disables
+                                                (default: 3 for 03-2026, off for 2.0)
                 --decoder-variant <v1|v2|v3>    Decoder to load (default: v3)
                 --repeat <n>                    Transcribe the file n times in one process and
                                                 log per-run timings + footprint (default: 1)
@@ -280,6 +346,11 @@ enum CohereTranscribeCommand {
                     --decoder-dir /path/to/f16 \\
                     --vocab-dir  /path/to/f16 \\
                     --language en
+
+            Example (Cohere Transcribe 2.0 Nano, language detection, clean transcript):
+                fluidaudio cohere-transcribe audio.wav \\
+                    --model 2.0-nano --model-dir /path/to/nano/q8 \\
+                    --language auto --transcript-mode clean
             """
         )
     }
