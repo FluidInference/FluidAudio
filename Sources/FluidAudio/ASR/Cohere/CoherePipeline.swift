@@ -346,6 +346,15 @@ public actor CoherePipeline {
         public let encoderComputeUnits: MLComputeUnits
         /// Compute units the decoder was loaded with.
         public let decoderComputeUnits: MLComputeUnits
+        /// Which checkpoint the models were exported from; drives the prompt
+        /// and the encoder frame count.
+        public let model: CohereAsrConfig.Model
+        /// Decoder layers, counted from the `k_cache_N` inputs (8 for
+        /// 03-2026 and 2.0, 4 for 2.0 Nano).
+        public let numDecoderLayers: Int
+        /// KV heads per layer, from the `k_cache_0` shape `[1, heads, slots, dim]`
+        /// (8 for 03-2026, 4 for the grouped-query 2.0 decoders).
+        public let numKVHeads: Int
     }
 
     private let melExtractor: CohereMelSpectrogram
@@ -431,6 +440,7 @@ public actor CoherePipeline {
         encoderDir: URL,
         decoderDir: URL,
         vocabDir: URL,
+        model: CohereAsrConfig.Model = .transcribeMarch2026,
         decoderVariant: DecoderVariant = .v3,
         computeUnits: MLComputeUnits? = nil,
         encoderComputeUnits: MLComputeUnits? = nil,
@@ -464,7 +474,10 @@ public actor CoherePipeline {
         let cacheDataType =
             decoder.modelDescription.inputDescriptionsByName["k_cache_0"]?
             .multiArrayConstraint?.dataType ?? .float16
-        pipelineLogger.info("Decoder \(decoderVariant): \(cacheLength)-slot KV cache")
+        let layout = try Self.probeDecoderLayout(decoder: decoder, path: decoderURL.path)
+        pipelineLogger.info(
+            "Decoder \(decoderVariant) (\(model.rawValue)): \(layout.layers) layers, "
+                + "\(layout.kvHeads) KV heads, \(cacheLength)-slot KV cache")
 
         let vocab = try loadVocabulary(vocabDir: vocabDir)
         return LoadedModels(
@@ -475,7 +488,46 @@ public actor CoherePipeline {
             cacheLength: cacheLength,
             cacheDataType: cacheDataType,
             encoderComputeUnits: units.encoder,
-            decoderComputeUnits: units.decoder)
+            decoderComputeUnits: units.decoder,
+            model: model,
+            numDecoderLayers: layout.layers,
+            numKVHeads: layout.kvHeads)
+    }
+
+    /// Layer and KV-head counts of a cache-external decoder: one `k_cache_N`
+    /// / `v_cache_N` input pair per layer, heads on dimension 1 of `k_cache_0`.
+    /// Read from the model so the 8-layer 8-head 03-2026 decoder and the
+    /// 4-layer 4-KV-head 2.0 Nano decoder run through one loop.
+    static func probeDecoderLayout(
+        decoder: MLModel, path: String
+    ) throws -> (layers: Int, kvHeads: Int) {
+        let inputs = decoder.modelDescription.inputDescriptionsByName
+        let layers = Self.decoderLayerCount(inputNames: Array(inputs.keys))
+        guard layers > 0 else {
+            throw CohereAsrError.decodingFailed(
+                "Decoder at \(path) declares no k_cache_N/v_cache_N input pairs.")
+        }
+        guard let kDesc = inputs["k_cache_0"], let kConstraint = kDesc.multiArrayConstraint,
+            kConstraint.shape.count == 4
+        else {
+            throw CohereAsrError.decodingFailed(
+                "Decoder at \(path) is not cache-external (missing rank-4 k_cache_0).")
+        }
+        let kvHeads = Self.maxExtent(of: kConstraint, dimension: 1)
+        guard kvHeads > 0 else {
+            throw CohereAsrError.decodingFailed(
+                "Decoder at \(path) declares no KV heads (k_cache_0 shape \(kConstraint.shape)).")
+        }
+        return (layers, kvHeads)
+    }
+
+    /// Number of consecutive layers `0..<n` that have both a `k_cache_N` and
+    /// a `v_cache_N` input.
+    static func decoderLayerCount(inputNames: [String]) -> Int {
+        let names = Set(inputNames)
+        var n = 0
+        while names.contains("k_cache_\(n)"), names.contains("v_cache_\(n)") { n += 1 }
+        return n
     }
 
     /// Per-model compute units for `loadModels`: the per-model value wins,
@@ -619,15 +671,23 @@ public actor CoherePipeline {
         return max(0, min(maxNewTokens + promptCount - 1, cacheLength))
     }
 
+    /// Transcribe up to 35 s of 16 kHz mono audio in one window.
+    ///
+    /// `language: nil` lets Cohere Transcribe 2.0 detect the language
+    /// (`<|unklang|>`); 03-2026 has no such token and throws.
+    /// `transcriptMode` picks verbatim or clean output on 2.0 and is ignored
+    /// by 03-2026.
     public func transcribe(
         audio: [Float],
         models: LoadedModels,
-        language: CohereAsrConfig.Language = .english,
+        language: CohereAsrConfig.Language? = .english,
+        transcriptMode: CohereAsrConfig.TranscriptMode = .verbatim,
         maxNewTokens: Int? = nil,
         repetitionPenalty: Float = 1.1,
         noRepeatNgram: Int = 3
     ) async throws -> TranscriptionResult {
         let total0 = CFAbsoluteTimeGetCurrent()
+        let prompt = try models.model.promptSequence(language: language, mode: transcriptMode)
 
         // 1) Mel spectrogram + pad to 3500
         let melOut = melExtractor.compute(audio: audio)
@@ -640,7 +700,8 @@ public actor CoherePipeline {
         // 2) Encoder
         let enc0 = CFAbsoluteTimeGetCurrent()
         let (encoderHidden, encoderValid) = try await runEncoder(
-            paddedMel: paddedMel, featureLength: featureLength, encoder: models.encoder)
+            paddedMel: paddedMel, featureLength: featureLength, encoder: models.encoder,
+            model: models.model)
         let encoderSecs = CFAbsoluteTimeGetCurrent() - enc0
 
         // 3) Cache-external decode
@@ -648,15 +709,17 @@ public actor CoherePipeline {
         let budget = Self.resolveMaxNewTokens(
             requested: maxNewTokens,
             cacheLength: models.cacheLength,
-            promptCount: language.promptSequence.count)
+            promptCount: prompt.count)
         let decoded = try await decodeCacheExternal(
             encoderHidden: encoderHidden,
             encoderValidFrames: encoderValid,
-            language: language,
+            prompt: prompt,
             maxNewTokens: budget,
             repetitionPenalty: repetitionPenalty,
             noRepeatNgram: noRepeatNgram,
             decoder: models.decoder,
+            numLayers: models.numDecoderLayers,
+            kvHeads: models.numKVHeads,
             cacheLength: models.cacheLength,
             cacheDType: models.cacheDataType,
             useStaticSelfMask: models.decoderVariant.usesStaticSelfMask)
@@ -702,7 +765,8 @@ public actor CoherePipeline {
     public func transcribeLong(
         audio: [Float],
         models: LoadedModels,
-        language: CohereAsrConfig.Language = .english,
+        language: CohereAsrConfig.Language? = .english,
+        transcriptMode: CohereAsrConfig.TranscriptMode = .verbatim,
         maxNewTokens: Int? = nil,
         repetitionPenalty: Float = 1.1,
         noRepeatNgram: Int = 3
@@ -719,16 +783,20 @@ public actor CoherePipeline {
                 audio: audio,
                 models: models,
                 language: language,
+                transcriptMode: transcriptMode,
                 maxNewTokens: maxNewTokens,
                 repetitionPenalty: repetitionPenalty,
                 noRepeatNgram: noRepeatNgram)
         }
 
-        if language.writesWithoutSpaces {
+        // Language detection (`nil`) cannot tell a spaceless script apart, so
+        // detected Japanese/Chinese takes the sliding window.
+        if let language, language.writesWithoutSpaces {
             return try await transcribePauseChunks(
                 audio: audio,
                 models: models,
                 language: language,
+                transcriptMode: transcriptMode,
                 maxNewTokens: maxNewTokens,
                 repetitionPenalty: repetitionPenalty,
                 noRepeatNgram: noRepeatNgram,
@@ -756,6 +824,7 @@ public actor CoherePipeline {
                 audio: chunk,
                 models: models,
                 language: language,
+                transcriptMode: transcriptMode,
                 maxNewTokens: maxNewTokens,
                 repetitionPenalty: repetitionPenalty,
                 noRepeatNgram: noRepeatNgram)
@@ -800,6 +869,7 @@ public actor CoherePipeline {
         audio: [Float],
         models: LoadedModels,
         language: CohereAsrConfig.Language,
+        transcriptMode: CohereAsrConfig.TranscriptMode,
         maxNewTokens: Int?,
         repetitionPenalty: Float,
         noRepeatNgram: Int,
@@ -822,6 +892,7 @@ public actor CoherePipeline {
                 audio: Array(audio[range]),
                 models: models,
                 language: language,
+                transcriptMode: transcriptMode,
                 maxNewTokens: maxNewTokens,
                 repetitionPenalty: repetitionPenalty,
                 noRepeatNgram: noRepeatNgram)
@@ -981,7 +1052,7 @@ public actor CoherePipeline {
     // MARK: Encoder
 
     private func runEncoder(
-        paddedMel: [[Float]], featureLength: Int, encoder: MLModel
+        paddedMel: [[Float]], featureLength: Int, encoder: MLModel, model: CohereAsrConfig.Model
     ) async throws -> (hidden: MLMultiArray, encoderValidFrames: Int) {
         let nMels = CohereAsrConfig.numMelBins
         let nFrames = 3_500
@@ -1006,12 +1077,14 @@ public actor CoherePipeline {
             throw CohereAsrError.encodingFailed("Encoder output missing 'hidden_states'")
         }
         let encoderSeqLen = hidden.shape[1].intValue
-        let encoderValid = Self.encoderValidFrames(
+        let encoderValid = model.encoderValidFrames(
             featureLength: featureLength, encoderSeqLen: encoderSeqLen)
         return (hidden, encoderValid)
     }
 
-    /// ceil(feature_length * 438 / 3500), clamped to [1, encoderSeqLen].
+    /// ceil(feature_length * 438 / 3500), clamped to [1, encoderSeqLen]: the
+    /// 03-2026 estimate. 2.0 uses the exact subsampling arithmetic in
+    /// `CohereAsrConfig.Model.encoderValidFrames`.
     public static func encoderValidFrames(
         featureLength: Int, encoderSeqLen: Int,
         melFrames: Int = 3_500, encoderFrames: Int = 438
@@ -1031,27 +1104,29 @@ public actor CoherePipeline {
     private func decodeCacheExternal(
         encoderHidden: MLMultiArray,
         encoderValidFrames: Int,
-        language: CohereAsrConfig.Language,
+        prompt: [Int],
         maxNewTokens: Int,
         repetitionPenalty: Float,
         noRepeatNgram: Int,
         decoder: MLModel,
+        numLayers: Int,
+        kvHeads: Int,
         cacheLength: Int,
         cacheDType: MLMultiArrayDataType,
         useStaticSelfMask: Bool
     ) async throws -> DecodeOutput {
         let cacheShape: [NSNumber] = [
             1,
-            NSNumber(value: CohereAsrConfig.numDecoderHeads),
+            NSNumber(value: kvHeads),
             NSNumber(value: cacheLength),
             NSNumber(value: CohereAsrConfig.headDim),
         ]
 
         var kCaches: [MLMultiArray] = []
         var vCaches: [MLMultiArray] = []
-        kCaches.reserveCapacity(CohereAsrConfig.numDecoderLayers)
-        vCaches.reserveCapacity(CohereAsrConfig.numDecoderLayers)
-        for _ in 0..<CohereAsrConfig.numDecoderLayers {
+        kCaches.reserveCapacity(numLayers)
+        vCaches.reserveCapacity(numLayers)
+        for _ in 0..<numLayers {
             let k = try MLMultiArray(shape: cacheShape, dataType: cacheDType)
             let v = try MLMultiArray(shape: cacheShape, dataType: cacheDType)
             Self.zeroFill(k)
@@ -1066,7 +1141,6 @@ public actor CoherePipeline {
             encoderValid: encoderValidFrames,
             dtype: cacheDType)
 
-        let prompt = language.promptSequence
         var allTokens: [Int] = []
         var outputTokens: [Int] = []
         var currentToken = prompt[0]
@@ -1093,7 +1167,7 @@ public actor CoherePipeline {
                 "cross_attention_mask": MLFeatureValue(multiArray: crossMask),
                 "attention_mask": MLFeatureValue(multiArray: selfMask),
             ]
-            for i in 0..<CohereAsrConfig.numDecoderLayers {
+            for i in 0..<numLayers {
                 inputs["k_cache_\(i)"] = MLFeatureValue(multiArray: kCaches[i])
                 inputs["v_cache_\(i)"] = MLFeatureValue(multiArray: vCaches[i])
             }
@@ -1129,7 +1203,7 @@ public actor CoherePipeline {
                 outputTokens.append(nextToken)
             }
 
-            for i in 0..<CohereAsrConfig.numDecoderLayers {
+            for i in 0..<numLayers {
                 guard
                     let kOut = out.featureValue(for: "k_cache_\(i)_out")?.multiArrayValue,
                     let vOut = out.featureValue(for: "v_cache_\(i)_out")?.multiArrayValue

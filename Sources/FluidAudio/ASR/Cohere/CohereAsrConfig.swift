@@ -110,6 +110,105 @@ public enum CohereAsrConfig {
         public static let nodiarize: Int = 13
         /// Word boundary marker.
         public static let wordBoundary: Int = 13764
+        /// `<|unklang|>`: Cohere Transcribe 2.0 detects the language itself.
+        public static let unknownLanguage: Int = 21
+        /// `<|verbatim|>`: 2.0 transcript mode that keeps fillers and repetitions.
+        public static let verbatim: Int = 221
+        /// `<|clean|>`: 2.0 transcript mode that drops fillers and repetitions.
+        public static let clean: Int = 222
+    }
+
+    /// How Cohere Transcribe 2.0 writes the transcript. Ignored by 03-2026,
+    /// whose prompt has no mode slot.
+    public enum TranscriptMode: String, CaseIterable, Sendable {
+        /// As spoken: fillers, false starts and repetitions are kept.
+        case verbatim
+        /// Fillers and repetitions are dropped.
+        case clean
+
+        public var tokenId: Int {
+            switch self {
+            case .verbatim: return SpecialTokens.verbatim
+            case .clean: return SpecialTokens.clean
+            }
+        }
+    }
+
+    /// The checkpoint a set of Core ML models was exported from. The three
+    /// share the mel front-end, the 35 s window, the 16,384-token vocabulary
+    /// and the cache-external decoder contract; they differ in the decoder
+    /// prompt, in what the prompt can express and in the encoder's exact
+    /// frame count. The runtime reads layer and KV-head counts from the
+    /// loaded decoder, so this only drives the host-side logic.
+    public enum Model: String, CaseIterable, Sendable {
+        /// `CohereLabs/cohere-transcribe-03-2026`: 48-layer encoder, 8-layer
+        /// decoder, 10-token prompt, the language must be given.
+        case transcribeMarch2026 = "03-2026"
+        /// `CohereLabs/cohere-transcribe-2.0-nano` (450M): 24-layer RoPE
+        /// FastConformer encoder, 4-layer GQA decoder, 6-token prompt with a
+        /// transcript mode and either a language or language detection.
+        case transcribe2Nano = "2.0-nano"
+        /// `CohereLabs/cohere-transcribe-2.0`: the 2.0 architecture at the
+        /// 03-2026 size (48-layer encoder, 8-layer decoder), shipped in FP16
+        /// only (3.7 GB encoder): INT8 weights destroy its output.
+        case transcribe2 = "2.0"
+
+        /// Hugging Face repo (with the `q8` subfolder) the models download from.
+        public var repo: Repo {
+            switch self {
+            case .transcribeMarch2026: return .cohereTranscribeCoreml
+            case .transcribe2Nano: return .cohereTranscribe2NanoCoreml
+            case .transcribe2: return .cohereTranscribe2Coreml
+            }
+        }
+
+        /// Whether `language: nil` is allowed: 2.0 detects the language with
+        /// `<|unklang|>`; 03-2026 has no such token.
+        public var detectsLanguage: Bool { self != .transcribeMarch2026 }
+
+        /// Whether the prompt carries a `TranscriptMode` (2.0 only).
+        public var supportsTranscriptModes: Bool { self != .transcribeMarch2026 }
+
+        /// Decoder prompt for one window. 03-2026 ignores `mode` and needs a
+        /// language; 2.0 takes `<|verbatim|>`/`<|clean|>` and `<|unklang|>`
+        /// when `language` is nil (upstream `processor_config.json`
+        /// `prompt_template`: `▁ <|startofcontext|> <|startoftranscript|>
+        /// <|pnc|> <|{transcript_mode}|> <|{language}|>`).
+        public func promptSequence(language: Language?, mode: TranscriptMode = .verbatim) throws -> [Int] {
+            switch self {
+            case .transcribeMarch2026:
+                guard let language else {
+                    throw CohereAsrError.invalidInput(
+                        "Cohere Transcribe 03-2026 has no language detection; pass a language.")
+                }
+                return language.promptSequence
+            case .transcribe2Nano, .transcribe2:
+                return [
+                    SpecialTokens.wordBoundary,  // ▁
+                    SpecialTokens.startOfContext,  // <|startofcontext|>
+                    SpecialTokens.startToken,  // <|startoftranscript|>
+                    SpecialTokens.pnc,  // <|pnc|>
+                    mode.tokenId,  // <|verbatim|> / <|clean|>
+                    language?.tokenId ?? SpecialTokens.unknownLanguage,  // <|en|> / <|unklang|>
+                ]
+            }
+        }
+
+        /// Encoder frames that carry audio for `featureLength` valid mel
+        /// frames. 2.0 uses the upstream subsampling arithmetic (three
+        /// stride-2 convolutions: `floor((n - 1) / 2) + 1` each); 03-2026
+        /// keeps the proportional estimate its export was validated with.
+        public func encoderValidFrames(featureLength: Int, encoderSeqLen: Int) -> Int {
+            switch self {
+            case .transcribeMarch2026:
+                return CoherePipeline.encoderValidFrames(
+                    featureLength: featureLength, encoderSeqLen: encoderSeqLen)
+            case .transcribe2Nano, .transcribe2:
+                var n = featureLength
+                for _ in 0..<3 { n = (n - 1) / 2 + 1 }
+                return max(1, min(n, encoderSeqLen))
+            }
+        }
     }
 
     /// Supported languages.

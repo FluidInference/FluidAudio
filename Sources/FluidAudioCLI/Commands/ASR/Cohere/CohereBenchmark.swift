@@ -51,6 +51,7 @@ enum CohereBenchmark {
         var computeUnits = CohereComputeUnitsOption()
         var autoDownload = false
         var checkpointEvery = 100
+        var model: CohereAsrConfig.Model = .transcribeMarch2026
 
         var i = 0
         while i < arguments.count {
@@ -74,6 +75,19 @@ enum CohereBenchmark {
                 if i + 1 < arguments.count {
                     vocabDir = arguments[i + 1]
                     i += 1
+                }
+            case "--model":
+                if i + 1 < arguments.count,
+                    let m = CohereAsrConfig.Model(rawValue: arguments[i + 1].lowercased())
+                {
+                    model = m
+                    i += 1
+                } else {
+                    let given = i + 1 < arguments.count ? arguments[i + 1] : "<nil>"
+                    logger.error(
+                        "Unknown model '\(given)' (expected "
+                            + CohereAsrConfig.Model.allCases.map(\.rawValue).joined(separator: ", ") + ")")
+                    exit(1)
                 }
             case "--model-dir":
                 if i + 1 < arguments.count {
@@ -181,6 +195,7 @@ enum CohereBenchmark {
                 encoderDir: URL(fileURLWithPath: encDir),
                 decoderDir: URL(fileURLWithPath: decDir),
                 vocabDir: URL(fileURLWithPath: vocDir),
+                model: model,
                 computeUnits: computeUnits.shared,
                 encoderComputeUnits: computeUnits.encoder,
                 decoderComputeUnits: computeUnits.decoder
@@ -693,6 +708,7 @@ enum CohereBenchmark {
             Usage: fluidaudio cohere-benchmark [options]
 
             Model locations (choose one pattern):
+                --model <id>                    Checkpoint: 03-2026 (default), 2.0-nano, 2.0
                 --model-dir <path>              Single dir with encoder + decoder + vocab.json
                 --encoder-dir <path>            Encoder .mlmodelc dir (overrides --model-dir)
                 --decoder-dir <path>            Decoder .mlmodelc dir (overrides --model-dir)
