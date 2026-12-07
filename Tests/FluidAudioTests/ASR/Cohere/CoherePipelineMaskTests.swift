@@ -225,13 +225,15 @@ final class CoherePipelineMaskTests: XCTestCase {
         XCTAssertEqual(CoherePipeline.decoderLayerCount(inputNames: ["input_id"]), 0)
     }
 
-    func testTranscribe2ReposShareTheFileSet() {
-        XCTAssertEqual(
-            ModelNames.getRequiredModelNames(for: .cohereTranscribe2NanoCoreml, variant: nil),
-            ModelNames.CohereTranscribe.requiredModels)
-        XCTAssertEqual(
-            ModelNames.getRequiredModelNames(for: .cohereTranscribe2Coreml, variant: nil),
-            ModelNames.CohereTranscribe.requiredModels)
+    func testTranscribe2ReposShipOnlyTheV3DecoderWhateverTheVariant() {
+        for variant in [nil, "v1", "v2", "v3"] {
+            XCTAssertEqual(
+                ModelNames.getRequiredModelNames(for: .cohereTranscribe2NanoCoreml, variant: variant),
+                ModelNames.CohereTranscribe.requiredModels, "variant \(variant ?? "nil")")
+            XCTAssertEqual(
+                ModelNames.getRequiredModelNames(for: .cohereTranscribe2Coreml, variant: variant),
+                ModelNames.CohereTranscribe.requiredModels, "variant \(variant ?? "nil")")
+        }
     }
 
     func testRequiredModelsFollowDecoderVariant() {

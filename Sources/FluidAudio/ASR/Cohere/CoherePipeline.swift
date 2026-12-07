@@ -355,6 +355,9 @@ public actor CoherePipeline {
         /// KV heads per layer, from the `k_cache_0` shape `[1, heads, slots, dim]`
         /// (8 for 03-2026, 4 for the grouped-query 2.0 decoders).
         public let numKVHeads: Int
+        /// Head dimension, from the last axis of the `k_cache_0` shape (128 in
+        /// all three exports).
+        public let headDim: Int
     }
 
     private let melExtractor: CohereMelSpectrogram
@@ -475,9 +478,18 @@ public actor CoherePipeline {
             decoder.modelDescription.inputDescriptionsByName["k_cache_0"]?
             .multiArrayConstraint?.dataType ?? .float16
         let layout = try Self.probeDecoderLayout(decoder: decoder, path: decoderURL.path)
+        let expected = model.decoderLayout
+        guard layout.layers == expected.layers, layout.kvHeads == expected.kvHeads else {
+            let found = CohereAsrConfig.Model.matching(decoderLayers: layout.layers, kvHeads: layout.kvHeads)
+            let hint = found.map { "the Cohere Transcribe \($0.rawValue) export" } ?? "no known export"
+            throw CohereAsrError.modelNotFound(
+                "Decoder at \(decoderURL.path) has \(layout.layers) layers and \(layout.kvHeads) KV heads: "
+                    + "\(hint), not \(model.rawValue) (\(expected.layers) layers, \(expected.kvHeads) KV heads). "
+                    + "Pass `model:` for the checkpoint these files were exported from.")
+        }
         pipelineLogger.info(
             "Decoder \(decoderVariant) (\(model.rawValue)): \(layout.layers) layers, "
-                + "\(layout.kvHeads) KV heads, \(cacheLength)-slot KV cache")
+                + "\(layout.kvHeads) KV heads x \(layout.headDim), \(cacheLength)-slot KV cache")
 
         let vocab = try loadVocabulary(vocabDir: vocabDir)
         return LoadedModels(
@@ -491,16 +503,18 @@ public actor CoherePipeline {
             decoderComputeUnits: units.decoder,
             model: model,
             numDecoderLayers: layout.layers,
-            numKVHeads: layout.kvHeads)
+            numKVHeads: layout.kvHeads,
+            headDim: layout.headDim)
     }
 
-    /// Layer and KV-head counts of a cache-external decoder: one `k_cache_N`
-    /// / `v_cache_N` input pair per layer, heads on dimension 1 of `k_cache_0`.
-    /// Read from the model so the 8-layer 8-head 03-2026 decoder and the
-    /// 4-layer 4-KV-head 2.0 Nano decoder run through one loop.
+    /// Layer count, KV heads and head dimension of a cache-external decoder:
+    /// one `k_cache_N` / `v_cache_N` input pair per layer, heads on dimension
+    /// 1 and head dimension on dimension 3 of `k_cache_0`. Read from the model
+    /// so the 8-layer 8-head 03-2026 decoder and the 4-layer 4-KV-head 2.0
+    /// Nano decoder run through one loop.
     static func probeDecoderLayout(
         decoder: MLModel, path: String
-    ) throws -> (layers: Int, kvHeads: Int) {
+    ) throws -> (layers: Int, kvHeads: Int, headDim: Int) {
         let inputs = decoder.modelDescription.inputDescriptionsByName
         let layers = Self.decoderLayerCount(inputNames: Array(inputs.keys))
         guard layers > 0 else {
@@ -514,11 +528,12 @@ public actor CoherePipeline {
                 "Decoder at \(path) is not cache-external (missing rank-4 k_cache_0).")
         }
         let kvHeads = Self.maxExtent(of: kConstraint, dimension: 1)
-        guard kvHeads > 0 else {
+        let headDim = Self.maxExtent(of: kConstraint, dimension: 3)
+        guard kvHeads > 0, headDim > 0 else {
             throw CohereAsrError.decodingFailed(
-                "Decoder at \(path) declares no KV heads (k_cache_0 shape \(kConstraint.shape)).")
+                "Decoder at \(path) declares an empty KV head layout (k_cache_0 shape \(kConstraint.shape)).")
         }
-        return (layers, kvHeads)
+        return (layers, kvHeads, headDim)
     }
 
     /// Number of consecutive layers `0..<n` that have both a `k_cache_N` and
@@ -653,8 +668,9 @@ public actor CoherePipeline {
     /// given, otherwise everything the KV cache can hold. The decode loop
     /// runs at most `cacheLength` steps (one cache slot each); the last
     /// prompt step already yields the first output, so the prompt costs
-    /// `promptCount - 1` steps and the capacity is `cacheLength - promptCount + 1`
-    /// (99 with a 108-slot cache, 247 with 256). Either way the budget never
+    /// `promptCount - 1` steps and the capacity is `cacheLength - promptCount + 1`:
+    /// with the 10-token 03-2026 prompt 99 on a 108-slot cache and 247 on 256,
+    /// with the 6-token 2.0 prompt 103 and 251. Either way the budget never
     /// exceeds the cache.
     static func resolveMaxNewTokens(
         requested: Int?, cacheLength: Int, promptCount: Int
@@ -673,21 +689,26 @@ public actor CoherePipeline {
 
     /// Transcribe up to 35 s of 16 kHz mono audio in one window.
     ///
-    /// `language: nil` lets Cohere Transcribe 2.0 detect the language
-    /// (`<|unklang|>`); 03-2026 has no such token and throws.
+    /// Omitting `language` means English on every model. Pass `nil` to let
+    /// Cohere Transcribe 2.0 detect the language (`<|unklang|>`, the upstream
+    /// default); 03-2026 does not support detection and throws on `nil`.
     /// `transcriptMode` picks verbatim or clean output on 2.0 and is ignored
-    /// by 03-2026.
+    /// by 03-2026. `repetitionPenalty` / `noRepeatNgram` default to the
+    /// model's values (`CohereAsrConfig.Model.defaultRepetitionPenalty`,
+    /// `defaultNoRepeatNgram`): the 03-2026 anti-loop filters, none for 2.0.
     public func transcribe(
         audio: [Float],
         models: LoadedModels,
         language: CohereAsrConfig.Language? = .english,
         transcriptMode: CohereAsrConfig.TranscriptMode = .verbatim,
         maxNewTokens: Int? = nil,
-        repetitionPenalty: Float = 1.1,
-        noRepeatNgram: Int = 3
+        repetitionPenalty: Float? = nil,
+        noRepeatNgram: Int? = nil
     ) async throws -> TranscriptionResult {
         let total0 = CFAbsoluteTimeGetCurrent()
         let prompt = try models.model.promptSequence(language: language, mode: transcriptMode)
+        let penalty = repetitionPenalty ?? models.model.defaultRepetitionPenalty
+        let ngram = noRepeatNgram ?? models.model.defaultNoRepeatNgram
 
         // 1) Mel spectrogram + pad to 3500
         let melOut = melExtractor.compute(audio: audio)
@@ -715,11 +736,12 @@ public actor CoherePipeline {
             encoderValidFrames: encoderValid,
             prompt: prompt,
             maxNewTokens: budget,
-            repetitionPenalty: repetitionPenalty,
-            noRepeatNgram: noRepeatNgram,
+            repetitionPenalty: penalty,
+            noRepeatNgram: ngram,
             decoder: models.decoder,
             numLayers: models.numDecoderLayers,
             kvHeads: models.numKVHeads,
+            headDim: models.headDim,
             cacheLength: models.cacheLength,
             cacheDType: models.cacheDataType,
             useStaticSelfMask: models.decoderVariant.usesStaticSelfMask)
@@ -768,8 +790,8 @@ public actor CoherePipeline {
         language: CohereAsrConfig.Language? = .english,
         transcriptMode: CohereAsrConfig.TranscriptMode = .verbatim,
         maxNewTokens: Int? = nil,
-        repetitionPenalty: Float = 1.1,
-        noRepeatNgram: Int = 3
+        repetitionPenalty: Float? = nil,
+        noRepeatNgram: Int? = nil
     ) async throws -> TranscriptionResult {
         let total0 = CFAbsoluteTimeGetCurrent()
 
@@ -790,7 +812,14 @@ public actor CoherePipeline {
         }
 
         // Language detection (`nil`) cannot tell a spaceless script apart, so
-        // detected Japanese/Chinese takes the sliding window.
+        // detected Japanese/Chinese takes the sliding window, which loses
+        // sentences on long read speech (#1140). Name the language to get the
+        // pause-aligned chunks.
+        if language == nil {
+            pipelineLogger.info(
+                "Long audio with language detection uses the 35 s sliding window; "
+                    + "pass .japanese or .chinese explicitly for pause-aligned chunks (#1140).")
+        }
         if let language, language.writesWithoutSpaces {
             return try await transcribePauseChunks(
                 audio: audio,
@@ -871,8 +900,8 @@ public actor CoherePipeline {
         language: CohereAsrConfig.Language,
         transcriptMode: CohereAsrConfig.TranscriptMode,
         maxNewTokens: Int?,
-        repetitionPenalty: Float,
-        noRepeatNgram: Int,
+        repetitionPenalty: Float?,
+        noRepeatNgram: Int?,
         startTime: CFAbsoluteTime
     ) async throws -> TranscriptionResult {
         let sr = CohereAsrConfig.sampleRate
@@ -1111,6 +1140,7 @@ public actor CoherePipeline {
         decoder: MLModel,
         numLayers: Int,
         kvHeads: Int,
+        headDim: Int,
         cacheLength: Int,
         cacheDType: MLMultiArrayDataType,
         useStaticSelfMask: Bool
@@ -1119,7 +1149,7 @@ public actor CoherePipeline {
             1,
             NSNumber(value: kvHeads),
             NSNumber(value: cacheLength),
-            NSNumber(value: CohereAsrConfig.headDim),
+            NSNumber(value: headDim),
         ]
 
         var kCaches: [MLMultiArray] = []

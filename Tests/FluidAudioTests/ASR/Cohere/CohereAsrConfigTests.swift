@@ -184,6 +184,28 @@ final class CohereAsrConfigTests: XCTestCase {
         XCTAssertEqual(CohereAsrConfig.SpecialTokens.unknownLanguage, 21)
     }
 
+    func testDecoderLayoutIdentifiesEachCheckpoint() {
+        XCTAssertEqual(CohereAsrConfig.Model.matching(decoderLayers: 8, kvHeads: 8), .transcribeMarch2026)
+        XCTAssertEqual(CohereAsrConfig.Model.matching(decoderLayers: 4, kvHeads: 4), .transcribe2Nano)
+        XCTAssertEqual(CohereAsrConfig.Model.matching(decoderLayers: 8, kvHeads: 4), .transcribe2)
+        XCTAssertNil(CohereAsrConfig.Model.matching(decoderLayers: 4, kvHeads: 8))
+        for model in CohereAsrConfig.Model.allCases {
+            let layout = model.decoderLayout
+            XCTAssertEqual(CohereAsrConfig.Model.matching(decoderLayers: layout.layers, kvHeads: layout.kvHeads), model)
+        }
+    }
+
+    func testAntiLoopFiltersDefaultOnlyForTheLegacyModel() {
+        // The 03-2026 port's penalties stay; 2.0 decodes plain greedy like upstream,
+        // so its verbatim mode can keep repeated words.
+        XCTAssertEqual(CohereAsrConfig.Model.transcribeMarch2026.defaultRepetitionPenalty, 1.1)
+        XCTAssertEqual(CohereAsrConfig.Model.transcribeMarch2026.defaultNoRepeatNgram, 3)
+        for model in [CohereAsrConfig.Model.transcribe2Nano, .transcribe2] {
+            XCTAssertEqual(model.defaultRepetitionPenalty, 1.0)
+            XCTAssertEqual(model.defaultNoRepeatNgram, 0)
+        }
+    }
+
     func testTranscribe2EncoderFramesFollowTheSubsampler() {
         // transformers `_get_subsampling_output_length`: three times floor((n - 1) / 2) + 1.
         let model = CohereAsrConfig.Model.transcribe2Nano

@@ -2206,7 +2206,11 @@ public enum ModelNames {
             return ModelNames.LSEEND.requiredModels
         case .multilingualG2p:
             return ModelNames.MultilingualG2P.requiredModels
-        case .cohereTranscribeCoreml, .cohereTranscribe2NanoCoreml, .cohereTranscribe2Coreml:
+        case .cohereTranscribe2NanoCoreml, .cohereTranscribe2Coreml:
+            // The 2.0 repos publish the static v3 decoder only; there is no
+            // v1/v2 variant to select.
+            return ModelNames.CohereTranscribe.requiredModels
+        case .cohereTranscribeCoreml:
             switch variant {
             case "v2": return ModelNames.CohereTranscribe.requiredModelsV2
             case "v1": return ModelNames.CohereTranscribe.requiredModelsLegacy

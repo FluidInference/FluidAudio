@@ -126,6 +126,7 @@ public enum CohereAsrConfig {
         /// Fillers and repetitions are dropped.
         case clean
 
+        /// The `<|verbatim|>` / `<|clean|>` token the 2.0 prompt carries.
         public var tokenId: Int {
             switch self {
             case .verbatim: return SpecialTokens.verbatim
@@ -153,7 +154,9 @@ public enum CohereAsrConfig {
         /// only (3.7 GB encoder): INT8 weights destroy its output.
         case transcribe2 = "2.0"
 
-        /// Hugging Face repo (with the `q8` subfolder) the models download from.
+        /// Hugging Face repo, with its subfolder, the models download from:
+        /// `q8` (INT8 encoder + FP16 decoder) for 03-2026 and 2.0 Nano, `f16`
+        /// for 2.0, whose weights do not survive INT8.
         public var repo: Repo {
             switch self {
             case .transcribeMarch2026: return .cohereTranscribeCoreml
@@ -162,12 +165,47 @@ public enum CohereAsrConfig {
             }
         }
 
-        /// Whether `language: nil` is allowed: 2.0 detects the language with
-        /// `<|unklang|>`; 03-2026 has no such token.
+        /// Whether `language: nil` is allowed. 2.0 detects the language from
+        /// a `<|unklang|>` prompt slot (upstream `prompt_slots.language.auto`).
+        /// The 03-2026 vocabulary has the token too (id 21), but its released
+        /// pipeline always sets a language and documents no detection, so the
+        /// port requires one rather than feed an untrained prompt.
         public var detectsLanguage: Bool { self != .transcribeMarch2026 }
 
         /// Whether the prompt carries a `TranscriptMode` (2.0 only).
         public var supportsTranscriptModes: Bool { self != .transcribeMarch2026 }
+
+        /// Decoder layout the checkpoint's export declares through its
+        /// `k_cache_N` inputs: layers and KV heads. All three repos ship the
+        /// same file names, so `CoherePipeline.loadModels` checks the loaded
+        /// decoder against this and refuses a mismatch instead of decoding
+        /// with the wrong prompt.
+        public var decoderLayout: (layers: Int, kvHeads: Int) {
+            switch self {
+            case .transcribeMarch2026: return (8, 8)
+            case .transcribe2Nano: return (4, 4)
+            case .transcribe2: return (8, 4)
+            }
+        }
+
+        /// The checkpoint whose export has this decoder layout, if any.
+        public static func matching(decoderLayers: Int, kvHeads: Int) -> Model? {
+            allCases.first { $0.decoderLayout == (decoderLayers, kvHeads) }
+        }
+
+        /// Repetition penalty `CoherePipeline.transcribe` applies when the
+        /// caller passes none. The 03-2026 port added a 1.1 CTRL-style penalty
+        /// and a 3-gram blocker against decode loops; the 2.0 models decode
+        /// plain greedy upstream (`generation_config.json`) and their verbatim
+        /// mode has to be able to keep repeated words, so they default to none.
+        public var defaultRepetitionPenalty: Float {
+            self == .transcribeMarch2026 ? 1.1 : 1.0
+        }
+
+        /// No-repeat n-gram size applied when the caller passes none; 0 is off.
+        public var defaultNoRepeatNgram: Int {
+            self == .transcribeMarch2026 ? 3 : 0
+        }
 
         /// Decoder prompt for one window. 03-2026 ignores `mode` and needs a
         /// language; 2.0 takes `<|verbatim|>`/`<|clean|>` and `<|unklang|>`
@@ -179,7 +217,7 @@ public enum CohereAsrConfig {
             case .transcribeMarch2026:
                 guard let language else {
                     throw CohereAsrError.invalidInput(
-                        "Cohere Transcribe 03-2026 has no language detection; pass a language.")
+                        "Cohere Transcribe 03-2026 does not support language detection; pass a language.")
                 }
                 return language.promptSequence
             case .transcribe2Nano, .transcribe2:

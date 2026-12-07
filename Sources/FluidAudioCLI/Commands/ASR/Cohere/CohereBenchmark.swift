@@ -46,12 +46,14 @@ enum CohereBenchmark {
         var fleursDir: String?
         var outputFile = "cohere_benchmark_results.json"
         var maxTokens: Int?
-        var repetitionPenalty: Float = 1.1
-        var noRepeatNgram = 3
+        var repetitionPenalty: Float?
+        var noRepeatNgram: Int?
         var computeUnits = CohereComputeUnitsOption()
         var autoDownload = false
         var checkpointEvery = 100
         var model: CohereAsrConfig.Model = .transcribeMarch2026
+        var transcriptMode: CohereAsrConfig.TranscriptMode = .verbatim
+        var autoLanguage = false
 
         var i = 0
         while i < arguments.count {
@@ -89,6 +91,18 @@ enum CohereBenchmark {
                             + CohereAsrConfig.Model.allCases.map(\.rawValue).joined(separator: ", ") + ")")
                     exit(1)
                 }
+            case "--transcript-mode":
+                if i + 1 < arguments.count,
+                    let mode = CohereAsrConfig.TranscriptMode(rawValue: arguments[i + 1].lowercased())
+                {
+                    transcriptMode = mode
+                    i += 1
+                } else {
+                    logger.error("Unknown transcript mode (expected verbatim or clean)")
+                    exit(1)
+                }
+            case "--auto-language":
+                autoLanguage = true
             case "--model-dir":
                 if i + 1 < arguments.count {
                     modelDir = arguments[i + 1]
@@ -170,8 +184,27 @@ enum CohereBenchmark {
             logger.error("Cohere benchmark requires macOS 14 or later")
             exit(1)
         }
+        if autoLanguage, !model.detectsLanguage {
+            logger.error(
+                "--auto-language needs a 2.0 model; Cohere Transcribe \(model.rawValue) does not detect the language.")
+            exit(1)
+        }
+        if transcriptMode != .verbatim, !model.supportsTranscriptModes {
+            logger.warning("--transcript-mode is ignored by Cohere Transcribe \(model.rawValue).")
+        }
+        let run = BenchmarkRun(
+            model: model.rawValue,
+            transcriptMode: model.supportsTranscriptModes ? transcriptMode.rawValue : "n/a",
+            languagePolicy: autoLanguage ? "detected" : "named",
+            repetitionPenalty: repetitionPenalty ?? model.defaultRepetitionPenalty,
+            noRepeatNgram: noRepeatNgram ?? model.defaultNoRepeatNgram)
 
         logger.info("Cohere Transcribe Benchmark")
+        logger.info("  Model:            Cohere Transcribe \(model.rawValue)")
+        logger.info("  Transcript mode:  \(run.transcriptMode)")
+        logger.info("  Language:         \(run.languagePolicy)")
+        logger.info(
+            "  Penalties:        repetition \(run.repetitionPenalty), no-repeat n-gram \(run.noRepeatNgram)")
         logger.info("  Dataset:          \(dataset)")
         if dataset == "librispeech" {
             logger.info("  Subset:           \(subset)")
@@ -217,6 +250,9 @@ enum CohereBenchmark {
                 (allResults, perLanguageSummaries) = try await runLibriSpeech(
                     models: models,
                     pipeline: pipeline,
+                    run: run,
+                    transcriptMode: transcriptMode,
+                    autoLanguage: autoLanguage,
                     subset: subset,
                     maxFiles: maxFiles,
                     autoDownload: autoDownload,
@@ -230,6 +266,9 @@ enum CohereBenchmark {
                 (allResults, perLanguageSummaries) = try await runFleurs(
                     models: models,
                     pipeline: pipeline,
+                    run: run,
+                    transcriptMode: transcriptMode,
+                    autoLanguage: autoLanguage,
                     languages: languages,
                     maxFiles: maxFiles,
                     fleursDir: fleursDir,
@@ -246,6 +285,7 @@ enum CohereBenchmark {
             }
 
             try saveResults(
+                run: run,
                 allResults: allResults,
                 perLanguage: perLanguageSummaries,
                 to: outputFile
@@ -262,13 +302,16 @@ enum CohereBenchmark {
     private static func runFleurs(
         models: CoherePipeline.LoadedModels,
         pipeline: CoherePipeline,
+        run: BenchmarkRun,
+        transcriptMode: CohereAsrConfig.TranscriptMode,
+        autoLanguage: Bool,
         languages: [String],
         maxFiles: Int?,
         fleursDir: String?,
         autoDownload: Bool,
         maxTokens: Int?,
-        repetitionPenalty: Float,
-        noRepeatNgram: Int,
+        repetitionPenalty: Float?,
+        noRepeatNgram: Int?,
         outputFile: String,
         checkpointEvery: Int
     ) async throws -> ([CohereBenchmarkResult], [LanguageSummary]) {
@@ -321,7 +364,8 @@ enum CohereBenchmark {
             let priorSummaries = perLanguageSummaries
             let langResults = await transcribeFiles(
                 files: files,
-                language: cohereLang,
+                language: autoLanguage ? nil : cohereLang,
+                transcriptMode: transcriptMode,
                 languageLabel: langCode,
                 models: models,
                 pipeline: pipeline,
@@ -335,6 +379,7 @@ enum CohereBenchmark {
                     let combinedSummaries = priorSummaries + [partialSummary]
                     do {
                         try saveResults(
+                            run: run,
                             allResults: combinedResults,
                             perLanguage: combinedSummaries,
                             to: outputFile
@@ -369,12 +414,15 @@ enum CohereBenchmark {
     private static func runLibriSpeech(
         models: CoherePipeline.LoadedModels,
         pipeline: CoherePipeline,
+        run: BenchmarkRun,
+        transcriptMode: CohereAsrConfig.TranscriptMode,
+        autoLanguage: Bool,
         subset: String,
         maxFiles: Int?,
         autoDownload: Bool,
         maxTokens: Int?,
-        repetitionPenalty: Float,
-        noRepeatNgram: Int,
+        repetitionPenalty: Float?,
+        noRepeatNgram: Int?,
         outputFile: String,
         checkpointEvery: Int
     ) async throws -> ([CohereBenchmarkResult], [LanguageSummary]) {
@@ -406,7 +454,8 @@ enum CohereBenchmark {
         let label = "en (\(subset))"
         let langResults = await transcribeFiles(
             files: files,
-            language: .english,
+            language: autoLanguage ? nil : .english,
+            transcriptMode: transcriptMode,
             languageLabel: label,
             models: models,
             pipeline: pipeline,
@@ -418,6 +467,7 @@ enum CohereBenchmark {
                 let partialSummary = summarize(language: label, results: partial)
                 do {
                     try saveResults(
+                        run: run,
                         allResults: partial,
                         perLanguage: [partialSummary],
                         to: outputFile
@@ -449,13 +499,14 @@ enum CohereBenchmark {
     /// partial run to disk so a crash mid-benchmark loses at most that many.
     private static func transcribeFiles(
         files: [BenchmarkAudioFile],
-        language: CohereAsrConfig.Language,
+        language: CohereAsrConfig.Language?,
+        transcriptMode: CohereAsrConfig.TranscriptMode,
         languageLabel: String,
         models: CoherePipeline.LoadedModels,
         pipeline: CoherePipeline,
         maxTokens: Int?,
-        repetitionPenalty: Float,
-        noRepeatNgram: Int,
+        repetitionPenalty: Float?,
+        noRepeatNgram: Int?,
         checkpointEvery: Int = Int.max,
         onCheckpoint: (([CohereBenchmarkResult]) -> Void)? = nil
     ) async -> [CohereBenchmarkResult] {
@@ -469,6 +520,7 @@ enum CohereBenchmark {
                     audio: samples,
                     models: models,
                     language: language,
+                    transcriptMode: transcriptMode,
                     maxNewTokens: maxTokens,
                     repetitionPenalty: repetitionPenalty,
                     noRepeatNgram: noRepeatNgram
@@ -635,15 +687,17 @@ enum CohereBenchmark {
     }
 
     private static func saveResults(
+        run: BenchmarkRun,
         allResults: [CohereBenchmarkResult],
         perLanguage: [LanguageSummary],
         to outputFile: String
     ) throws {
         struct Report: Codable {
+            let run: BenchmarkRun
             let perLanguage: [LanguageSummary]
             let results: [CohereBenchmarkResult]
         }
-        let report = Report(perLanguage: perLanguage, results: allResults)
+        let report = Report(run: run, perLanguage: perLanguage, results: allResults)
         let encoder = JSONEncoder()
         encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
         let data = try encoder.encode(report)
@@ -725,9 +779,15 @@ enum CohereBenchmark {
 
             Decode:
                 --max-tokens <n>                Max decoded tokens per 35 s window
-                                                (default: all the cache holds — 99 v2, 247 v3)
-                --repetition-penalty <f>        CTRL-style penalty, 1.0 disables (default: 1.1)
-                --no-repeat-ngram <n>           Forbid repeating n-grams, 0 disables (default: 3)
+                                                (default: all the cache holds: 247 for 03-2026,
+                                                 251 for 2.0 on the 256-slot v3 decoder)
+                --repetition-penalty <f>        CTRL-style penalty, 1.0 disables
+                                                (default: 1.1 for 03-2026, off for 2.0)
+                --no-repeat-ngram <n>           Forbid repeating n-grams, 0 disables
+                                                (default: 3 for 03-2026, off for 2.0)
+                --transcript-mode <mode>        2.0 only: verbatim (default) or clean
+                --auto-language                 2.0 only: let the model detect the language
+                                                instead of passing the dataset's code
 
             \(CohereComputeUnitsOption.usage)
 
@@ -770,6 +830,17 @@ enum CohereBenchmark {
 }
 
 // MARK: - Supporting Types
+
+/// What a benchmark run decoded with, written at the top of the results JSON
+/// so 03-2026, 2.0 Nano and 2.0 runs (and verbatim vs clean, named vs detected
+/// language) stay distinguishable.
+struct BenchmarkRun: Codable {
+    let model: String
+    let transcriptMode: String
+    let languagePolicy: String
+    let repetitionPenalty: Float
+    let noRepeatNgram: Int
+}
 
 struct CohereBenchmarkResult: Codable {
     let language: String
