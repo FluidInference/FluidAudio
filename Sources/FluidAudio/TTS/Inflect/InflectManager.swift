@@ -131,7 +131,12 @@ public actor InflectManager {
         noiseSeed: UInt64 = 0
     ) async throws -> [Float] {
         guard let synthesizer else { throw InflectError.notInitialized }
-        let chunks = PhonemeChunker.chunk(ipa, maxLength: InflectConstants.maxPhonemeChunkChars)
+        // Budget in Unicode scalars, the unit `InflectSymbols` tokenizes:
+        // combining marks (syllabic `n̩`, nasal `ɑ̃`) are their own symbols, so
+        // a 240-Character chunk could exceed the 512-token encoder (#1227).
+        let limit = InflectConstants.phonemeLimit(
+            encoderTokens: InflectConstants.encoderTokens, preferred: InflectConstants.maxPhonemeChunkChars)
+        let chunks = PhonemeChunker.chunkByUnicodeScalars(ipa, maxScalars: limit)
         guard !chunks.isEmpty else {
             throw InflectError.inputProcessingFailed("no speakable phonemes in input")
         }

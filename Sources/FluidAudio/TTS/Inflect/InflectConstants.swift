@@ -31,10 +31,19 @@ public enum InflectConstants {
     /// Largest bucket — a chunk whose predicted duration exceeds this throws.
     public static var maxFrames: Int { frameBuckets.last! }
 
-    /// Max phoneme characters per synthesis chunk. Interspersed with blanks
-    /// this stays under the 512-token encoder axis (`2·255 + 1 = 511`); the
-    /// text path splits longer input at punctuation/whitespace.
+    /// Max phoneme symbols per synthesis chunk, counted in Unicode scalars
+    /// (each recognized scalar is one model symbol, so a syllabic `n̩` is two).
+    /// Interspersed with blanks a chunk comes to `2·n + 1` tokens, which must
+    /// stay within the 512-token encoder axis; see ``phonemeLimit(encoderTokens:preferred:)``.
+    /// The name predates the scalar count (#1227).
     public static let maxPhonemeChunkChars = 240
+
+    /// Symbols per chunk that keep `2·n + 1` interspersed tokens within
+    /// `encoderTokens`, capped at `preferred`; 0 when nothing fits.
+    public static func phonemeLimit(encoderTokens: Int, preferred: Int) -> Int {
+        guard encoderTokens >= 3, preferred > 0 else { return 0 }
+        return min(preferred, (encoderTokens - 1) / 2)
+    }
 
     /// Prior sampling temperature (`noise_scale`, VITS `z_p` stddev multiplier).
     public static let defaultNoiseScale: Float = 0.667
