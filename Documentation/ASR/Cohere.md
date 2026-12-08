@@ -125,7 +125,10 @@ third of the words on a 25 min call ([#1013](https://github.com/FluidInference/F
 `TranscriptionResult.cappedWindows` reports how many windows ran out of
 budget without emitting EOS; the CLI prints it as a warning. If you pass
 `maxNewTokens` explicitly it is clamped to the cache, so the v3 decoder is
-needed to get past 99 tokens per window.
+needed to get past 99 tokens per window. Dense continuous speech can still
+fill 256 slots in a 35 s window (reported at about 315 words per minute,
+#1237); `chunking: .pauseAligned(maxSeconds: 20)` keeps such windows
+short enough to finish.
 
 ### Upstream model spec (`cohere-pytorch/config.json`)
 

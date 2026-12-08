@@ -1267,7 +1267,7 @@ public actor CoherePipeline {
             "input_features": MLFeatureValue(multiArray: mel),
             "feature_length": MLFeatureValue(multiArray: featLen),
         ])
-        let out = try await encoder.prediction(from: provider)
+        let out = try autoreleasepool { try encoder.prediction(from: provider) }
         guard let hidden = out.featureValue(for: "hidden_states")?.multiArrayValue else {
             throw CohereAsrError.encodingFailed("Encoder output missing 'hidden_states'")
         }
@@ -1382,6 +1382,9 @@ public actor CoherePipeline {
         var logitBuf: [Float] = []
 
         for step in 0..<effectiveMax {
+            // A cancelled transcription stops between steps instead of
+            // finishing the window (#1237).
+            try Task.checkCancellation()
             if step < prompt.count { currentToken = prompt[step] }
 
             inputIdPtr[0] = Int32(currentToken)
@@ -1411,7 +1414,10 @@ public actor CoherePipeline {
             }
 
             let provider = try MLDictionaryFeatureProvider(dictionary: inputs)
-            let out = try await decoder.prediction(from: provider)
+            // Each step autoreleases IOSurface-backed outputs (the logits and
+            // 2·L cache tensors); without draining them per step a long run
+            // exhausts IOSurface allocation after a few thousand steps (#1237).
+            let out = try autoreleasepool { try decoder.prediction(from: provider) }
 
             let nextToken: Int
             if step < prompt.count - 1 {
