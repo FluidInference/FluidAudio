@@ -216,7 +216,35 @@ print(result.cappedWindows)   // > 0 means a window ran out of decode budget
 `transcribeLong` slides the 35 s window with a 5 s overlap over longer audio
 and stitches the windows at the longest common token run inside the overlap.
 The seam is cut after the matched run on both sides, so neither window's copy
-of the overlap audio is emitted twice.
+of the overlap audio is emitted twice. Audio that fits one window is decoded
+as one window, byte-identical to `transcribe`, whatever the options below.
+
+Three opt-in options cover long recordings (all defaults keep the behaviour
+above):
+
+- `chunking:` — `.automatic` (default: pause chunks for a named Japanese or
+  Chinese, sliding windows otherwise), `.sliding`, or
+  `.pauseAligned(maxSeconds:searchSeconds:)`: non-overlapping chunks of at most
+  `maxSeconds` (5–35) that end at the quietest 100 ms of the last
+  `searchSeconds`; the defaults are the 20 s / 10 s the Japanese path was
+  measured with (#1140). Useful on long multi-speaker English where the
+  sliding merge gets seams wrong. Chunk texts of a spaceless script (named, or
+  detected when every chunk reads as Han or kana) are joined directly;
+  otherwise the stitched tokens are detokenized.
+- `skipSilentWindows:` — windows whose peak stays below -60 dBFS
+  (`CoherePipeline.isEffectivelySilent`) never reach the encoder, for muted
+  mics and idle system tracks; the neighbours of a skipped window are
+  concatenated rather than merged, since they share no audio.
+- `maxConcurrency:` — windows decoded at once through the shared encoder and
+  decoder, each with its own mel pass; results keep their order. With values
+  above 1 the `encoderSeconds` / `decoderSeconds` sums cover overlapping time
+  and can exceed `totalSeconds`. The bound is per call.
+
+```bash
+swift run -c release fluidaudiocli cohere-transcribe meeting.wav \
+    --model 2.0-nano --model-dir /path/to/nano/q8 --language en \
+    --chunking pause:24 --skip-silent --concurrency 3
+```
 
 Japanese and Chinese take a different path. There the sliding window lost a
 quarter of long read speech (#1140): a window that starts a few seconds into an

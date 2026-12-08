@@ -29,6 +29,9 @@ enum CohereTranscribeCommand {
         var computeUnits = CohereComputeUnitsOption()
         var decoderVariant: CoherePipeline.DecoderVariant = .v3
         var repeatCount = 1
+        var chunking: CoherePipeline.ChunkingMode = .automatic
+        var skipSilentWindows = false
+        var maxConcurrency = 1
 
         var i = 1
         while i < arguments.count {
@@ -117,6 +120,23 @@ enum CohereTranscribeCommand {
                     repeatCount = max(1, v)
                     i += 1
                 }
+            case "--chunking":
+                if i + 1 < arguments.count, let mode = parseChunking(arguments[i + 1]) {
+                    chunking = mode
+                    i += 1
+                } else {
+                    logger.error(
+                        "Unknown chunking '\(arguments[safe: i + 1] ?? "<nil>")' "
+                            + "(expected automatic, sliding, pause or pause:<maxSeconds>[:<searchSeconds>])")
+                    exit(1)
+                }
+            case "--skip-silent":
+                skipSilentWindows = true
+            case "--concurrency":
+                if i + 1 < arguments.count, let v = Int(arguments[i + 1]) {
+                    maxConcurrency = max(1, v)
+                    i += 1
+                }
             case "--decoder-variant":
                 if i + 1 < arguments.count {
                     switch arguments[i + 1].lowercased() {
@@ -174,8 +194,32 @@ enum CohereTranscribeCommand {
             noRepeatNgram: noRepeatNgram,
             computeUnits: computeUnits,
             decoderVariant: decoderVariant,
-            repeatCount: repeatCount
+            repeatCount: repeatCount,
+            chunking: chunking,
+            skipSilentWindows: skipSilentWindows,
+            maxConcurrency: maxConcurrency
         )
+    }
+
+    /// `automatic`, `sliding`, `pause`, `pause:<maxSeconds>` or `pause:<maxSeconds>:<searchSeconds>`.
+    static func parseChunking(_ text: String) -> CoherePipeline.ChunkingMode? {
+        let parts = text.lowercased().split(separator: ":").map(String.init)
+        switch parts.first {
+        case "automatic", "auto": return parts.count == 1 ? .automatic : nil
+        case "sliding": return parts.count == 1 ? .sliding : nil
+        case "pause":
+            switch parts.count {
+            case 1: return .pauseAligned()
+            case 2:
+                guard let maxSeconds = Float(parts[1]) else { return nil }
+                return .pauseAligned(maxSeconds: maxSeconds)
+            case 3:
+                guard let maxSeconds = Float(parts[1]), let searchSeconds = Float(parts[2]) else { return nil }
+                return .pauseAligned(maxSeconds: maxSeconds, searchSeconds: searchSeconds)
+            default: return nil
+            }
+        default: return nil
+        }
     }
 
     private static func transcribe(
@@ -191,7 +235,10 @@ enum CohereTranscribeCommand {
         noRepeatNgram: Int?,
         computeUnits: CohereComputeUnitsOption,
         decoderVariant: CoherePipeline.DecoderVariant,
-        repeatCount: Int
+        repeatCount: Int,
+        chunking: CoherePipeline.ChunkingMode,
+        skipSilentWindows: Bool,
+        maxConcurrency: Int
     ) async {
         guard #available(macOS 14, iOS 17, *) else {
             logger.error("Cohere mixed pipeline requires macOS 14 or later")
@@ -223,6 +270,9 @@ enum CohereTranscribeCommand {
                     + (repetitionPenalty == nil && noRepeatNgram == nil ? " (model defaults)" : ""))
 
             logger.info("Decoder:      \(decoderVariant)")
+            logger.info(
+                "Long-form:    chunking \(chunking), skip silent \(skipSilentWindows), "
+                    + "concurrency \(maxConcurrency)")
 
             let loadStart = CFAbsoluteTimeGetCurrent()
             let models = try await CoherePipeline.loadModels(
@@ -254,7 +304,10 @@ enum CohereTranscribeCommand {
                     transcriptMode: transcriptMode,
                     maxNewTokens: maxTokens,
                     repetitionPenalty: repetitionPenalty,
-                    noRepeatNgram: noRepeatNgram)
+                    noRepeatNgram: noRepeatNgram,
+                    chunking: chunking,
+                    skipSilentWindows: skipSilentWindows,
+                    maxConcurrency: maxConcurrency)
                 if repeatCount > 1 {
                     logger.info(
                         "Run \(run)/\(repeatCount): encoder \(String(format: "%.3f", r.encoderSeconds))s, "
@@ -337,6 +390,13 @@ enum CohereTranscribeCommand {
                 --decoder-variant <v1|v2|v3>    Decoder to load (default: v3)
                 --repeat <n>                    Transcribe the file n times in one process and
                                                 log per-run timings + footprint (default: 1)
+
+            Long-form (audio over 35 s):
+                --chunking <mode>               automatic (default: pause chunks for a named ja/zh,
+                                                 35 s / 5 s sliding windows otherwise), sliding,
+                                                 pause, pause:<maxSeconds>[:<searchSeconds>]
+                --skip-silent                   Skip windows whose peak stays below -60 dBFS
+                --concurrency <n>               Windows decoded at once (default: 1)
 
             \(CohereComputeUnitsOption.usage)
 
