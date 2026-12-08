@@ -232,7 +232,7 @@ final class CoherePipelineMaskTests: XCTestCase {
         XCTAssertEqual(
             timestamps,
             [
-                "cohere_encoder_v2.mlmodelc", "cohere_decoder_cache_external_v3.mlmodelc", "vocab.json",
+                "cohere_encoder_v3.mlmodelc", "cohere_decoder_cache_external_v4.mlmodelc", "vocab.json",
                 "cohere_alignment_head.mlmodelc", "alignment_tokenizer.json",
             ])
         for variant in [nil, "v1", "v2", "v3"] {
@@ -251,6 +251,16 @@ final class CoherePipelineMaskTests: XCTestCase {
         XCTAssertEqual(
             ModelNames.getRequiredModelNames(for: .cohereTranscribeCoreml, variant: nil),
             ModelNames.CohereTranscribe.requiredModels)
+    }
+
+    func testDecoderVariantDefaultsPerCheckpointAndV4IsStatic() {
+        // 2.0 repos ship the `x * x` re-export as v4 (#1242); 03-2026 keeps v3.
+        XCTAssertEqual(CohereAsrConfig.Model.transcribe2Nano.defaultDecoderVariant, .v4)
+        XCTAssertEqual(CohereAsrConfig.Model.transcribe2.defaultDecoderVariant, .v4)
+        XCTAssertEqual(CohereAsrConfig.Model.transcribeMarch2026.defaultDecoderVariant, .v3)
+        XCTAssertEqual(CoherePipeline.DecoderVariant.v4.compiledFileName, "cohere_decoder_cache_external_v4.mlmodelc")
+        XCTAssertTrue(CoherePipeline.DecoderVariant.v4.usesStaticSelfMask)
+        XCTAssertEqual(ModelNames.CohereTranscribe.encoderV3CompiledFile, "cohere_encoder_v3.mlmodelc")
     }
 
     // MARK: - Mask fill, logits copy and argmax helpers behind the decode loop

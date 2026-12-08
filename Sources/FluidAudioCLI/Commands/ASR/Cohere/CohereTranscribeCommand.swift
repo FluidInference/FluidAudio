@@ -27,7 +27,7 @@ enum CohereTranscribeCommand {
         var repetitionPenalty: Float?
         var noRepeatNgram: Int?
         var computeUnits = CohereComputeUnitsOption()
-        var decoderVariant: CoherePipeline.DecoderVariant = .v3
+        var decoderVariant: CoherePipeline.DecoderVariant?
         var repeatCount = 1
         var chunking: CoherePipeline.ChunkingMode = .automatic
         var skipSilentWindows = false
@@ -146,12 +146,13 @@ enum CohereTranscribeCommand {
             case "--decoder-variant":
                 if i + 1 < arguments.count {
                     switch arguments[i + 1].lowercased() {
+                    case "v4": decoderVariant = .v4
                     case "v3": decoderVariant = .v3
                     case "v2": decoderVariant = .v2
                     case "v1": decoderVariant = .v1
                     default:
                         logger.error(
-                            "Unknown decoder variant '\(arguments[i + 1])' (expected v1, v2 or v3)")
+                            "Unknown decoder variant '\(arguments[i + 1])' (expected v1, v2, v3 or v4)")
                         exit(1)
                     }
                     i += 1
@@ -242,7 +243,7 @@ enum CohereTranscribeCommand {
         repetitionPenalty: Float?,
         noRepeatNgram: Int?,
         computeUnits: CohereComputeUnitsOption,
-        decoderVariant: CoherePipeline.DecoderVariant,
+        decoderVariant: CoherePipeline.DecoderVariant?,
         repeatCount: Int,
         chunking: CoherePipeline.ChunkingMode,
         skipSilentWindows: Bool,
@@ -279,7 +280,8 @@ enum CohereTranscribeCommand {
                     + "no-repeat n-gram \(noRepeatNgram ?? model.defaultNoRepeatNgram)"
                     + (repetitionPenalty == nil && noRepeatNgram == nil ? " (model defaults)" : ""))
 
-            logger.info("Decoder:      \(decoderVariant)")
+            logger.info(
+                "Decoder:      \(decoderVariant.map { "\($0)" } ?? "model default (v4 for 2.0, v3 for 03-2026)")")
             logger.info(
                 "Long-form:    chunking \(chunking), skip silent \(skipSilentWindows), "
                     + "concurrency \(maxConcurrency)")
@@ -299,7 +301,8 @@ enum CohereTranscribeCommand {
             logger.info("Models loaded in \(String(format: "%.2f", loadSecs))s")
             logger.info(
                 "Encoder compute: \(CoherePipeline.describe(models.encoderComputeUnits)), "
-                    + "decoder compute: \(CoherePipeline.describe(models.decoderComputeUnits))")
+                    + "decoder compute: \(CoherePipeline.describe(models.decoderComputeUnits)), "
+                    + "decoder \(models.decoderVariant)")
             if let alignment = models.alignment {
                 logger.info(
                     "Word timestamps: on (\(alignment.vocabSize) CTC classes, heads on "
@@ -307,8 +310,8 @@ enum CohereTranscribeCommand {
             } else if printTimestamps {
                 logger.warning(
                     "--timestamps: no word timestamp heads loaded (03-2026 has none; for 2.0 the model dir "
-                        + "needs cohere_encoder_v2.mlmodelc, cohere_alignment_head.mlmodelc and alignment_tokenizer.json)"
-                )
+                        + "needs cohere_encoder_v3.mlmodelc, cohere_alignment_head.mlmodelc and "
+                        + "alignment_tokenizer.json)")
             }
             logFootprint("after load")
 
@@ -424,7 +427,7 @@ enum CohereTranscribeCommand {
                                                 (default: 1.1 for 03-2026, off for 2.0)
                 --no-repeat-ngram <n>           Forbid repeating n-grams, 0 disables
                                                 (default: 3 for 03-2026, off for 2.0)
-                --decoder-variant <v1|v2|v3>    Decoder to load (default: v3)
+                --decoder-variant <v1|v2|v3|v4> Decoder to load (default: v4 for 2.0, v3 for 03-2026)
                 --repeat <n>                    Transcribe the file n times in one process and
                                                 log per-run timings + footprint (default: 1)
 

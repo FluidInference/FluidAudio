@@ -177,8 +177,16 @@ public enum CohereAsrConfig {
 
         /// Whether the checkpoint has the word timestamp heads (2.0 only):
         /// a CTC head on an early encoder block and a word boundary head, read
-        /// by `CoherePipeline` from `cohere_encoder_v2` + `cohere_alignment_head`.
+        /// by `CoherePipeline` from `cohere_encoder_v3` + `cohere_alignment_head`.
         public var supportsWordTimestamps: Bool { self != .transcribeMarch2026 }
+
+        /// Decoder file `CoherePipeline.loadModels` opens when the caller
+        /// names none: the 256-slot static decoder, which the 2.0 repos ship
+        /// as `cohere_decoder_cache_external_v4` (the `x * x` re-export of
+        /// #1242) and 03-2026 as `..._v3`.
+        public var defaultDecoderVariant: CoherePipeline.DecoderVariant {
+            self == .transcribeMarch2026 ? .v3 : .v4
+        }
 
         /// Decoder layout the checkpoint's export declares through its
         /// `k_cache_N` inputs: layers and KV heads. All three repos ship the
