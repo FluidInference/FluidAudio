@@ -86,6 +86,8 @@ let package = Package(
             resources: [
                 .process("TTS/LuxTts/Resources"),
                 .process("TTS/PocketTTS/Fixtures"),
+                // The alignment tokenizer entries the Cohere word-timestamp tests encode with.
+                .process("ASR/Cohere/Fixtures"),
                 // Real recordings (cleared for public release by the speaker) for the
                 // streaming final-window regression, issue #855.
                 .copy("ASR/Parakeet/SlidingWindow/Fixtures"),

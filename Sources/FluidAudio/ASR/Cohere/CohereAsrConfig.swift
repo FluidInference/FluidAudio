@@ -175,6 +175,11 @@ public enum CohereAsrConfig {
         /// Whether the prompt carries a `TranscriptMode` (2.0 only).
         public var supportsTranscriptModes: Bool { self != .transcribeMarch2026 }
 
+        /// Whether the checkpoint has the word timestamp heads (2.0 only):
+        /// a CTC head on an early encoder block and a word boundary head, read
+        /// by `CoherePipeline` from `cohere_encoder_v2` + `cohere_alignment_head`.
+        public var supportsWordTimestamps: Bool { self != .transcribeMarch2026 }
+
         /// Decoder layout the checkpoint's export declares through its
         /// `k_cache_N` inputs: layers and KV heads. All three repos ship the
         /// same file names, so `CoherePipeline.loadModels` checks the loaded

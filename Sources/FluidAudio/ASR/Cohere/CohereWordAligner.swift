@@ -1,38 +1,20 @@
 import Accelerate
 import Foundation
 
-/// BPE tokenizer for Cohere Transcribe 2.0's CTC word-timestamp head
-/// (`alignment_tokenizer/tokenizer.json`).
-///
-/// Mirrors the upstream `CohereAsrV2Processor._map_to_ctc_labels` pipeline:
-/// NFKC + Unicode casefold, normalizer stripping punctuation/symbols (keeping
-/// decimal points between digits), `▁` word-start prefix, BPE merges in rank
-/// order with `<0xXX>` UTF-8 byte fallback, and blank (`▁`) removal.
+/// Tokenizer of Cohere Transcribe 2.0's word timestamp (CTC) head: BPE with
+/// byte fallback over casefolded text, from the upstream
+/// `alignment_tokenizer/tokenizer.json` (shipped as `alignment_tokenizer.json`
+/// next to the Core ML models). Its `▁` token (the last class, 14,964) is the
+/// CTC blank, so it is dropped from every label sequence, as upstream
+/// `CohereAsrV2Processor._map_to_ctc_labels` does.
 public final class CohereAlignmentTokenizer: Sendable {
-    public static let defaultWordStartToken = "▁"
+    public static let defaultWordStartToken = "\u{2581}"
 
     public let vocab: [String: Int]
     public let blankId: Int
     public let unkId: Int
     public let wordStartToken: String
     private let mergeRanks: [String: Int]
-
-    public enum Error: Swift.Error, LocalizedError {
-        case fileNotFound(URL)
-        case invalidJSON(String)
-        case missingField(String)
-
-        public var errorDescription: String? {
-            switch self {
-            case .fileNotFound(let url):
-                return "Cohere alignment tokenizer file not found at \(url.path)"
-            case .invalidJSON(let message):
-                return "Invalid Cohere alignment tokenizer JSON: \(message)"
-            case .missingField(let field):
-                return "Missing required field in Cohere alignment tokenizer: \(field)"
-            }
-        }
-    }
 
     public init(
         vocab: [String: Int],
@@ -52,15 +34,15 @@ public final class CohereAlignmentTokenizer: Sendable {
         self.mergeRanks = ranks
     }
 
-    /// Load from a Hugging Face `tokenizer.json` (e.g. `alignment_tokenizer/tokenizer.json`).
-    /// Accepts both array-of-pairs merges (`[["▁", "t"], ...]`, tokenizers >= 0.20)
-    /// and legacy space-separated string merges (`["▁ t", ...]`).
+    /// Load a Hugging Face `tokenizer.json`. Accepts array-of-pairs merges
+    /// (`[["▁", "t"], ...]`, tokenizers >= 0.20) and legacy space-separated
+    /// string merges (`["▁ t", ...]`).
     public static func load(
         from tokenizerURL: URL,
         wordStartToken: String = CohereAlignmentTokenizer.defaultWordStartToken
     ) throws -> CohereAlignmentTokenizer {
         guard FileManager.default.fileExists(atPath: tokenizerURL.path) else {
-            throw Error.fileNotFound(tokenizerURL)
+            throw CohereAsrError.modelNotFound("Alignment tokenizer not found at \(tokenizerURL.path)")
         }
         let data = try Data(contentsOf: tokenizerURL)
         return try load(from: data, wordStartToken: wordStartToken)
@@ -72,13 +54,13 @@ public final class CohereAlignmentTokenizer: Sendable {
         wordStartToken: String = CohereAlignmentTokenizer.defaultWordStartToken
     ) throws -> CohereAlignmentTokenizer {
         guard let json = try JSONSerialization.jsonObject(with: data) as? [String: Any] else {
-            throw Error.invalidJSON("Root is not a JSON object")
+            throw CohereAsrError.invalidInput("Alignment tokenizer JSON root is not an object")
         }
         guard let model = json["model"] as? [String: Any] else {
-            throw Error.missingField("model")
+            throw CohereAsrError.invalidInput("Alignment tokenizer JSON has no `model`")
         }
         guard let vocabDict = model["vocab"] as? [String: Int] else {
-            throw Error.missingField("model.vocab")
+            throw CohereAsrError.invalidInput("Alignment tokenizer JSON has no `model.vocab`")
         }
         let merges: [(String, String)]
         if let pairArrays = model["merges"] as? [[String]] {
@@ -104,15 +86,14 @@ public final class CohereAlignmentTokenizer: Sendable {
         )
     }
 
-    /// Normalize a word the same way upstream `CohereAsrV2Processor._map_to_ctc_labels`
-    /// and `alignment_tokenizer/tokenizer.json` do:
-    /// NFKC -> casefold (`ß` -> `ss`) -> collapse whitespace -> convert Arabic decimal
-    /// separator (`\u{066B}`) between digits to `.` -> strip control/punctuation/symbol
-    /// scalars except `.` between digits -> trim.
+    /// Normalize a word the way upstream `_map_to_ctc_labels` and the
+    /// alignment tokenizer's normalizer do: NFKC, casefold, collapse
+    /// whitespace, Arabic decimal separator (U+066B) between digits to `.`,
+    /// drop control / punctuation / symbol scalars except a `.` between
+    /// digits, trim.
     public static func normalizeWord(_ word: String) -> String {
-        // NFKC + casefold (matching Python's `unicodedata.normalize("NFKC", word).casefold()`).
         let nfkc = word.precomposedStringWithCompatibilityMapping
-        let casefolded = nfkc.replacingOccurrences(of: "ß", with: "ss").lowercased()
+        let casefolded = casefold(nfkc)
 
         // Collapse whitespace and ASCII control separators U+001C..U+001F to a single space.
         var collapsed: [UnicodeScalar] = []
@@ -154,7 +135,6 @@ public final class CohereAlignmentTokenizer: Sendable {
             filtered.append(scalar)
         }
 
-        // Trim leading/trailing spaces.
         var start = 0
         var end = filtered.count
         while start < end && filtered[start] == " " { start += 1 }
@@ -163,16 +143,211 @@ public final class CohereAlignmentTokenizer: Sendable {
         return String(String.UnicodeScalarView(filtered[start..<end]))
     }
 
-    /// Encode a single word into non-blank CTC label IDs.
-    /// Returns an empty array for punctuation-only or empty words.
+    /// Python's `str.casefold()`: full lowercasing plus the CaseFolding.txt
+    /// mappings that differ from it (ß → ss, final sigma ς → σ, the Greek
+    /// iota-subscript forms, Cherokee lowercase → uppercase, ...). The table
+    /// was generated by comparing `casefold()` with `lower()` after NFKC over
+    /// every code point; applied after `lowercased()` it reproduces
+    /// `casefold()` for all of them.
+    static func casefold(_ text: String) -> String {
+        let lowered = text.lowercased()
+        var needsFixup = false
+        for scalar in lowered.unicodeScalars where casefoldFixups[scalar.value] != nil {
+            needsFixup = true
+            break
+        }
+        guard needsFixup else { return lowered }
+        var out = String.UnicodeScalarView()
+        for scalar in lowered.unicodeScalars {
+            if let replacement = casefoldFixups[scalar.value] {
+                out.append(contentsOf: replacement.unicodeScalars)
+            } else {
+                out.append(scalar)
+            }
+        }
+        return String(out)
+    }
+
+    /// Lowercased scalar → its casefold, where the two differ (155 entries).
+    static let casefoldFixups: [UInt32: String] = {
+        let pairs: [(String, String)] = [
+            ("\u{00DF}", "\u{0073}\u{0073}"),
+            ("\u{01F0}", "\u{006A}\u{030C}"),
+            ("\u{0345}", "\u{03B9}"),
+            ("\u{0390}", "\u{03B9}\u{0308}\u{0301}"),
+            ("\u{03B0}", "\u{03C5}\u{0308}\u{0301}"),
+            ("\u{03C2}", "\u{03C3}"),
+            ("\u{13F8}", "\u{13F0}"),
+            ("\u{13F9}", "\u{13F1}"),
+            ("\u{13FA}", "\u{13F2}"),
+            ("\u{13FB}", "\u{13F3}"),
+            ("\u{13FC}", "\u{13F4}"),
+            ("\u{13FD}", "\u{13F5}"),
+            ("\u{1C80}", "\u{0432}"),
+            ("\u{1C81}", "\u{0434}"),
+            ("\u{1C82}", "\u{043E}"),
+            ("\u{1C83}", "\u{0441}"),
+            ("\u{1C84}", "\u{0442}"),
+            ("\u{1C85}", "\u{0442}"),
+            ("\u{1C86}", "\u{044A}"),
+            ("\u{1C87}", "\u{0463}"),
+            ("\u{1C88}", "\u{A64B}"),
+            ("\u{1E96}", "\u{0068}\u{0331}"),
+            ("\u{1E97}", "\u{0074}\u{0308}"),
+            ("\u{1E98}", "\u{0077}\u{030A}"),
+            ("\u{1E99}", "\u{0079}\u{030A}"),
+            ("\u{1F50}", "\u{03C5}\u{0313}"),
+            ("\u{1F52}", "\u{03C5}\u{0313}\u{0300}"),
+            ("\u{1F54}", "\u{03C5}\u{0313}\u{0301}"),
+            ("\u{1F56}", "\u{03C5}\u{0313}\u{0342}"),
+            ("\u{1F80}", "\u{1F00}\u{03B9}"),
+            ("\u{1F81}", "\u{1F01}\u{03B9}"),
+            ("\u{1F82}", "\u{1F02}\u{03B9}"),
+            ("\u{1F83}", "\u{1F03}\u{03B9}"),
+            ("\u{1F84}", "\u{1F04}\u{03B9}"),
+            ("\u{1F85}", "\u{1F05}\u{03B9}"),
+            ("\u{1F86}", "\u{1F06}\u{03B9}"),
+            ("\u{1F87}", "\u{1F07}\u{03B9}"),
+            ("\u{1F90}", "\u{1F20}\u{03B9}"),
+            ("\u{1F91}", "\u{1F21}\u{03B9}"),
+            ("\u{1F92}", "\u{1F22}\u{03B9}"),
+            ("\u{1F93}", "\u{1F23}\u{03B9}"),
+            ("\u{1F94}", "\u{1F24}\u{03B9}"),
+            ("\u{1F95}", "\u{1F25}\u{03B9}"),
+            ("\u{1F96}", "\u{1F26}\u{03B9}"),
+            ("\u{1F97}", "\u{1F27}\u{03B9}"),
+            ("\u{1FA0}", "\u{1F60}\u{03B9}"),
+            ("\u{1FA1}", "\u{1F61}\u{03B9}"),
+            ("\u{1FA2}", "\u{1F62}\u{03B9}"),
+            ("\u{1FA3}", "\u{1F63}\u{03B9}"),
+            ("\u{1FA4}", "\u{1F64}\u{03B9}"),
+            ("\u{1FA5}", "\u{1F65}\u{03B9}"),
+            ("\u{1FA6}", "\u{1F66}\u{03B9}"),
+            ("\u{1FA7}", "\u{1F67}\u{03B9}"),
+            ("\u{1FB2}", "\u{1F70}\u{03B9}"),
+            ("\u{1FB3}", "\u{03B1}\u{03B9}"),
+            ("\u{1FB4}", "\u{03AC}\u{03B9}"),
+            ("\u{1FB6}", "\u{03B1}\u{0342}"),
+            ("\u{1FB7}", "\u{03B1}\u{0342}\u{03B9}"),
+            ("\u{1FC2}", "\u{1F74}\u{03B9}"),
+            ("\u{1FC3}", "\u{03B7}\u{03B9}"),
+            ("\u{1FC4}", "\u{03AE}\u{03B9}"),
+            ("\u{1FC6}", "\u{03B7}\u{0342}"),
+            ("\u{1FC7}", "\u{03B7}\u{0342}\u{03B9}"),
+            ("\u{1FD2}", "\u{03B9}\u{0308}\u{0300}"),
+            ("\u{1FD6}", "\u{03B9}\u{0342}"),
+            ("\u{1FD7}", "\u{03B9}\u{0308}\u{0342}"),
+            ("\u{1FE2}", "\u{03C5}\u{0308}\u{0300}"),
+            ("\u{1FE4}", "\u{03C1}\u{0313}"),
+            ("\u{1FE6}", "\u{03C5}\u{0342}"),
+            ("\u{1FE7}", "\u{03C5}\u{0308}\u{0342}"),
+            ("\u{1FF2}", "\u{1F7C}\u{03B9}"),
+            ("\u{1FF3}", "\u{03C9}\u{03B9}"),
+            ("\u{1FF4}", "\u{03CE}\u{03B9}"),
+            ("\u{1FF6}", "\u{03C9}\u{0342}"),
+            ("\u{1FF7}", "\u{03C9}\u{0342}\u{03B9}"),
+            ("\u{AB70}", "\u{13A0}"),
+            ("\u{AB71}", "\u{13A1}"),
+            ("\u{AB72}", "\u{13A2}"),
+            ("\u{AB73}", "\u{13A3}"),
+            ("\u{AB74}", "\u{13A4}"),
+            ("\u{AB75}", "\u{13A5}"),
+            ("\u{AB76}", "\u{13A6}"),
+            ("\u{AB77}", "\u{13A7}"),
+            ("\u{AB78}", "\u{13A8}"),
+            ("\u{AB79}", "\u{13A9}"),
+            ("\u{AB7A}", "\u{13AA}"),
+            ("\u{AB7B}", "\u{13AB}"),
+            ("\u{AB7C}", "\u{13AC}"),
+            ("\u{AB7D}", "\u{13AD}"),
+            ("\u{AB7E}", "\u{13AE}"),
+            ("\u{AB7F}", "\u{13AF}"),
+            ("\u{AB80}", "\u{13B0}"),
+            ("\u{AB81}", "\u{13B1}"),
+            ("\u{AB82}", "\u{13B2}"),
+            ("\u{AB83}", "\u{13B3}"),
+            ("\u{AB84}", "\u{13B4}"),
+            ("\u{AB85}", "\u{13B5}"),
+            ("\u{AB86}", "\u{13B6}"),
+            ("\u{AB87}", "\u{13B7}"),
+            ("\u{AB88}", "\u{13B8}"),
+            ("\u{AB89}", "\u{13B9}"),
+            ("\u{AB8A}", "\u{13BA}"),
+            ("\u{AB8B}", "\u{13BB}"),
+            ("\u{AB8C}", "\u{13BC}"),
+            ("\u{AB8D}", "\u{13BD}"),
+            ("\u{AB8E}", "\u{13BE}"),
+            ("\u{AB8F}", "\u{13BF}"),
+            ("\u{AB90}", "\u{13C0}"),
+            ("\u{AB91}", "\u{13C1}"),
+            ("\u{AB92}", "\u{13C2}"),
+            ("\u{AB93}", "\u{13C3}"),
+            ("\u{AB94}", "\u{13C4}"),
+            ("\u{AB95}", "\u{13C5}"),
+            ("\u{AB96}", "\u{13C6}"),
+            ("\u{AB97}", "\u{13C7}"),
+            ("\u{AB98}", "\u{13C8}"),
+            ("\u{AB99}", "\u{13C9}"),
+            ("\u{AB9A}", "\u{13CA}"),
+            ("\u{AB9B}", "\u{13CB}"),
+            ("\u{AB9C}", "\u{13CC}"),
+            ("\u{AB9D}", "\u{13CD}"),
+            ("\u{AB9E}", "\u{13CE}"),
+            ("\u{AB9F}", "\u{13CF}"),
+            ("\u{ABA0}", "\u{13D0}"),
+            ("\u{ABA1}", "\u{13D1}"),
+            ("\u{ABA2}", "\u{13D2}"),
+            ("\u{ABA3}", "\u{13D3}"),
+            ("\u{ABA4}", "\u{13D4}"),
+            ("\u{ABA5}", "\u{13D5}"),
+            ("\u{ABA6}", "\u{13D6}"),
+            ("\u{ABA7}", "\u{13D7}"),
+            ("\u{ABA8}", "\u{13D8}"),
+            ("\u{ABA9}", "\u{13D9}"),
+            ("\u{ABAA}", "\u{13DA}"),
+            ("\u{ABAB}", "\u{13DB}"),
+            ("\u{ABAC}", "\u{13DC}"),
+            ("\u{ABAD}", "\u{13DD}"),
+            ("\u{ABAE}", "\u{13DE}"),
+            ("\u{ABAF}", "\u{13DF}"),
+            ("\u{ABB0}", "\u{13E0}"),
+            ("\u{ABB1}", "\u{13E1}"),
+            ("\u{ABB2}", "\u{13E2}"),
+            ("\u{ABB3}", "\u{13E3}"),
+            ("\u{ABB4}", "\u{13E4}"),
+            ("\u{ABB5}", "\u{13E5}"),
+            ("\u{ABB6}", "\u{13E6}"),
+            ("\u{ABB7}", "\u{13E7}"),
+            ("\u{ABB8}", "\u{13E8}"),
+            ("\u{ABB9}", "\u{13E9}"),
+            ("\u{ABBA}", "\u{13EA}"),
+            ("\u{ABBB}", "\u{13EB}"),
+            ("\u{ABBC}", "\u{13EC}"),
+            ("\u{ABBD}", "\u{13ED}"),
+            ("\u{ABBE}", "\u{13EE}"),
+            ("\u{ABBF}", "\u{13EF}"),
+        ]
+        var table: [UInt32: String] = [:]
+        table.reserveCapacity(pairs.count)
+        for (key, value) in pairs {
+            table[key.unicodeScalars.first!.value] = value
+        }
+        return table
+    }()
+
+    /// Encode one word into its non-blank CTC label ids: `▁` + the normalized
+    /// word with spaces as `▁`, split into Unicode scalars (what the Rust
+    /// tokenizers do; a Swift `Character` could fuse a base letter with a
+    /// combining mark into a piece the vocabulary never holds), BPE merges by
+    /// rank, byte fallback (`<0xXX>`) for pieces outside the vocabulary.
+    /// Empty for punctuation-only or empty words.
     public func encodeWord(_ word: String) -> [Int] {
         let normalized = Self.normalizeWord(word)
         guard !normalized.isEmpty else { return [] }
 
         let prefixed = wordStartToken + normalized.replacingOccurrences(of: " ", with: wordStartToken)
-        var pieces = prefixed.map { String($0) }
+        var pieces = prefixed.unicodeScalars.map { String($0) }
 
-        // Apply BPE merges in rank order.
         while pieces.count >= 2 {
             var bestRank = Int.max
             var bestIndex = -1
@@ -193,7 +368,6 @@ public final class CohereAlignmentTokenizer: Sendable {
             if let id = vocab[piece] {
                 if id != blankId { ids.append(id) }
             } else {
-                // Byte fallback: `<0xXX>` uppercase hex for each UTF-8 byte.
                 for byte in piece.utf8 {
                     let hex = String(format: "<0x%02X>", byte)
                     let id = vocab[hex] ?? unkId
@@ -230,27 +404,29 @@ public final class CohereAlignmentTokenizer: Sendable {
     }
 }
 
-/// Host-side word-level timestamp alignment for Cohere Transcribe 2.0 and 2.0 Nano.
-///
-/// Mirrors `CohereAsrV2Processor.align_word_timestamps` from Hugging Face `transformers`:
-/// 1. CTC Viterbi forced alignment over the 80 ms word-timestamp head logits (`word_timestamp_layer: 8`).
-/// 2. Optional 10 ms word-boundary refinement via 1D dynamic programming over the
-///    dilated-conv word-boundary head logits (`word_boundary_layer: 18` Nano / `24` 2B).
-/// 3. Multi-window timestamp stitching for `CoherePipeline.transcribeLong`.
+/// Host-side word timestamps for Cohere Transcribe 2.0 and 2.0 Nano, the
+/// port of `CohereAsrV2Processor.align_word_timestamps`:
+/// 1. CTC forced alignment (`torchaudio.functional.forced_align`) of the
+///    transcript's labels on the word timestamp head's 80 ms frames.
+/// 2. A dynamic program that moves every word's start and end to the 10 ms
+///    frame the word boundary head prefers, within 48 frames of the CTC
+///    anchors (`_place_word_boundaries`).
+/// `CoherePipeline` runs it per window; `transcribeLong` cuts the windows'
+/// timings where it cuts their text.
 public enum CohereWordAligner {
 
-    /// Parameters matching `CohereAsrV2Processor.__init__` defaults.
+    /// Upstream `processor_config.json` values.
     public struct Config: Sendable, Equatable {
-        /// Spectrogram frames per encoder frame (`CohereAsrV2EncoderConfig.subsampling_factor`).
+        /// Spectrogram frames per encoder frame (`subsampling_factor`).
         public let subsamplingFactor: Int
-        /// Duration of one spectrogram frame in seconds (`160 / 16000 = 0.01` s).
+        /// One spectrogram frame in seconds (`160 / 16000`).
         public let hopDuration: Double
-        /// Maximum shift (in 10 ms spectrogram frames) the word-boundary head may move a boundary
-        /// away from its CTC anchor.
+        /// How far (in 10 ms frames) the word boundary head may move a
+        /// boundary from its CTC anchor (`word_boundary_window_frames`).
         public let wordBoundaryWindowFrames: Int
-        /// Penalty subtracted per spectrogram frame away from the CTC anchor.
+        /// Score subtracted per frame of distance from the anchor (`word_boundary_penalty`).
         public let wordBoundaryPenalty: Double
-        /// Minimum word duration (in 10 ms spectrogram frames) during boundary refinement.
+        /// Shortest word, in frames (`word_boundary_min_duration_frames`).
         public let wordBoundaryMinDurationFrames: Int
 
         public init(
@@ -268,7 +444,8 @@ public enum CohereWordAligner {
         }
     }
 
-    /// A word that had CTC labels but could not be aligned (e.g., too few frames).
+    /// A word with CTC labels that could not be timed (the window held too
+    /// few frames for the text); `index` counts the words with labels.
     public struct UnalignedWord: Sendable, Equatable {
         public let text: String
         public let index: Int
@@ -279,57 +456,65 @@ public enum CohereWordAligner {
         }
     }
 
-    /// Alignment output for a single window or stitched recording.
+    /// One window's alignment.
     public struct AlignmentResult: Sendable {
+        /// The timed words, in text order.
         public let wordTimings: [WordTiming]
+        /// The same as `TokenTiming`s: `token` is `▁` + the word, `tokenId`
+        /// -1, `confidence` the mean CTC posterior of the word's labels.
         public let tokenTimings: [TokenTiming]
+        /// Index, into the units `alignWindow` was given (or the words it
+        /// split), of each timed word.
+        public let timedUnitIndices: [Int]
         public let unalignedWords: [UnalignedWord]
         public let alignmentError: String?
 
         public init(
             wordTimings: [WordTiming],
             tokenTimings: [TokenTiming],
+            timedUnitIndices: [Int] = [],
             unalignedWords: [UnalignedWord] = [],
             alignmentError: String? = nil
         ) {
             self.wordTimings = wordTimings
             self.tokenTimings = tokenTimings
+            self.timedUnitIndices = timedUnitIndices
             self.unalignedWords = unalignedWords
             self.alignmentError = alignmentError
         }
     }
 
-    /// A collapsed span of identical non-blank labels on the CTC frame grid (`[start, end)`).
-    public struct LabelSpan: Sendable, Equatable {
-        public let label: Int
-        public let start: Int
-        public let end: Int
-
-        public init(label: Int, start: Int, end: Int) {
-            self.label = label
-            self.start = start
-            self.end = end
-        }
+    /// A run of one non-blank label on the CTC frame grid, `[start, end)`.
+    struct LabelSpan: Equatable {
+        let label: Int
+        let start: Int
+        let end: Int
     }
 
     // MARK: - Window alignment
 
-    /// Align words of `text` against one window's alignment-head outputs.
+    /// Time the words of one window.
     ///
     /// - Parameters:
-    ///   - text: Decoded transcript for this window.
-    ///   - wordTimestampLogits: Row-major `[numFrames, vocabSize]` FP32 logits from the CTC head
-    ///     (at least `ceil(validMelFrames / subsamplingFactor)` rows).
-    ///   - vocabSize: Number of CTC classes per frame (e.g. `14_965`).
-    ///   - validMelFrames: Number of valid 10 ms spectrogram frames in this window.
-    ///   - wordBoundaryLogits: Optional row-major `[validMelFrames, 2]` FP32 logits (`[start, end]`)
-    ///     from the word-boundary head. When `nil`, coarse 80 ms CTC timestamps are returned.
-    ///   - tokenizer: CTC alignment tokenizer (`alignment_tokenizer/tokenizer.json`).
-    ///   - language: Named language, or `nil` for auto-detected (CJK script heuristic applies).
-    ///   - timeOffsetSeconds: Start time of this window in the full audio (for `transcribeLong`).
-    ///   - config: Alignment parameters (defaults match upstream `CohereAsrV2Processor`).
+    ///   - text: The window's transcript, used to split words when `units` is nil.
+    ///   - units: The words to time, as upstream `_split_words` makes them:
+    ///     for Japanese and Chinese one per decoder piece, otherwise the text
+    ///     between `▁` word starts (`CoherePipeline.alignmentUnits`). When
+    ///     nil, `text` is split on whitespace (per Han/kana character for
+    ///     no-space text), an approximation of the tokenizer's pieces.
+    ///   - wordTimestampLogits: Row-major `[numFrames, vocabSize]` logits of
+    ///     the CTC head, at least `ceil(validMelFrames / 8)` rows.
+    ///   - vocabSize: Classes per frame (14,965, blank last).
+    ///   - validMelFrames: Valid 10 ms frames in the window.
+    ///   - wordBoundaryLogits: Row-major `[validMelFrames, 2]` (start, end)
+    ///     logits of the word boundary head; nil keeps the 80 ms CTC times.
+    ///   - language: The named language; nil applies the upstream
+    ///     Han/kana-majority guess for token-level timing.
+    ///   - timeOffsetSeconds: Added to every time; the window's start on the
+    ///     recording's clock, on the 10 ms grid.
     public static func alignWindow(
         text: String,
+        units: [String]? = nil,
         wordTimestampLogits: [Float],
         vocabSize: Int,
         validMelFrames: Int,
@@ -345,26 +530,33 @@ public enum CohereWordAligner {
         let numFrames = (validMelFrames + config.subsamplingFactor - 1) / config.subsamplingFactor
         guard wordTimestampLogits.count >= numFrames * vocabSize else {
             return AlignmentResult(
-                wordTimings: [],
-                tokenTimings: [],
+                wordTimings: [], tokenTimings: [],
                 alignmentError:
                     "Insufficient CTC logits: expected at least \(numFrames * vocabSize) floats, got \(wordTimestampLogits.count)."
             )
         }
+        guard tokenizer.blankId < vocabSize else {
+            return AlignmentResult(
+                wordTimings: [], tokenTimings: [],
+                alignmentError: "Blank id \(tokenizer.blankId) is outside the \(vocabSize) CTC classes.")
+        }
 
         let noSpace = isNoSpaceText(text, language: language)
-        let rawWords = splitWords(text, noSpace: noSpace)
+        let rawWords = units ?? splitWords(text, noSpace: noSpace)
         let mappedWords: [(word: String, labels: [Int])] = rawWords.map { ($0, tokenizer.encodeWord($0)) }
         let labels = mappedWords.flatMap(\.labels)
         guard !labels.isEmpty else {
             return AlignmentResult(wordTimings: [], tokenTimings: [])
         }
+        guard labels.allSatisfy({ $0 >= 0 && $0 < vocabSize }) else {
+            return AlignmentResult(
+                wordTimings: [], tokenTimings: [], unalignedWords: unalignedWords(from: mappedWords),
+                alignmentError: "A CTC label is outside the \(vocabSize) classes; tokenizer and head do not match.")
+        }
 
         var repeats = 0
-        if labels.count > 1 {
-            for i in 0..<(labels.count - 1) where labels[i] == labels[i + 1] {
-                repeats += 1
-            }
+        for i in 0..<(labels.count - 1) where labels[i] == labels[i + 1] {
+            repeats += 1
         }
 
         // A frame per label, plus one between adjacent repeats; for fast speech split each frame in two.
@@ -374,238 +566,275 @@ public enum CohereWordAligner {
         } else if numFrames * 2 >= labels.count + repeats {
             split = 2
         } else {
-            let unaligned = unalignedWords(from: mappedWords)
-            let error =
-                "\(numFrames) frames are too few for \(labels.count) CTC labels with \(repeats) adjacent repeats, even with each frame split in two."
             return AlignmentResult(
-                wordTimings: [],
-                tokenTimings: [],
-                unalignedWords: unaligned,
-                alignmentError: error
+                wordTimings: [], tokenTimings: [], unalignedWords: unalignedWords(from: mappedWords),
+                alignmentError:
+                    "\(numFrames) frames are too few for \(labels.count) CTC labels with \(repeats) adjacent repeats, even with each frame split in two."
             )
         }
 
-        var logProbs = logSoftmaxRows(wordTimestampLogits, frames: numFrames, vocabSize: vocabSize)
-        let alignFrames: Int
-        if split == 2 {
-            logProbs = repeatInterleaveRows(logProbs, frames: numFrames, cols: vocabSize, factor: 2)
-            alignFrames = numFrames * 2
-        } else {
-            alignFrames = numFrames
+        let logProbs = logSoftmaxRows(wordTimestampLogits, frames: numFrames, vocabSize: vocabSize)
+        guard
+            let aligned = forcedAlign(
+                logProbs: logProbs, frames: numFrames * split, vocabSize: vocabSize, targets: labels,
+                blankId: tokenizer.blankId, rowDivisor: split)
+        else {
+            return AlignmentResult(
+                wordTimings: [], tokenTimings: [], unalignedWords: unalignedWords(from: mappedWords),
+                alignmentError: "Forced alignment rejected \(labels.count) labels on \(numFrames * split) frames.")
         }
-
-        let frameLabels = forcedAlign(
-            logProbs: logProbs,
-            frames: alignFrames,
-            vocabSize: vocabSize,
-            targets: labels,
-            blankId: tokenizer.blankId
-        )
-        let merged = mergeTokens(frameLabels: frameLabels, blankId: tokenizer.blankId)
+        let merged = mergeTokens(frameLabels: aligned.labels, blankId: tokenizer.blankId)
         guard merged.count == labels.count else {
-            let unaligned = unalignedWords(from: mappedWords)
             return AlignmentResult(
-                wordTimings: [],
-                tokenTimings: [],
-                unalignedWords: unaligned,
-                alignmentError: "Forced alignment produced \(merged.count) spans for \(labels.count) CTC labels."
-            )
+                wordTimings: [], tokenTimings: [], unalignedWords: unalignedWords(from: mappedWords),
+                alignmentError: "Forced alignment produced \(merged.count) spans for \(labels.count) CTC labels.")
         }
 
         let step = config.subsamplingFactor / split
-        var wordSpans: [(word: String, startFrame: Int, endFrame: Int)] = []
+        struct WordSpan {
+            let word: String
+            let unitIndex: Int
+            let startFrame: Int
+            let endFrame: Int
+            let confidence: Float
+        }
+        var wordSpans: [WordSpan] = []
         wordSpans.reserveCapacity(mappedWords.count)
         var cursor = 0
-        for (word, wordLabels) in mappedWords {
-            guard !wordLabels.isEmpty else { continue }
+        for (unitIndex, mapped) in mappedWords.enumerated() {
+            guard !mapped.labels.isEmpty else { continue }
             let first = merged[cursor]
-            let last = merged[cursor + wordLabels.count - 1]
-            cursor += wordLabels.count
-            wordSpans.append((word, first.start * step, last.end * step))
+            let last = merged[cursor + mapped.labels.count - 1]
+            var scoreSum: Float = 0
+            var scoreCount = 0
+            for span in merged[cursor..<(cursor + mapped.labels.count)] {
+                for t in span.start..<span.end {
+                    scoreSum += aligned.scores[t]
+                    scoreCount += 1
+                }
+            }
+            cursor += mapped.labels.count
+            let confidence = scoreCount > 0 ? exp(scoreSum / Float(scoreCount)) : 0
+            wordSpans.append(
+                WordSpan(
+                    word: mapped.word, unitIndex: unitIndex, startFrame: first.start * step,
+                    endFrame: last.end * step, confidence: confidence))
         }
 
-        let ctcSpans: [(word: String, start: Double, end: Double)] = wordSpans.map { span in
-            let start = Double(span.startFrame) * config.hopDuration
-            let end = Double(min(span.endFrame, validMelFrames)) * config.hopDuration
-            return (span.word, start, end)
+        // The head's last frame can pass the end of the audio.
+        var finalSpans: [(start: Double, end: Double)] = wordSpans.map { span in
+            (
+                Double(span.startFrame) * config.hopDuration,
+                Double(min(span.endFrame, validMelFrames)) * config.hopDuration
+            )
         }
-
-        var finalSpans = ctcSpans
         var alignmentError: String?
 
-        if let boundaryLogits = wordBoundaryLogits, boundaryLogits.count >= validMelFrames * 2 {
-            // Log-sigmoid scores for start (col 0) and end (col 1), plus a repeated final position
-            // so the last word can end at `validMelFrames`.
-            var startScores = [Double](repeating: 0, count: validMelFrames + 1)
-            var endScores = [Double](repeating: 0, count: validMelFrames + 1)
-            for f in 0..<validMelFrames {
-                startScores[f] = logSigmoid(Double(boundaryLogits[2 * f]))
-                endScores[f] = logSigmoid(Double(boundaryLogits[2 * f + 1]))
-            }
-            startScores[validMelFrames] = startScores[validMelFrames - 1]
-            endScores[validMelFrames] = endScores[validMelFrames - 1]
-
-            let anchors = wordSpans.map { (Double($0.startFrame), Double($0.endFrame)) }
-            if let refined = placeWordBoundaries(
-                startScores: startScores,
-                endScores: endScores,
-                anchors: anchors,
-                window: Double(config.wordBoundaryWindowFrames),
-                penalty: config.wordBoundaryPenalty,
-                minDuration: config.wordBoundaryMinDurationFrames
-            ) {
-                finalSpans = zip(wordSpans, refined).map { span, bounds in
-                    (span.word, Double(bounds.0) * config.hopDuration, Double(bounds.1) * config.hopDuration)
-                }
-            } else {
+        if let boundaryLogits = wordBoundaryLogits {
+            if boundaryLogits.count < validMelFrames * 2 {
                 alignmentError =
-                    "Infeasible word boundary placement: \(wordSpans.count) words in \(validMelFrames) spectrogram frames with minDuration=\(config.wordBoundaryMinDurationFrames) and window=\(config.wordBoundaryWindowFrames); keeping CTC times."
+                    "Insufficient word boundary logits: expected \(validMelFrames * 2) floats, got \(boundaryLogits.count); the words keep the word timestamp head's times."
+            } else {
+                // Log-sigmoid scores of a word starting / ending at each frame, plus a repeated last position
+                // where the last word can end.
+                var startScores = [Double](repeating: 0, count: validMelFrames + 1)
+                var endScores = [Double](repeating: 0, count: validMelFrames + 1)
+                for f in 0..<validMelFrames {
+                    startScores[f] = logSigmoid(Double(boundaryLogits[2 * f]))
+                    endScores[f] = logSigmoid(Double(boundaryLogits[2 * f + 1]))
+                }
+                startScores[validMelFrames] = startScores[validMelFrames - 1]
+                endScores[validMelFrames] = endScores[validMelFrames - 1]
+
+                let anchors = wordSpans.map { (Double($0.startFrame), Double($0.endFrame)) }
+                if let refined = placeWordBoundaries(
+                    startScores: startScores,
+                    endScores: endScores,
+                    anchors: anchors,
+                    window: Double(config.wordBoundaryWindowFrames),
+                    penalty: config.wordBoundaryPenalty,
+                    minDuration: config.wordBoundaryMinDurationFrames
+                ) {
+                    finalSpans = refined.map { (Double($0.0) * config.hopDuration, Double($0.1) * config.hopDuration) }
+                } else {
+                    alignmentError =
+                        "Infeasible word boundary placement: \(wordSpans.count) words in \(validMelFrames) spectrogram frames with `word_boundary_min_duration_frames=\(config.wordBoundaryMinDurationFrames)` and `word_boundary_window_frames=\(config.wordBoundaryWindowFrames)`; the words keep the word timestamp head's times."
+                }
             }
         }
 
         var wordTimings: [WordTiming] = []
         var tokenTimings: [TokenTiming] = []
+        var timedUnitIndices: [Int] = []
         wordTimings.reserveCapacity(finalSpans.count)
         tokenTimings.reserveCapacity(finalSpans.count)
-
-        for (word, start, end) in finalSpans {
-            let shiftedStart = roundTo10ms(timeOffsetSeconds + start)
-            let shiftedEnd = roundTo10ms(timeOffsetSeconds + end)
-            wordTimings.append(WordTiming(word: word, startTime: shiftedStart, endTime: shiftedEnd))
-            let tokenText = noSpace ? word : " " + word
+        timedUnitIndices.reserveCapacity(finalSpans.count)
+        for (span, times) in zip(wordSpans, finalSpans) {
+            // Times are whole 10 ms frames: rounding only removes float noise.
+            let start = timeOffsetSeconds + roundTo10ms(times.start)
+            let end = timeOffsetSeconds + roundTo10ms(times.end)
+            wordTimings.append(WordTiming(word: span.word, startTime: start, endTime: end))
             tokenTimings.append(
                 TokenTiming(
-                    token: tokenText,
-                    tokenId: 0,
-                    startTime: shiftedStart,
-                    endTime: shiftedEnd,
-                    confidence: 1.0
-                )
-            )
+                    token: CohereAlignmentTokenizer.defaultWordStartToken + span.word,
+                    tokenId: -1,
+                    startTime: start,
+                    endTime: end,
+                    confidence: span.confidence
+                ))
+            timedUnitIndices.append(span.unitIndex)
         }
 
         return AlignmentResult(
             wordTimings: wordTimings,
             tokenTimings: tokenTimings,
+            timedUnitIndices: timedUnitIndices,
             unalignedWords: [],
             alignmentError: alignmentError
         )
     }
 
-    // MARK: - CTC Viterbi forced alignment
+    // MARK: - CTC forced alignment
 
-    /// Per-row `log_softmax` over `[frames, vocabSize]` in Float32.
-    public static func logSoftmaxRows(_ logits: [Float], frames: Int, vocabSize: Int) -> [Float] {
+    /// Per-row `log_softmax` over `[frames, vocabSize]` Float32 logits.
+    static func logSoftmaxRows(_ logits: [Float], frames: Int, vocabSize: Int) -> [Float] {
         var out = [Float](repeating: 0, count: frames * vocabSize)
+        var scratch = [Float](repeating: 0, count: vocabSize)
+        var n = Int32(vocabSize)
         logits.withUnsafeBufferPointer { srcBuf in
             out.withUnsafeMutableBufferPointer { dstBuf in
-                guard let srcBase = srcBuf.baseAddress, let dstBase = dstBuf.baseAddress else { return }
-                for t in 0..<frames {
-                    let rowOffset = t * vocabSize
-                    let srcRow = srcBase.advanced(by: rowOffset)
-                    let dstRow = dstBase.advanced(by: rowOffset)
+                scratch.withUnsafeMutableBufferPointer { scratchBuf in
+                    guard let srcBase = srcBuf.baseAddress, let dstBase = dstBuf.baseAddress,
+                        let scratchBase = scratchBuf.baseAddress
+                    else { return }
+                    for t in 0..<frames {
+                        let rowOffset = t * vocabSize
+                        let srcRow = srcBase.advanced(by: rowOffset)
+                        let dstRow = dstBase.advanced(by: rowOffset)
 
-                    var rowMax: Float = -.infinity
-                    vDSP_maxv(srcRow, 1, &rowMax, vDSP_Length(vocabSize))
+                        var rowMax: Float = -.infinity
+                        vDSP_maxv(srcRow, 1, &rowMax, vDSP_Length(vocabSize))
+                        var negMax = -rowMax
+                        vDSP_vsadd(srcRow, 1, &negMax, dstRow, 1, vDSP_Length(vocabSize))
 
-                    var negMax = -rowMax
-                    vDSP_vsadd(srcRow, 1, &negMax, dstRow, 1, vDSP_Length(vocabSize))
-
-                    var sumExp: Double = 0
-                    for v in 0..<vocabSize {
-                        sumExp += exp(Double(dstRow[v]))
+                        vvexpf(scratchBase, dstRow, &n)
+                        var sumExp: Float = 0
+                        vDSP_sve(scratchBase, 1, &sumExp, vDSP_Length(vocabSize))
+                        var negLogSumExp = -log(sumExp)
+                        vDSP_vsadd(dstRow, 1, &negLogSumExp, dstRow, 1, vDSP_Length(vocabSize))
                     }
-                    var negLogSumExp = -Float(log(sumExp))
-                    vDSP_vsadd(dstRow, 1, &negLogSumExp, dstRow, 1, vDSP_Length(vocabSize))
                 }
             }
         }
         return out
     }
 
-    /// Exact CTC Viterbi forced alignment matching `torchaudio.functional.forced_align`.
+    /// `torchaudio.functional.forced_align` (its CPU kernel, in Float32):
+    /// Viterbi over the `2L + 1` blank/label states with torchaudio's
+    /// reachable-state window, its comparison order on ties (skip only when
+    /// strictly best, else step only when strictly best, else stay) and its
+    /// end rule (the last label unless the final blank is strictly better).
     ///
     /// - Parameters:
-    ///   - logProbs: Row-major `[frames, vocabSize]` log-probabilities.
-    ///   - frames: Number of time steps `T`.
-    ///   - vocabSize: Number of classes `V`.
-    ///   - targets: Non-blank target label IDs of length `L` (`L >= 1`).
-    ///   - blankId: Blank token ID.
-    /// - Returns: Aligned label ID for each frame `0..<T` (blank or target).
-    public static func forcedAlign(
+    ///   - logProbs: Row-major `[rows, vocabSize]` log-probabilities.
+    ///   - frames: Alignment steps `T`; step `t` reads row `t / rowDivisor`,
+    ///     so `rowDivisor: 2` is upstream's `repeat_interleave(2)` for fast speech.
+    ///   - targets: Non-blank labels, all below `vocabSize`.
+    /// - Returns: The label on each step and the log-probability of that
+    ///   label there, or nil when `frames < targets.count + repeats` or an id
+    ///   is out of range (where torchaudio raises).
+    static func forcedAlign(
         logProbs: [Float],
         frames: Int,
         vocabSize: Int,
         targets: [Int],
-        blankId: Int
-    ) -> [Int] {
-        guard frames > 0, !targets.isEmpty else { return [] }
-
+        blankId: Int,
+        rowDivisor: Int = 1
+    ) -> (labels: [Int], scores: [Float])? {
         let numTargets = targets.count
+        guard frames > 0, numTargets > 0, rowDivisor > 0, blankId >= 0, blankId < vocabSize else { return nil }
+        guard targets.allSatisfy({ $0 >= 0 && $0 < vocabSize && $0 != blankId }) else { return nil }
+        var repeats = 0
+        for i in 0..<(numTargets - 1) where targets[i] == targets[i + 1] { repeats += 1 }
+        guard frames >= numTargets + repeats else { return nil }
+        guard logProbs.count >= ((frames - 1) / rowDivisor + 1) * vocabSize else { return nil }
+
         let numStates = 2 * numTargets + 1
         var stateLabel = [Int](repeating: blankId, count: numStates)
-        for i in 0..<numTargets {
-            stateLabel[2 * i + 1] = targets[i]
-        }
+        for i in 0..<numTargets { stateLabel[2 * i + 1] = targets[i] }
 
         let negInf: Float = -.infinity
         var prev = [Float](repeating: negInf, count: numStates)
         var curr = [Float](repeating: negInf, count: numStates)
-        // Backpointer delta in {0, 1, 2} meaning previous state was s - delta.
+        // Backpointer delta in {0, 1, 2}: the previous state was s - delta.
         var backpointers = [UInt8](repeating: 0, count: frames * numStates)
 
-        prev[0] = logProbs[blankId]
-        if numStates > 1 {
-            prev[1] = logProbs[stateLabel[1]]
-        }
-
-        for t in 1..<frames {
-            let rowOffset = t * vocabSize
-            let bpOffset = t * numStates
-            for s in 0..<numStates {
-                let label = stateLabel[s]
-                var bestScore = prev[s]
-                var bestDelta: UInt8 = 0
-
-                if s >= 1 {
-                    let cand = prev[s - 1]
-                    if cand > bestScore {
-                        bestScore = cand
-                        bestDelta = 1
-                    }
-                }
-                if s >= 2 && label != blankId && label != stateLabel[s - 2] {
-                    let cand = prev[s - 2]
-                    if cand > bestScore {
-                        bestScore = cand
-                        bestDelta = 2
-                    }
-                }
-
-                curr[s] = bestScore.isFinite ? bestScore + logProbs[rowOffset + label] : negInf
-                backpointers[bpOffset + s] = bestDelta
+        // The reachable states shrink at both ends so the path can still complete.
+        var start = frames - (numTargets + repeats) > 0 ? 0 : 1
+        var end = numStates == 1 ? 1 : 2
+        logProbs.withUnsafeBufferPointer { lp in
+            @inline(__always) func logProb(_ t: Int, _ label: Int) -> Float {
+                lp[(t / rowDivisor) * vocabSize + label]
             }
-            swap(&prev, &curr)
+            for s in start..<end { prev[s] = logProb(0, stateLabel[s]) }
+            for t in 1..<max(frames, 1) {
+                if frames - t <= numTargets + repeats {
+                    if start % 2 == 1, targets[start / 2] != targets[start / 2 + 1] { start += 1 }
+                    start += 1
+                }
+                if t <= numTargets + repeats {
+                    if end % 2 == 0, end < 2 * numTargets, targets[end / 2 - 1] != targets[end / 2] { end += 1 }
+                    end += 1
+                }
+                for s in 0..<numStates { curr[s] = negInf }
+                let bpOffset = t * numStates
+                var startLoop = start
+                if start == 0 {
+                    curr[0] = prev[0] + logProb(t, blankId)
+                    backpointers[bpOffset] = 0
+                    startLoop = 1
+                }
+                for s in startLoop..<end {
+                    let label = stateLabel[s]
+                    let x0 = prev[s]
+                    let x1 = prev[s - 1]
+                    var x2 = negInf
+                    if s % 2 != 0, s != 1, targets[s / 2] != targets[s / 2 - 1] { x2 = prev[s - 2] }
+                    let best: Float
+                    let delta: UInt8
+                    if x2 > x1, x2 > x0 {
+                        best = x2
+                        delta = 2
+                    } else if x1 > x0, x1 > x2 {
+                        best = x1
+                        delta = 1
+                    } else {
+                        best = x0
+                        delta = 0
+                    }
+                    curr[s] = best + logProb(t, label)
+                    backpointers[bpOffset + s] = delta
+                }
+                swap(&prev, &curr)
+            }
         }
 
         var state = numStates - 1
-        if numStates >= 2 && prev[numStates - 2] > prev[numStates - 1] {
-            state = numStates - 2
-        }
-
+        if numStates >= 2, !(prev[numStates - 1] > prev[numStates - 2]) { state = numStates - 2 }
         var path = [Int](repeating: blankId, count: frames)
+        var scores = [Float](repeating: 0, count: frames)
         for t in stride(from: frames - 1, through: 0, by: -1) {
-            path[t] = stateLabel[state]
-            if t > 0 {
-                state -= Int(backpointers[t * numStates + state])
-            }
+            let label = stateLabel[state]
+            path[t] = label
+            scores[t] = logProbs[(t / rowDivisor) * vocabSize + label]
+            if t > 0 { state -= Int(backpointers[t * numStates + state]) }
         }
-        return path
+        return (path, scores)
     }
 
-    /// Collapse consecutive identical non-blank labels into half-open `[start, end)` spans,
-    /// matching `torchaudio.functional.merge_tokens`.
-    public static func mergeTokens(frameLabels: [Int], blankId: Int) -> [LabelSpan] {
+    /// `torchaudio.functional.merge_tokens`: consecutive identical non-blank
+    /// labels become one `[start, end)` span.
+    static func mergeTokens(frameLabels: [Int], blankId: Int) -> [LabelSpan] {
         var spans: [LabelSpan] = []
         var i = 0
         let count = frameLabels.count
@@ -616,24 +845,21 @@ public enum CohereWordAligner {
                 continue
             }
             var j = i + 1
-            while j < count && frameLabels[j] == label {
-                j += 1
-            }
+            while j < count && frameLabels[j] == label { j += 1 }
             spans.append(LabelSpan(label: label, start: i, end: j))
             i = j
         }
         return spans
     }
 
-    // MARK: - 10 ms word-boundary refinement DP
+    // MARK: - 10 ms word boundary refinement
 
-    /// Dynamic program placing start and end frames for every word such that
-    /// `start_0 < end_0 <= start_1 < end_1 <= ...`, each word is at least `minDuration`
-    /// frames long, and each boundary stays within `window` frames of its CTC anchor.
-    ///
-    /// Exact port of `_place_word_boundaries` from Hugging Face `transformers`
-    /// `processing_cohere_asr_v2.py`.
-    public static func placeWordBoundaries(
+    /// Upstream `_place_word_boundaries`: places `start_0 < end_0 <= start_1 <
+    /// end_1 <= ...`, every word at least `minDuration` frames long and every
+    /// boundary within `window` frames of its anchor, maximising the sum of
+    /// the boundary scores minus `penalty` per frame of distance. Among equal
+    /// running maxima the latest position wins. Nil when no placement fits.
+    static func placeWordBoundaries(
         startScores: [Double],
         endScores: [Double],
         anchors: [(Double, Double)],
@@ -641,137 +867,89 @@ public enum CohereWordAligner {
         penalty: Double,
         minDuration: Int
     ) -> [(Int, Int)]? {
-        guard !anchors.isEmpty else { return [] }
+        if anchors.isEmpty { return [] }
         let numPositions = startScores.count
         guard numPositions > 0, endScores.count == numPositions else { return nil }
-
         let unreachable = -1e18
-        let unreachableThreshold = unreachable / 2.0
 
         var previousStart = 0
-        var previousValues: [Double]?
+        var previousValues: [Double] = []
         var previousBest: [Double] = []
         var previousBestIndex: [Int] = []
-        var backpointers: [(start: Int, indices: [Int])?] = []
+        var backpointers: [(start: Int, index: [Int])?] = []
         backpointers.reserveCapacity(2 * anchors.count)
 
         for boundary in 0..<(2 * anchors.count) {
-            let isEnd = (boundary % 2 == 1)
-            let anchor = isEnd ? anchors[boundary / 2].1 : anchors[boundary / 2].0
-            let low = max(0, Int(floor(anchor - window)))
-            let high = min(numPositions - 1, Int(ceil(anchor + window)))
-            guard low <= high else { return nil }
-
+            let anchorPair = anchors[boundary / 2]
+            let anchor = boundary % 2 == 0 ? anchorPair.0 : anchorPair.1
+            let low = Int(max(0, floor(anchor - window)))
+            let high = Int(min(Double(numPositions - 1), ceil(anchor + window)))
+            if low > high { return nil }
             let count = high - low + 1
-            let baseScores = isEnd ? endScores : startScores
-            var values = [Double](repeating: unreachable, count: count)
+            let scoreSource = boundary % 2 == 0 ? startScores : endScores
+            var scores = [Double](repeating: 0, count: count)
+            for k in 0..<count {
+                let position = low + k
+                scores[k] = scoreSource[position] - penalty * abs(Double(position) - anchor)
+            }
 
-            if let prevVals = previousValues {
-                let gap = isEnd ? minDuration : 0
-                let prevLastIdx = prevVals.count - 1
-                var bpIndices = [Int](repeating: 0, count: count)
-                for offset in 0..<count {
-                    let pos = low + offset
-                    let score = baseScores[pos] - penalty * abs(Double(pos) - anchor)
-                    let latest = min(pos - gap, previousStart + prevLastIdx) - previousStart
-                    if latest >= 0 {
-                        let best = previousBest[latest]
-                        if best > unreachableThreshold {
-                            values[offset] = score + best
-                        }
-                        bpIndices[offset] = previousBestIndex[latest]
-                    }
-                }
-                backpointers.append((previousStart, bpIndices))
-            } else {
-                for offset in 0..<count {
-                    let pos = low + offset
-                    values[offset] = baseScores[pos] - penalty * abs(Double(pos) - anchor)
-                }
+            var values: [Double]
+            if previousValues.isEmpty {
+                values = scores
                 backpointers.append(nil)
-            }
-
-            var maxVal = unreachable
-            for v in values where v > maxVal { maxVal = v }
-            guard maxVal > unreachableThreshold else { return nil }
-
-            // Running prefix max; among equal maxima, prefer the latest position (`>=`).
-            var runBest = [Double](repeating: unreachable, count: count)
-            var runIdx = [Int](repeating: 0, count: count)
-            var curBest = values[0]
-            var curIdx = 0
-            runBest[0] = curBest
-            runIdx[0] = 0
-            for i in 1..<count {
-                if values[i] >= curBest {
-                    curBest = values[i]
-                    curIdx = i
+            } else {
+                // An end comes at least `minDuration` frames after its start, a start no earlier than the previous end.
+                let gap = boundary % 2 == 1 ? minDuration : 0
+                values = [Double](repeating: unreachable, count: count)
+                var index = [Int](repeating: 0, count: count)
+                let previousCount = previousValues.count
+                for k in 0..<count {
+                    let position = low + k
+                    var latest = min(position - gap, previousStart + previousCount - 1) - previousStart
+                    let reachable = latest >= 0
+                    latest = max(latest, 0)
+                    let best = reachable ? previousBest[latest] : unreachable
+                    if best > unreachable / 2 {
+                        values[k] = scores[k] + best
+                    }
+                    index[k] = reachable ? previousBestIndex[latest] : 0
                 }
-                runBest[i] = curBest
-                runIdx[i] = curIdx
+                backpointers.append((previousStart, index))
             }
-
+            guard let maxValue = values.max(), maxValue >= unreachable / 2 else { return nil }
             previousStart = low
             previousValues = values
-            previousBest = runBest
-            previousBestIndex = runIdx
-        }
-
-        guard let finalValues = previousValues else { return nil }
-        var bestOffset = 0
-        var bestFinal = finalValues[0]
-        for i in 1..<finalValues.count {
-            if finalValues[i] > bestFinal {
-                bestFinal = finalValues[i]
-                bestOffset = i
+            previousBest = [Double](repeating: 0, count: count)
+            previousBestIndex = [Int](repeating: 0, count: count)
+            var running = -Double.infinity
+            var runningIndex = 0
+            for k in 0..<count {
+                if values[k] >= running {
+                    running = values[k]
+                    runningIndex = k
+                }
+                previousBest[k] = running
+                previousBestIndex[k] = runningIndex
             }
         }
 
-        var position = previousStart + bestOffset
-        var path = [Int](repeating: 0, count: 2 * anchors.count)
-        path[2 * anchors.count - 1] = position
+        var bestK = 0
+        var bestValue = -Double.infinity
+        for (k, value) in previousValues.enumerated() where value > bestValue {
+            bestValue = value
+            bestK = k
+        }
+        var position = previousStart + bestK
+        var path = [position]
         var windowStart = previousStart
-        for boundary in stride(from: 2 * anchors.count - 1, through: 1, by: -1) {
+        for boundary in stride(from: 2 * anchors.count - 1, to: 0, by: -1) {
             guard let bp = backpointers[boundary] else { return nil }
-            position = bp.start + bp.indices[position - windowStart]
+            position = bp.start + bp.index[position - windowStart]
             windowStart = bp.start
-            path[boundary - 1] = position
+            path.append(position)
         }
-
+        path.reverse()
         return (0..<anchors.count).map { (path[2 * $0], path[2 * $0 + 1]) }
-    }
-
-    // MARK: - Multi-window stitching
-
-    /// Stitch per-window `TokenTiming` arrays produced by `transcribeLong` into one timeline.
-    ///
-    /// Non-overlapping windows (`.pauseAligned`, or sliding windows separated by a skipped silent
-    /// window) are concatenated directly. Overlapping `.sliding` windows reconcile their shared
-    /// boundary at the midpoint of the overlap so words spoken in the 5 s overlap are not duplicated.
-    public static func stitchWindowTimings(
-        _ windows: [(range: Range<Int>, timings: [TokenTiming])],
-        sampleRate: Int = CohereAsrConfig.sampleRate
-    ) -> [TokenTiming] {
-        var result: [TokenTiming] = []
-        var previousEndSample: Int?
-
-        for window in windows {
-            if let prevEnd = previousEndSample, prevEnd > window.range.lowerBound {
-                let midpoint = Double(window.range.lowerBound + prevEnd) / (2.0 * Double(sampleRate))
-                // Keep words from the previous window whose midpoint falls before the overlap midpoint,
-                // and words from the new window whose midpoint falls at or after it.
-                while let last = result.last, (last.startTime + last.endTime) * 0.5 >= midpoint {
-                    result.removeLast()
-                }
-                for timing in window.timings where (timing.startTime + timing.endTime) * 0.5 >= midpoint {
-                    result.append(timing)
-                }
-            } else {
-                result.append(contentsOf: window.timings)
-            }
-            previousEndSample = window.range.upperBound
-        }
-        return result
     }
 
     // MARK: - Helpers
@@ -781,7 +959,9 @@ public enum CohereWordAligner {
         x >= 0 ? -log1p(exp(-x)) : x - log1p(exp(x))
     }
 
-    /// Whether `text` should be timed token/character-by-character rather than split on spaces.
+    /// Whether to time per token rather than per space-separated word:
+    /// Japanese and Chinese, or, with the language detected, text whose
+    /// letters are mostly Han or kana (upstream `_is_chinese_or_japanese_script`).
     static func isNoSpaceText(_ text: String, language: CohereAsrConfig.Language?) -> Bool {
         if let language {
             return language.writesWithoutSpaces
@@ -802,11 +982,14 @@ public enum CohereWordAligner {
         return totalLetters > 0 && 2 * cjkOrKana > totalLetters
     }
 
+    /// Fallback word split when the caller has no decoder pieces: whitespace
+    /// for spaced text; one unit per Han/kana character, Latin runs kept
+    /// whole, for no-space text (upstream times the tokenizer's pieces, which
+    /// `CoherePipeline.alignmentUnits` derives from the decoded tokens).
     static func splitWords(_ text: String, noSpace: Bool) -> [String] {
         let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return [] }
         if noSpace {
-            // Split into individual CJK/kana characters while keeping contiguous ASCII/Latin runs together.
             var tokens: [String] = []
             var latinRun = ""
             for scalar in trimmed.unicodeScalars {
@@ -848,24 +1031,6 @@ public enum CohereWordAligner {
         default:
             return false
         }
-    }
-
-    private static func repeatInterleaveRows(_ input: [Float], frames: Int, cols: Int, factor: Int) -> [Float] {
-        var out = [Float](repeating: 0, count: frames * factor * cols)
-        input.withUnsafeBufferPointer { srcBuf in
-            out.withUnsafeMutableBufferPointer { dstBuf in
-                guard let srcBase = srcBuf.baseAddress, let dstBase = dstBuf.baseAddress else { return }
-                let rowBytes = cols * MemoryLayout<Float>.stride
-                for t in 0..<frames {
-                    let srcRow = srcBase.advanced(by: t * cols)
-                    for k in 0..<factor {
-                        let dstRow = dstBase.advanced(by: (t * factor + k) * cols)
-                        memcpy(dstRow, srcRow, rowBytes)
-                    }
-                }
-            }
-        }
-        return out
     }
 
     private static func unalignedWords(from mapped: [(word: String, labels: [Int])]) -> [UnalignedWord] {

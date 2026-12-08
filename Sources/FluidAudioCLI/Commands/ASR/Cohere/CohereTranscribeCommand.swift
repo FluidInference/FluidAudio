@@ -32,6 +32,8 @@ enum CohereTranscribeCommand {
         var chunking: CoherePipeline.ChunkingMode = .automatic
         var skipSilentWindows = false
         var maxConcurrency = 1
+        var printTimestamps = false
+        var wordTimestamps = true
 
         var i = 1
         while i < arguments.count {
@@ -132,6 +134,10 @@ enum CohereTranscribeCommand {
                 }
             case "--skip-silent":
                 skipSilentWindows = true
+            case "--timestamps", "-t":
+                printTimestamps = true
+            case "--no-word-timestamps":
+                wordTimestamps = false
             case "--concurrency":
                 if i + 1 < arguments.count, let v = Int(arguments[i + 1]) {
                     maxConcurrency = max(1, v)
@@ -197,7 +203,9 @@ enum CohereTranscribeCommand {
             repeatCount: repeatCount,
             chunking: chunking,
             skipSilentWindows: skipSilentWindows,
-            maxConcurrency: maxConcurrency
+            maxConcurrency: maxConcurrency,
+            wordTimestamps: wordTimestamps,
+            printTimestamps: printTimestamps
         )
     }
 
@@ -238,7 +246,9 @@ enum CohereTranscribeCommand {
         repeatCount: Int,
         chunking: CoherePipeline.ChunkingMode,
         skipSilentWindows: Bool,
-        maxConcurrency: Int
+        maxConcurrency: Int,
+        wordTimestamps: Bool,
+        printTimestamps: Bool
     ) async {
         guard #available(macOS 14, iOS 17, *) else {
             logger.error("Cohere mixed pipeline requires macOS 14 or later")
@@ -283,12 +293,23 @@ enum CohereTranscribeCommand {
                 decoderVariant: decoderVariant,
                 computeUnits: computeUnits.shared,
                 encoderComputeUnits: computeUnits.encoder,
-                decoderComputeUnits: computeUnits.decoder)
+                decoderComputeUnits: computeUnits.decoder,
+                wordTimestamps: wordTimestamps)
             let loadSecs = CFAbsoluteTimeGetCurrent() - loadStart
             logger.info("Models loaded in \(String(format: "%.2f", loadSecs))s")
             logger.info(
                 "Encoder compute: \(CoherePipeline.describe(models.encoderComputeUnits)), "
                     + "decoder compute: \(CoherePipeline.describe(models.decoderComputeUnits))")
+            if let alignment = models.alignment {
+                logger.info(
+                    "Word timestamps: on (\(alignment.vocabSize) CTC classes, heads on "
+                        + "\(CoherePipeline.describe(alignment.computeUnits)))")
+            } else if printTimestamps {
+                logger.warning(
+                    "--timestamps: no word timestamp heads loaded (03-2026 has none; for 2.0 the model dir "
+                        + "needs cohere_encoder_v2.mlmodelc, cohere_alignment_head.mlmodelc and alignment_tokenizer.json)"
+                )
+            }
             logFootprint("after load")
 
             let pipeline = CoherePipeline()
@@ -324,8 +345,19 @@ enum CohereTranscribeCommand {
             logger.info("COHERE TRANSCRIBE (fixed pipeline)")
             logger.info(String(repeating: "=", count: 60))
             print(result.text)
+            if printTimestamps, let words = result.wordTimings {
+                for word in words {
+                    print(String(format: "[%8.2f - %8.2f] %@", word.startTime, word.endTime, word.word))
+                }
+            }
             logger.info("")
             logger.info("Tokens generated: \(result.tokenIds.count)")
+            if let words = result.wordTimings {
+                logger.info("Words timed:      \(words.count)")
+                if let error = result.alignmentError {
+                    logger.warning("Alignment:        \(error)")
+                }
+            }
             logger.info("Decoder cache:    \(models.cacheLength) slots")
             if result.cappedWindows > 0 {
                 logger.warning(
@@ -333,6 +365,9 @@ enum CohereTranscribeCommand {
             }
             logger.info("Encoder time:  \(String(format: "%.3f", result.encoderSeconds))s")
             logger.info("Decoder time:  \(String(format: "%.3f", result.decoderSeconds))s")
+            if models.alignment != nil {
+                logger.info("Alignment time: \(String(format: "%.3f", result.alignmentSeconds))s")
+            }
             logger.info("Total time:    \(String(format: "%.3f", result.totalSeconds))s")
             logger.info("RTFx:          \(String(format: "%.2f", rtfx))x")
             logFootprint("after transcribe")
@@ -372,6 +407,8 @@ enum CohereTranscribeCommand {
                 cohere_decoder_cache_external_v2.mlmodelc  (v2 — static shapes, 108-slot cache)
                 cohere_decoder_cache_external.mlmodelc     (v1 — FP16 dynamic RangeDim)
                 vocab.json  (in --vocab-dir / --model-dir)
+              2.0 word timestamps (loaded when present, next to the encoder / vocab):
+                cohere_encoder_v2.mlmodelc, cohere_alignment_head.mlmodelc, alignment_tokenizer.json
 
             Decode options:
                 --model <id>                    Checkpoint the models were exported from:
@@ -397,6 +434,10 @@ enum CohereTranscribeCommand {
                                                  pause, pause:<maxSeconds>[:<searchSeconds>]
                 --skip-silent                   Skip windows whose peak stays below -60 dBFS
                 --concurrency <n>               Windows decoded at once (default: 1)
+
+            Word timestamps (Cohere Transcribe 2.0 / 2.0 Nano):
+                --timestamps, -t                Print one "[start - end] word" line per timed word
+                --no-word-timestamps            Do not load the word timestamp heads
 
             \(CohereComputeUnitsOption.usage)
 

@@ -226,14 +226,31 @@ final class CoherePipelineMaskTests: XCTestCase {
     }
 
     func testTranscribe2ReposShipOnlyTheV3DecoderWhateverTheVariant() {
+        // The 2.0 repos download the v2 encoder plus the word timestamp heads by default;
+        // "base" is the plain encoder set, and the 03-2026 decoder variants do not apply.
+        let timestamps = ModelNames.CohereTranscribe.requiredModelsWithWordTimestamps
+        XCTAssertEqual(
+            timestamps,
+            [
+                "cohere_encoder_v2.mlmodelc", "cohere_decoder_cache_external_v3.mlmodelc", "vocab.json",
+                "cohere_alignment_head.mlmodelc", "alignment_tokenizer.json",
+            ])
         for variant in [nil, "v1", "v2", "v3"] {
             XCTAssertEqual(
                 ModelNames.getRequiredModelNames(for: .cohereTranscribe2NanoCoreml, variant: variant),
-                ModelNames.CohereTranscribe.requiredModels, "variant \(variant ?? "nil")")
+                timestamps, "variant \(variant ?? "nil")")
             XCTAssertEqual(
                 ModelNames.getRequiredModelNames(for: .cohereTranscribe2Coreml, variant: variant),
-                ModelNames.CohereTranscribe.requiredModels, "variant \(variant ?? "nil")")
+                timestamps, "variant \(variant ?? "nil")")
         }
+        XCTAssertEqual(
+            ModelNames.getRequiredModelNames(for: .cohereTranscribe2NanoCoreml, variant: "base"),
+            ModelNames.CohereTranscribe.requiredModels)
+        XCTAssertFalse(ModelNames.CohereTranscribe.requiredModels.contains("cohere_alignment_head.mlmodelc"))
+        // The 03-2026 repo has no heads and keeps its decoder variants.
+        XCTAssertEqual(
+            ModelNames.getRequiredModelNames(for: .cohereTranscribeCoreml, variant: nil),
+            ModelNames.CohereTranscribe.requiredModels)
     }
 
     // MARK: - Mask fill, logits copy and argmax helpers behind the decode loop
