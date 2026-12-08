@@ -262,4 +262,83 @@ final class CohereLongFormTests: XCTestCase {
         }
         return Array(UnsafeBufferPointer(start: channel, count: Int(buffer.frameLength)))
     }
+
+    // MARK: - Silence gate, chunking modes and stitching
+
+    func testSilenceGateCatchesDigitalSilenceAndKeepsSpeech() throws {
+        XCTAssertTrue(CoherePipeline.isEffectivelySilent([Float](repeating: 0, count: 16_000 * 10)[...]))
+        XCTAssertTrue(CoherePipeline.isEffectivelySilent([Float]()[...]))
+        // Real speech stays, even attenuated to -40 dBFS; at -70 dBFS it is gone.
+        let speech = try loadSamples(fixtureURL(fixtures[2]))
+        XCTAssertFalse(CoherePipeline.isEffectivelySilent(speech[...]))
+        let quiet = speech.map { $0 * 0.01 }
+        XCTAssertFalse(CoherePipeline.isEffectivelySilent(quiet[...]))
+        let inaudible = speech.map { $0 * 0.0003 }
+        XCTAssertTrue(CoherePipeline.isEffectivelySilent(inaudible[...]))
+    }
+
+    func testChunkingModesResolveToTheMeasuredPauseGeometry() {
+        let sr = CohereAsrConfig.sampleRate
+        // .automatic: pause chunks only for a named spaceless language.
+        XCTAssertNil(CoherePipeline.pauseGeometry(for: .automatic, language: .english))
+        XCTAssertNil(CoherePipeline.pauseGeometry(for: .automatic, language: nil))
+        let ja = CoherePipeline.pauseGeometry(for: .automatic, language: .japanese)
+        XCTAssertEqual(ja?.maxSamples, Int(CohereAsrConfig.pauseChunkSeconds) * sr)
+        XCTAssertEqual(ja?.searchSamples, Int(CohereAsrConfig.pauseSearchSeconds) * sr)
+        // .pauseAligned() defaults to the same #1140 geometry, for any language.
+        XCTAssertEqual(CoherePipeline.ChunkingMode.pauseAligned(), .pauseAligned(maxSeconds: 20, searchSeconds: 10))
+        let en = CoherePipeline.pauseGeometry(for: .pauseAligned(), language: .english)
+        XCTAssertEqual(en?.maxSamples, ja?.maxSamples)
+        XCTAssertEqual(en?.searchSamples, ja?.searchSamples)
+        // Clamps: the chunk fits the encoder window, the search covers at most half of it.
+        let wide = CoherePipeline.pauseGeometry(for: .pauseAligned(maxSeconds: 100, searchSeconds: 90), language: nil)
+        XCTAssertEqual(wide?.maxSamples, 35 * sr)
+        XCTAssertEqual(wide?.searchSamples, Int(17.5 * Float(sr)))
+        let tiny = CoherePipeline.pauseGeometry(for: .pauseAligned(maxSeconds: 1, searchSeconds: 0), language: nil)
+        XCTAssertEqual(tiny?.maxSamples, 5 * sr)
+        XCTAssertEqual(tiny?.searchSamples, 1 * sr)
+        XCTAssertNil(CoherePipeline.pauseGeometry(for: .sliding, language: .japanese))
+    }
+
+    func testSlidingWindowRangesStepAndDropThePureOverlapTail() {
+        let window = 35
+        let hop = 30
+        XCTAssertEqual(
+            CoherePipeline.slidingWindowRanges(count: 100, windowSamples: window, hopSamples: hop),
+            [0..<35, 30..<65, 60..<95, 90..<100])
+        // A tail that is nothing but the previous window's 5-sample overlap is dropped...
+        XCTAssertEqual(
+            CoherePipeline.slidingWindowRanges(count: 65, windowSamples: window, hopSamples: hop),
+            [0..<35, 30..<65])
+        XCTAssertEqual(
+            CoherePipeline.slidingWindowRanges(count: 64, windowSamples: window, hopSamples: hop),
+            [0..<35, 30..<64])
+        // ...while one sample past the overlap keeps the window.
+        XCTAssertEqual(
+            CoherePipeline.slidingWindowRanges(count: 66, windowSamples: window, hopSamples: hop),
+            [0..<35, 30..<65, 60..<66])
+        XCTAssertEqual(CoherePipeline.slidingWindowRanges(count: 0, windowSamples: window, hopSamples: hop), [])
+    }
+
+    func testStitchMergesOverlappingWindowsAndConcatenatesTheRest() {
+        let a = [1, 2, 3, 4, 5, 6, 7, 8]
+        let b = [5, 6, 7, 8, 9, 10]
+        // Overlapping ranges: the common run [5,6,7,8] is the seam.
+        XCTAssertEqual(CoherePipeline.stitchTokens([(0..<35, a), (30..<65, b)]), [1, 2, 3, 4, 5, 6, 7, 8, 9, 10])
+        // Non-overlapping (pause chunks): plain concatenation, even with a common run.
+        XCTAssertEqual(CoherePipeline.stitchTokens([(0..<20, a), (20..<40, b)]), a + b)
+        // A gap left by a skipped window: concatenation, no merge.
+        XCTAssertEqual(CoherePipeline.stitchTokens([(0..<35, a), (60..<95, b)]), a + b)
+        XCTAssertEqual(CoherePipeline.stitchTokens([(0..<35, []), (30..<65, b)]), b)
+        XCTAssertEqual(CoherePipeline.stitchTokens([]), [])
+    }
+
+    func testSpacelessScriptDetection() {
+        XCTAssertTrue(CoherePipeline.looksSpaceless("ロスB数が小さいほど、磁気判定に関して星の活性が低下するわけです。"))
+        XCTAssertTrue(CoherePipeline.looksSpaceless("很多人认为他们并非恐龙因为他们有羽毛会飞。"))
+        XCTAssertFalse(CoherePipeline.looksSpaceless("Congress began funding the Obscenity Initiative."))
+        XCTAssertFalse(CoherePipeline.looksSpaceless("日本語 with a space"))
+        XCTAssertFalse(CoherePipeline.looksSpaceless("   "))
+        XCTAssertFalse(CoherePipeline.looksSpaceless("1234"))
+    }
 }

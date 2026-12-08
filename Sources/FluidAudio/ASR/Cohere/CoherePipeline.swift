@@ -672,6 +672,9 @@ public actor CoherePipeline {
     public struct TranscriptionResult: Sendable {
         public let text: String
         public let tokenIds: [Int]
+        /// Encoder time summed over the windows of this call. With
+        /// `transcribeLong(maxConcurrency:)` above 1 the windows overlap in
+        /// time, so this and `decoderSeconds` can exceed `totalSeconds`.
         public let encoderSeconds: Double
         public let decoderSeconds: Double
         public let totalSeconds: Double
@@ -705,6 +708,34 @@ public actor CoherePipeline {
         return max(0, min(maxNewTokens + promptCount - 1, cacheLength))
     }
 
+    /// Everything a window decode needs besides its audio, resolved once per call
+    /// so serial and concurrent windows run with identical settings.
+    struct WindowSettings: Sendable {
+        let prompt: [Int]
+        let budget: Int
+        let repetitionPenalty: Float
+        let noRepeatNgram: Int
+
+        init(
+            models: LoadedModels,
+            language: CohereAsrConfig.Language?,
+            transcriptMode: CohereAsrConfig.TranscriptMode,
+            maxNewTokens: Int?,
+            repetitionPenalty: Float?,
+            noRepeatNgram: Int?
+        ) throws {
+            prompt = try models.model.promptSequence(language: language, mode: transcriptMode)
+            budget = CoherePipeline.resolveMaxNewTokens(
+                requested: maxNewTokens, cacheLength: models.cacheLength, promptCount: prompt.count)
+            self.repetitionPenalty = repetitionPenalty ?? models.model.defaultRepetitionPenalty
+            self.noRepeatNgram = noRepeatNgram ?? models.model.defaultNoRepeatNgram
+            guard self.repetitionPenalty > 0 else {
+                throw CohereAsrError.invalidInput(
+                    "repetitionPenalty must be positive (1.0 disables it), got \(self.repetitionPenalty)")
+            }
+        }
+    }
+
     /// Transcribe up to 35 s of 16 kHz mono audio in one window.
     ///
     /// Omitting `language` means English on every model. Pass `nil` to let
@@ -723,16 +754,30 @@ public actor CoherePipeline {
         repetitionPenalty: Float? = nil,
         noRepeatNgram: Int? = nil
     ) async throws -> TranscriptionResult {
+        let settings = try WindowSettings(
+            models: models, language: language, transcriptMode: transcriptMode,
+            maxNewTokens: maxNewTokens, repetitionPenalty: repetitionPenalty, noRepeatNgram: noRepeatNgram)
+        return try await Self.transcribeWindow(
+            audio: audio, models: models, settings: settings, melConfig: melExtractor.config, label: nil)
+    }
+
+    /// Mel → encoder → cache-external decode → detokenize for one window of at
+    /// most 35 s. `transcribe` and every `transcribeLong` window, serial or
+    /// concurrent, go through here so they throw and log the same way. The
+    /// mel extractor is built per call from `melConfig` (the actor's own
+    /// instance cannot leave the actor; building one costs well under a
+    /// millisecond), so windows can run concurrently.
+    private static func transcribeWindow(
+        audio: [Float],
+        models: LoadedModels,
+        settings: WindowSettings,
+        melConfig: CohereMelSpectrogram.Config,
+        label: String?
+    ) async throws -> TranscriptionResult {
         let total0 = CFAbsoluteTimeGetCurrent()
-        let prompt = try models.model.promptSequence(language: language, mode: transcriptMode)
-        let penalty = repetitionPenalty ?? models.model.defaultRepetitionPenalty
-        let ngram = noRepeatNgram ?? models.model.defaultNoRepeatNgram
-        guard penalty > 0 else {
-            throw CohereAsrError.invalidInput("repetitionPenalty must be positive (1.0 disables it), got \(penalty)")
-        }
 
         // 1) Mel spectrogram + pad to 3500
-        let melOut = melExtractor.compute(audio: audio)
+        let melOut = CohereMelSpectrogram(config: melConfig).compute(audio: audio)
         let (paddedMel, featureLength) = CohereMelSpectrogram.padOrTruncate(
             mel: melOut.mel, validFrames: melOut.validFrames, fixedFrames: 3_500)
         guard featureLength > 0 else {
@@ -748,17 +793,13 @@ public actor CoherePipeline {
 
         // 3) Cache-external decode
         let dec0 = CFAbsoluteTimeGetCurrent()
-        let budget = Self.resolveMaxNewTokens(
-            requested: maxNewTokens,
-            cacheLength: models.cacheLength,
-            promptCount: prompt.count)
         let decoded = try await decodeCacheExternal(
             encoderHidden: encoderHidden,
             encoderValidFrames: encoderValid,
-            prompt: prompt,
-            maxNewTokens: budget,
-            repetitionPenalty: penalty,
-            noRepeatNgram: ngram,
+            prompt: settings.prompt,
+            maxNewTokens: settings.budget,
+            repetitionPenalty: settings.repetitionPenalty,
+            noRepeatNgram: settings.noRepeatNgram,
             decoder: models.decoder,
             numLayers: models.numDecoderLayers,
             kvHeads: models.numKVHeads,
@@ -767,14 +808,22 @@ public actor CoherePipeline {
             cacheDType: models.cacheDataType,
             useStaticSelfMask: models.decoderVariant.usesStaticSelfMask)
         let decoderSecs = CFAbsoluteTimeGetCurrent() - dec0
+        let prefix = label.map { "\($0): " } ?? ""
         if decoded.hitCap {
             pipelineLogger.warning(
-                "Window hit the \(budget)-token decode cap without EOS "
+                "\(prefix)Window hit the \(settings.budget)-token decode cap without EOS "
                     + "(\(models.cacheLength)-slot cache); trailing speech in this window was dropped.")
+        }
+        if let label {
+            pipelineLogger.debug(
+                "\(label): \(decoded.tokens.count) tokens, "
+                    + "encoder \(String(format: "%.2f", encoderSecs))s, "
+                    + "decoder \(String(format: "%.2f", decoderSecs))s"
+                    + (decoded.hitCap ? ", hit cap" : ""))
         }
 
         // 4) Detokenize
-        let text = Self.convertTokensToText(decoded.tokens, vocabulary: models.vocabulary)
+        let text = convertTokensToText(decoded.tokens, vocabulary: models.vocabulary)
 
         return TranscriptionResult(
             text: text,
@@ -787,24 +836,133 @@ public actor CoherePipeline {
 
     // MARK: Long-form (sliding-window over the 35 s single-chunk encoder)
 
-    /// Transcribe arbitrary-length audio by sliding the existing 35 s encoder
-    /// window with a 5 s overlap and merging adjacent chunks via token-level
-    /// longest-common-substring.
+    /// How `transcribeLong` cuts audio longer than one 35 s encoder window.
+    /// Audio that fits one window is decoded as one window whatever the mode.
+    public enum ChunkingMode: Sendable, Equatable {
+        /// `.pauseAligned()` for a named language written without spaces
+        /// (Japanese, Chinese), `.sliding` for everything else, including a
+        /// detected language. The default.
+        case automatic
+        /// 35 s windows every 30 s, stitched at the longest common token run
+        /// inside the 5 s overlap (upstream `overlap_chunk_second: 5`).
+        case sliding
+        /// Non-overlapping chunks of at most `maxSeconds` (clamped to 5...35),
+        /// each ending at the quietest 100 ms of the `searchSeconds` before
+        /// that limit (clamped to 1...maxSeconds/2). The defaults are the
+        /// values the Japanese/Chinese path was measured with in #1140. Long
+        /// multi-speaker recordings whose seams the sliding merge gets wrong
+        /// are the other use.
+        case pauseAligned(
+            maxSeconds: Float = CohereAsrConfig.pauseChunkSeconds,
+            searchSeconds: Float = CohereAsrConfig.pauseSearchSeconds)
+    }
+
+    /// Whether every sample stays below `peakThreshold` (default `1e-3`,
+    /// -60 dBFS). A peak gate rather than window RMS, so a brief quiet
+    /// utterance inside an otherwise silent window keeps the window.
+    public static func isEffectivelySilent(
+        _ samples: ArraySlice<Float>, peakThreshold: Float = 1e-3
+    ) -> Bool {
+        guard !samples.isEmpty else { return true }
+        var peak: Float = 0
+        samples.withUnsafeBufferPointer { buf in
+            guard let base = buf.baseAddress else { return }
+            vDSP_maxmgv(base, 1, &peak, vDSP_Length(buf.count))
+        }
+        return peak < peakThreshold
+    }
+
+    /// Pause-chunk geometry for `mode` and `language`, in samples after the
+    /// clamps; `nil` means sliding windows.
+    static func pauseGeometry(
+        for mode: ChunkingMode, language: CohereAsrConfig.Language?,
+        sampleRate: Int = CohereAsrConfig.sampleRate
+    ) -> (maxSamples: Int, searchSamples: Int)? {
+        switch mode {
+        case .automatic:
+            guard let language, language.writesWithoutSpaces else { return nil }
+            return pauseGeometry(for: .pauseAligned(), language: language, sampleRate: sampleRate)
+        case .sliding:
+            return nil
+        case .pauseAligned(let maxSeconds, let searchSeconds):
+            let maxS = min(max(5.0, maxSeconds), CohereAsrConfig.maxAudioSeconds)
+            let searchS = min(max(1.0, searchSeconds), maxS * 0.5)
+            return (Int(maxS * Float(sampleRate)), Int(searchS * Float(sampleRate)))
+        }
+    }
+
+    /// `windowSamples`-long windows every `hopSamples` over `count` samples.
+    /// A final window that would hold nothing but the previous window's
+    /// overlap is dropped.
+    static func slidingWindowRanges(count: Int, windowSamples: Int, hopSamples: Int) -> [Range<Int>] {
+        var ranges: [Range<Int>] = []
+        var start = 0
+        while start < count {
+            let end = min(start + windowSamples, count)
+            if !ranges.isEmpty, end - start <= windowSamples - hopSamples { break }
+            ranges.append(start..<end)
+            if end >= count { break }
+            start += hopSamples
+        }
+        return ranges
+    }
+
+    /// Join per-window token streams in order. Windows that share audio are
+    /// merged at the longest common token run in the overlap
+    /// (`mergeTokenStreams`); windows that do not (pause chunks, or sliding
+    /// windows separated by a skipped silent window) are concatenated, since
+    /// the merge heuristic would otherwise cut speech at a chance repeat.
+    static func stitchTokens(_ windows: [(range: Range<Int>, tokens: [Int])]) -> [Int] {
+        var out: [Int] = []
+        var previousEnd: Int?
+        for window in windows {
+            if let previousEnd, previousEnd > window.range.lowerBound {
+                out = mergeTokenStreams(prefix: out, suffix: window.tokens)
+            } else {
+                out += window.tokens
+            }
+            previousEnd = window.range.upperBound
+        }
+        return out
+    }
+
+    /// Whether `text` reads as a script written without spaces: it has
+    /// Han, Hiragana or Katakana characters and no internal whitespace.
+    static func looksSpaceless(_ text: String) -> Bool {
+        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty, trimmed.rangeOfCharacter(from: .whitespacesAndNewlines) == nil else { return false }
+        return trimmed.unicodeScalars.contains { scalar in
+            switch scalar.value {
+            case 0x3040...0x30FF, 0x3400...0x4DBF, 0x4E00...0x9FFF, 0xF900...0xFAFF, 0xFF66...0xFF9F:
+                return true
+            default:
+                return false
+            }
+        }
+    }
+
+    /// Transcribe arbitrary-length audio.
     ///
-    /// Audio ≤ `CohereAsrConfig.maxAudioSeconds` short-circuits to the
-    /// single-chunk `transcribe()` path and is byte-identical to it. Longer
-    /// audio is split at `chunkHopSeconds = maxAudioSeconds − chunkOverlapSeconds`
-    /// hops; chunk windows of `maxAudioSeconds` are decoded independently and
-    /// stitched. Encoder/decoder/total seconds are summed across chunks.
+    /// Audio that fits one 35 s encoder window is decoded as one window and
+    /// is byte-identical to `transcribe()`, whatever `chunking` says. Longer
+    /// audio is cut per `chunking`: by default 35 s windows every 30 s whose
+    /// 5 s overlap is stitched at the longest common token run (upstream
+    /// `overlap_chunk_second: 5`), or, for a named Japanese or Chinese,
+    /// non-overlapping chunks of at most 20 s that end at pauses, because the
+    /// sliding window loses whole sentences there (#1140). Each window gets
+    /// its own encoder pass (fixed `[1, 128, 3500]` mel) and a fresh decoder
+    /// cache.
     ///
-    /// Mirrors the upstream Python pipeline's `overlap_chunk_second: 5`. No
-    /// model changes — the encoder still sees a fixed `[1, 128, 3500]` mel and
-    /// the decoder cache is reset per chunk.
+    /// `skipSilentWindows` drops windows whose peak stays below -60 dBFS
+    /// (`isEffectivelySilent`) before they reach the encoder; neighbours of a
+    /// skipped window are concatenated, not merged. `maxConcurrency` runs that
+    /// many windows at once through the shared encoder and decoder; with
+    /// values above 1 the `encoderSeconds` / `decoderSeconds` sums cover
+    /// overlapping time and can exceed `totalSeconds`.
     ///
-    /// Languages written without spaces (Japanese, Chinese) take a different
-    /// path: the audio is cut into non-overlapping chunks of at most
-    /// `pauseChunkSeconds` that start and end at pauses, and the chunk texts
-    /// are joined. The sliding window loses whole sentences there (#1140).
+    /// Text: pause chunks of a language written without spaces (named, or
+    /// detected when every chunk reads as Han or kana) are joined directly;
+    /// otherwise the stitched tokens are detokenized.
     public func transcribeLong(
         audio: [Float],
         models: LoadedModels,
@@ -812,162 +970,149 @@ public actor CoherePipeline {
         transcriptMode: CohereAsrConfig.TranscriptMode = .verbatim,
         maxNewTokens: Int? = nil,
         repetitionPenalty: Float? = nil,
-        noRepeatNgram: Int? = nil
+        noRepeatNgram: Int? = nil,
+        chunking: ChunkingMode = .automatic,
+        skipSilentWindows: Bool = false,
+        maxConcurrency: Int = 1
     ) async throws -> TranscriptionResult {
         let total0 = CFAbsoluteTimeGetCurrent()
+        let settings = try WindowSettings(
+            models: models, language: language, transcriptMode: transcriptMode,
+            maxNewTokens: maxNewTokens, repetitionPenalty: repetitionPenalty, noRepeatNgram: noRepeatNgram)
 
         let sr = CohereAsrConfig.sampleRate
-        let chunkSamples = Int(CohereAsrConfig.maxAudioSeconds) * sr
+        let windowSamples = Int(CohereAsrConfig.maxAudioSeconds) * sr
         let hopSamples = Int(CohereAsrConfig.chunkHopSeconds) * sr
 
-        // Short audio: pass through unchanged.
-        if audio.count <= chunkSamples {
-            return try await transcribe(
-                audio: audio,
-                models: models,
-                language: language,
-                transcriptMode: transcriptMode,
-                maxNewTokens: maxNewTokens,
-                repetitionPenalty: repetitionPenalty,
-                noRepeatNgram: noRepeatNgram)
+        // One window is one window, whatever the mode.
+        if audio.count <= windowSamples {
+            if skipSilentWindows, Self.isEffectivelySilent(audio[...]) {
+                return Self.emptyResult(since: total0)
+            }
+            return try await Self.transcribeWindow(
+                audio: audio, models: models, settings: settings, melConfig: melExtractor.config, label: nil)
         }
 
         // Language detection (`nil`) cannot tell a spaceless script apart, so
-        // detected Japanese/Chinese takes the sliding window, which loses
-        // sentences on long read speech (#1140). Name the language to get the
-        // pause-aligned chunks.
-        if language == nil {
+        // detected Japanese/Chinese takes the sliding window under
+        // `.automatic`; name the language, or pass `.pauseAligned()`.
+        if language == nil, chunking == .automatic {
             pipelineLogger.info(
                 "Long audio with language detection uses the 35 s sliding window; "
-                    + "pass .japanese or .chinese explicitly for pause-aligned chunks (#1140).")
-        }
-        if let language, language.writesWithoutSpaces {
-            return try await transcribePauseChunks(
-                audio: audio,
-                models: models,
-                language: language,
-                transcriptMode: transcriptMode,
-                maxNewTokens: maxNewTokens,
-                repetitionPenalty: repetitionPenalty,
-                noRepeatNgram: noRepeatNgram,
-                startTime: total0)
+                    + "pass .japanese or .chinese, or chunking: .pauseAligned(), for pause-aligned chunks (#1140).")
         }
 
-        var mergedTokens: [Int] = []
+        let pause = Self.pauseGeometry(for: chunking, language: language)
+        var ranges: [Range<Int>]
+        if let pause {
+            ranges = Self.pauseAlignedChunks(
+                audio,
+                maxChunkSamples: pause.maxSamples,
+                searchSamples: pause.searchSamples,
+                windowSamples: CohereAsrConfig.pauseEnergyWindowSamples)
+        } else {
+            ranges = Self.slidingWindowRanges(count: audio.count, windowSamples: windowSamples, hopSamples: hopSamples)
+        }
+        if skipSilentWindows {
+            let kept = ranges.filter { !Self.isEffectivelySilent(audio[$0]) }
+            if kept.count < ranges.count {
+                pipelineLogger.info("Skipped \(ranges.count - kept.count) silent window(s) of \(ranges.count).")
+            }
+            ranges = kept
+            if ranges.isEmpty { return Self.emptyResult(since: total0) }
+        }
+
+        let windows = try await Self.decodeWindows(
+            ranges, of: audio, models: models, settings: settings,
+            melConfig: melExtractor.config, maxConcurrency: maxConcurrency)
+
         var encoderSecs: Double = 0
         var decoderSecs: Double = 0
         var cappedWindows = 0
-        var start = 0
-        var chunkIndex = 0
+        for window in windows {
+            encoderSecs += window.result.encoderSeconds
+            decoderSecs += window.result.decoderSeconds
+            cappedWindows += window.result.cappedWindows
+        }
+        let tokens = Self.stitchTokens(windows.map { ($0.range, $0.result.tokenIds) })
 
-        while start < audio.count {
-            let end = min(start + chunkSamples, audio.count)
-            let chunk = Array(audio[start..<end])
-
-            // Don't bother decoding a final tail of pure overlap — the previous
-            // chunk already covered it.
-            if chunkIndex > 0, (end - start) <= (chunkSamples - hopSamples) {
-                break
-            }
-
-            let result = try await transcribe(
-                audio: chunk,
-                models: models,
-                language: language,
-                transcriptMode: transcriptMode,
-                maxNewTokens: maxNewTokens,
-                repetitionPenalty: repetitionPenalty,
-                noRepeatNgram: noRepeatNgram)
-
-            encoderSecs += result.encoderSeconds
-            decoderSecs += result.decoderSeconds
-            cappedWindows += result.cappedWindows
-            pipelineLogger.debug(
-                "Window \(chunkIndex) [\(start / sr)s, \(end / sr)s): \(result.tokenIds.count) tokens, "
-                    + "encoder \(String(format: "%.2f", result.encoderSeconds))s, "
-                    + "decoder \(String(format: "%.2f", result.decoderSeconds))s"
-                    + (result.cappedWindows > 0 ? ", hit cap" : ""))
-
-            mergedTokens = Self.mergeTokenStreams(prefix: mergedTokens, suffix: result.tokenIds)
-
-            chunkIndex += 1
-            if end >= audio.count { break }
-            start += hopSamples
+        let text: String
+        let texts = windows.map { $0.result.text.trimmingCharacters(in: .whitespacesAndNewlines) }
+        let spaceless = language?.writesWithoutSpaces ?? texts.filter { !$0.isEmpty }.allSatisfy(Self.looksSpaceless)
+        if pause != nil, spaceless {
+            // The SentencePiece `▁` that opens each chunk would otherwise turn
+            // into a space inside a script that has none.
+            text = texts.filter { !$0.isEmpty }.joined()
+        } else {
+            text = Self.convertTokensToText(tokens, vocabulary: models.vocabulary)
         }
 
-        let text = Self.convertTokensToText(mergedTokens, vocabulary: models.vocabulary)
         return TranscriptionResult(
             text: text,
-            tokenIds: mergedTokens,
+            tokenIds: tokens,
             encoderSeconds: encoderSecs,
             decoderSeconds: decoderSecs,
             totalSeconds: CFAbsoluteTimeGetCurrent() - total0,
             cappedWindows: cappedWindows)
     }
 
-    /// Long-form path for languages written without spaces: decode
-    /// non-overlapping chunks that start and end at pauses, and join their
-    /// texts with no separator.
-    ///
-    /// The 35 s sliding window loses whole sentences of Japanese read speech:
-    /// a window that starts a few seconds into an utterance makes the decoder
-    /// skip ahead to a later sentence and stop, and windows holding several
-    /// sentences drop some. Upstream PyTorch does the same on those windows.
-    /// Chunks of at most `pauseChunkSeconds` cut at the quietest point of the
-    /// `pauseSearchSeconds` before that limit keep almost every sentence (#1140).
-    private func transcribePauseChunks(
-        audio: [Float],
+    private static func emptyResult(since start: CFAbsoluteTime) -> TranscriptionResult {
+        TranscriptionResult(
+            text: "", tokenIds: [], encoderSeconds: 0, decoderSeconds: 0,
+            totalSeconds: CFAbsoluteTimeGetCurrent() - start, cappedWindows: 0)
+    }
+
+    /// Decode `ranges` of `audio` through `transcribeWindow`, at most
+    /// `maxConcurrency` at a time, returning the results in range order. Mel
+    /// runs inside each task alongside the other windows' encoder and decoder
+    /// work. An error in one window cancels the rest; so does cancelling the
+    /// calling task.
+    private static func decodeWindows(
+        _ ranges: [Range<Int>],
+        of audio: [Float],
         models: LoadedModels,
-        language: CohereAsrConfig.Language,
-        transcriptMode: CohereAsrConfig.TranscriptMode,
-        maxNewTokens: Int?,
-        repetitionPenalty: Float?,
-        noRepeatNgram: Int?,
-        startTime: CFAbsoluteTime
-    ) async throws -> TranscriptionResult {
-        let sr = CohereAsrConfig.sampleRate
-        let chunks = Self.pauseAlignedChunks(
-            audio,
-            maxChunkSamples: Int(CohereAsrConfig.pauseChunkSeconds * Float(sr)),
-            searchSamples: Int(CohereAsrConfig.pauseSearchSeconds * Float(sr)),
-            windowSamples: CohereAsrConfig.pauseEnergyWindowSamples)
+        settings: WindowSettings,
+        melConfig: CohereMelSpectrogram.Config,
+        maxConcurrency: Int
+    ) async throws -> [(range: Range<Int>, result: TranscriptionResult)] {
+        let width = max(1, min(maxConcurrency, ranges.count))
+        let sr = Double(CohereAsrConfig.sampleRate)
+        var results = [TranscriptionResult?](repeating: nil, count: ranges.count)
 
-        var tokens: [Int] = []
-        var texts: [String] = []
-        var encoderSecs: Double = 0
-        var decoderSecs: Double = 0
-        var cappedWindows = 0
-        for (index, range) in chunks.enumerated() {
-            let result = try await transcribe(
-                audio: Array(audio[range]),
-                models: models,
-                language: language,
-                transcriptMode: transcriptMode,
-                maxNewTokens: maxNewTokens,
-                repetitionPenalty: repetitionPenalty,
-                noRepeatNgram: noRepeatNgram)
-
-            encoderSecs += result.encoderSeconds
-            decoderSecs += result.decoderSeconds
-            cappedWindows += result.cappedWindows
-            pipelineLogger.debug(
-                "Chunk \(index) [\(String(format: "%.2f", Double(range.lowerBound) / Double(sr)))s, "
-                    + "\(String(format: "%.2f", Double(range.upperBound) / Double(sr)))s): "
-                    + "\(result.tokenIds.count) tokens"
-                    + (result.cappedWindows > 0 ? ", hit cap" : ""))
-
-            tokens += result.tokenIds
-            let text = result.text.trimmingCharacters(in: .whitespacesAndNewlines)
-            if !text.isEmpty { texts.append(text) }
+        try await withThrowingTaskGroup(of: (Int, TranscriptionResult).self) { group in
+            var next = 0
+            func addNext() {
+                guard next < ranges.count else { return }
+                let index = next
+                next += 1
+                let range = ranges[index]
+                let chunk = Array(audio[range])
+                let label = String(
+                    format: "Window %d [%.2fs, %.2fs)", index, Double(range.lowerBound) / sr,
+                    Double(range.upperBound) / sr)
+                _ = group.addTaskUnlessCancelled {
+                    try Task.checkCancellation()
+                    let result = try await transcribeWindow(
+                        audio: chunk, models: models, settings: settings, melConfig: melConfig, label: label)
+                    return (index, result)
+                }
+            }
+            for _ in 0..<width { addNext() }
+            while let (index, result) = try await group.next() {
+                results[index] = result
+                addNext()
+            }
         }
 
-        return TranscriptionResult(
-            text: texts.joined(),
-            tokenIds: tokens,
-            encoderSeconds: encoderSecs,
-            decoderSeconds: decoderSecs,
-            totalSeconds: CFAbsoluteTimeGetCurrent() - startTime,
-            cappedWindows: cappedWindows)
+        var out: [(range: Range<Int>, result: TranscriptionResult)] = []
+        out.reserveCapacity(ranges.count)
+        for (range, result) in zip(ranges, results) {
+            guard let result else {
+                throw CohereAsrError.decodingFailed("Window \(range) was not decoded (cancelled).")
+            }
+            out.append((range, result))
+        }
+        return out
     }
 
     /// Cut `audio` into contiguous, non-overlapping chunks of at most
@@ -1101,7 +1246,7 @@ public actor CoherePipeline {
 
     // MARK: Encoder
 
-    private func runEncoder(
+    private static func runEncoder(
         paddedMel: [[Float]], featureLength: Int, encoder: MLModel, model: CohereAsrConfig.Model
     ) async throws -> (hidden: MLMultiArray, encoderValidFrames: Int) {
         let nMels = CohereAsrConfig.numMelBins
@@ -1151,7 +1296,7 @@ public actor CoherePipeline {
         let hitCap: Bool
     }
 
-    private func decodeCacheExternal(
+    private static func decodeCacheExternal(
         encoderHidden: MLMultiArray,
         encoderValidFrames: Int,
         prompt: [Int],
