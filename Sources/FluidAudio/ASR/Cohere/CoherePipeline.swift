@@ -1370,8 +1370,11 @@ public actor CoherePipeline {
         struct PingPongState {
             let providers: [MLDictionaryFeatureProvider]
             let options: [MLPredictionOptions]
+            /// Per parity, the k then v arrays `options[parity].outputBackings` ask
+            /// Core ML to write: the bank the other parity reads.
+            let writeBanks: [[MLMultiArray]]
         }
-        let pingPong: PingPongState?
+        var pingPong: PingPongState?
         var kCaches: [MLMultiArray] = []
         var vCaches: [MLMultiArray] = []
         if useStaticSelfMask, cacheDType == .float16, let staticSelfMaskVal,
@@ -1414,7 +1417,8 @@ public actor CoherePipeline {
                     try MLDictionaryFeatureProvider(dictionary: in0),
                     try MLDictionaryFeatureProvider(dictionary: in1),
                 ],
-                options: [opts0, opts1])
+                options: [opts0, opts1],
+                writeBanks: [bank1K + bank1V, bank0K + bank0V])
         } else {
             pingPong = nil
             kCaches.reserveCapacity(numLayers)
@@ -1444,11 +1448,35 @@ public actor CoherePipeline {
             posIdPtr[0] = Int32(step)
 
             let out: MLFeatureProvider
-            if let pingPong, let mask = staticSelfMask {
+            if let state = pingPong, let mask = staticSelfMask {
                 Self.fill(mask, range: step..<(step + 1), with: 0)
                 let parity = step & 1
                 out = try autoreleasepool {
-                    try decoder.prediction(from: pingPong.providers[parity], options: pingPong.options[parity])
+                    try decoder.prediction(from: state.providers[parity], options: state.options[parity])
+                }
+                // `outputBackings` is a request: when Core ML cannot write an output
+                // into the given array it allocates its own, and the next step would
+                // read a bank that was never written. Check every cache output landed
+                // in its bank; otherwise carry the returned caches and finish the
+                // window on the per-step path.
+                let outputs = kOutNames + vOutNames
+                var honoured = true
+                var returned: [MLMultiArray] = []
+                returned.reserveCapacity(outputs.count)
+                for (name, bank) in zip(outputs, state.writeBanks[parity]) {
+                    guard let array = out.featureValue(for: name)?.multiArrayValue else {
+                        throw CohereAsrError.decodingFailed("Missing updated cache \(name)")
+                    }
+                    returned.append(array)
+                    if array !== bank, array.pixelBuffer !== bank.pixelBuffer { honoured = false }
+                }
+                if !honoured {
+                    pipelineLogger.info(
+                        "Core ML did not write the KV caches into their IOSurface backings at step \(step); "
+                            + "finishing the window with per-step cache outputs.")
+                    kCaches = Array(returned[0..<numLayers])
+                    vCaches = Array(returned[numLayers...])
+                    pingPong = nil
                 }
             } else {
                 let selfMaskVal: MLFeatureValue
@@ -1561,10 +1589,12 @@ public actor CoherePipeline {
                 kCFAllocatorDefault, width, height, kCVPixelFormatType_OneComponent16Half, attrs, &pb)
             guard status == kCVReturnSuccess, let pb else { return nil }
             if zero {
-                CVPixelBufferLockBaseAddress(pb, [])
-                if let base = CVPixelBufferGetBaseAddress(pb) {
-                    memset(base, 0, CVPixelBufferGetBytesPerRow(pb) * height)
-                }
+                // A bank that could not be zeroed must not be reported as zeroed: the
+                // caller then takes the per-step path instead of decoding from garbage.
+                guard CVPixelBufferLockBaseAddress(pb, []) == kCVReturnSuccess,
+                    let base = CVPixelBufferGetBaseAddress(pb)
+                else { return nil }
+                memset(base, 0, CVPixelBufferGetBytesPerRow(pb) * height)
                 CVPixelBufferUnlockBaseAddress(pb, [])
             }
             result.append(MLMultiArray(pixelBuffer: pb, shape: shape))
