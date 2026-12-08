@@ -1,5 +1,8 @@
 import Accelerate
 @preconcurrency import CoreML
+#if canImport(CoreVideo)
+import CoreVideo
+#endif
 import Foundation
 
 // Self-contained Cohere Transcribe pipeline (cache-external decoder):
@@ -1318,19 +1321,6 @@ public actor CoherePipeline {
             NSNumber(value: headDim),
         ]
 
-        var kCaches: [MLMultiArray] = []
-        var vCaches: [MLMultiArray] = []
-        kCaches.reserveCapacity(numLayers)
-        vCaches.reserveCapacity(numLayers)
-        for _ in 0..<numLayers {
-            let k = try MLMultiArray(shape: cacheShape, dataType: cacheDType)
-            let v = try MLMultiArray(shape: cacheShape, dataType: cacheDType)
-            Self.zeroFill(k)
-            Self.zeroFill(v)
-            kCaches.append(k)
-            vCaches.append(v)
-        }
-
         let encoderSeqLen = encoderHidden.shape[1].intValue
         let crossMask = try Self.buildCrossAttentionMask(
             encoderSeqLen: encoderSeqLen,
@@ -1347,8 +1337,6 @@ public actor CoherePipeline {
             maxNewTokens: maxNewTokens, promptCount: prompt.count, cacheLength: cacheLength)
 
         // Reuse fixed-shape scalar inputs and feature wrappers across steps.
-        // KV caches intentionally stay as Core ML output objects (ANE-resident IOSurfaces)
-        // rather than CPU outputBackings to avoid per-step ANE->CPU copies.
         let inputId = try MLMultiArray(shape: [1, 1], dataType: .int32)
         let positionId = try MLMultiArray(shape: [1, 1], dataType: .int32)
         let inputIdPtr = inputId.dataPointer.bindMemory(to: Int32.self, capacity: 1)
@@ -1376,6 +1364,75 @@ public actor CoherePipeline {
             staticSelfMaskVal = nil
         }
 
+        // For static FP16 decoders, allocate two ping-pong banks of IOSurface-backed KV caches
+        // and bind them via `MLPredictionOptions.outputBackings` so ANE writes directly in place
+        // with zero per-step IOSurface or feature-provider allocations.
+        struct PingPongState {
+            let providers: [MLDictionaryFeatureProvider]
+            let options: [MLPredictionOptions]
+            /// Per parity, the k then v arrays `options[parity].outputBackings` ask
+            /// Core ML to write: the bank the other parity reads.
+            let writeBanks: [[MLMultiArray]]
+        }
+        var pingPong: PingPongState?
+        var kCaches: [MLMultiArray] = []
+        var vCaches: [MLMultiArray] = []
+        if useStaticSelfMask, cacheDType == .float16, let staticSelfMaskVal,
+            let bank0K = Self.makeIOSurfaceCaches(
+                count: numLayers, kvHeads: kvHeads, cacheLength: cacheLength, headDim: headDim, zero: true),
+            let bank0V = Self.makeIOSurfaceCaches(
+                count: numLayers, kvHeads: kvHeads, cacheLength: cacheLength, headDim: headDim, zero: true),
+            let bank1K = Self.makeIOSurfaceCaches(
+                count: numLayers, kvHeads: kvHeads, cacheLength: cacheLength, headDim: headDim, zero: false),
+            let bank1V = Self.makeIOSurfaceCaches(
+                count: numLayers, kvHeads: kvHeads, cacheLength: cacheLength, headDim: headDim, zero: false)
+        {
+            var in0: [String: MLFeatureValue] = [
+                "input_id": inputIdVal,
+                "position_id": positionIdVal,
+                "encoder_hidden_states": encHiddenVal,
+                "cross_attention_mask": crossMaskVal,
+                "attention_mask": staticSelfMaskVal,
+            ]
+            var in1 = in0
+            var back0: [String: Any] = [:]
+            var back1: [String: Any] = [:]
+            for i in 0..<numLayers {
+                in0[kInNames[i]] = MLFeatureValue(multiArray: bank0K[i])
+                in0[vInNames[i]] = MLFeatureValue(multiArray: bank0V[i])
+                back0[kOutNames[i]] = bank1K[i]
+                back0[vOutNames[i]] = bank1V[i]
+
+                in1[kInNames[i]] = MLFeatureValue(multiArray: bank1K[i])
+                in1[vInNames[i]] = MLFeatureValue(multiArray: bank1V[i])
+                back1[kOutNames[i]] = bank0K[i]
+                back1[vOutNames[i]] = bank0V[i]
+            }
+            let opts0 = MLPredictionOptions()
+            opts0.outputBackings = back0
+            let opts1 = MLPredictionOptions()
+            opts1.outputBackings = back1
+            pingPong = PingPongState(
+                providers: [
+                    try MLDictionaryFeatureProvider(dictionary: in0),
+                    try MLDictionaryFeatureProvider(dictionary: in1),
+                ],
+                options: [opts0, opts1],
+                writeBanks: [bank1K + bank1V, bank0K + bank0V])
+        } else {
+            pingPong = nil
+            kCaches.reserveCapacity(numLayers)
+            vCaches.reserveCapacity(numLayers)
+            for _ in 0..<numLayers {
+                let k = try MLMultiArray(shape: cacheShape, dataType: cacheDType)
+                let v = try MLMultiArray(shape: cacheShape, dataType: cacheDType)
+                Self.zeroFill(k)
+                Self.zeroFill(v)
+                kCaches.append(k)
+                vCaches.append(v)
+            }
+        }
+
         // Mirrors the guards inside applyRepetitionPenalty / applyNoRepeatNgram,
         // so the fast path is taken exactly when both helpers would be no-ops.
         let needsPenalties = repetitionPenalty != 1.0 || noRepeatNgram > 0
@@ -1390,34 +1447,66 @@ public actor CoherePipeline {
             inputIdPtr[0] = Int32(currentToken)
             posIdPtr[0] = Int32(step)
 
-            let selfMaskVal: MLFeatureValue
-            if let mask = staticSelfMask, let val = staticSelfMaskVal {
-                // Slot `step` is written this step; every earlier slot is already open.
+            let out: MLFeatureProvider
+            if let state = pingPong, let mask = staticSelfMask {
                 Self.fill(mask, range: step..<(step + 1), with: 0)
-                selfMaskVal = val
+                let parity = step & 1
+                out = try autoreleasepool {
+                    try decoder.prediction(from: state.providers[parity], options: state.options[parity])
+                }
+                // `outputBackings` is a request: when Core ML cannot write an output
+                // into the given array it allocates its own, and the next step would
+                // read a bank that was never written. Check every cache output landed
+                // in its bank; otherwise carry the returned caches and finish the
+                // window on the per-step path.
+                let outputs = kOutNames + vOutNames
+                var honoured = true
+                var returned: [MLMultiArray] = []
+                returned.reserveCapacity(outputs.count)
+                for (name, bank) in zip(outputs, state.writeBanks[parity]) {
+                    guard let array = out.featureValue(for: name)?.multiArrayValue else {
+                        throw CohereAsrError.decodingFailed("Missing updated cache \(name)")
+                    }
+                    returned.append(array)
+                    if array !== bank, array.pixelBuffer !== bank.pixelBuffer { honoured = false }
+                }
+                if !honoured {
+                    pipelineLogger.info(
+                        "Core ML did not write the KV caches into their IOSurface backings at step \(step); "
+                            + "finishing the window with per-step cache outputs.")
+                    kCaches = Array(returned[0..<numLayers])
+                    vCaches = Array(returned[numLayers...])
+                    pingPong = nil
+                }
             } else {
-                let dynMask = try Self.buildSelfAttentionMask(
-                    step: step, length: cacheLength, useStatic: false, dtype: cacheDType)
-                selfMaskVal = MLFeatureValue(multiArray: dynMask)
-            }
+                let selfMaskVal: MLFeatureValue
+                if let mask = staticSelfMask, let val = staticSelfMaskVal {
+                    Self.fill(mask, range: step..<(step + 1), with: 0)
+                    selfMaskVal = val
+                } else {
+                    let dynMask = try Self.buildSelfAttentionMask(
+                        step: step, length: cacheLength, useStatic: false, dtype: cacheDType)
+                    selfMaskVal = MLFeatureValue(multiArray: dynMask)
+                }
 
-            var inputs: [String: MLFeatureValue] = [
-                "input_id": inputIdVal,
-                "position_id": positionIdVal,
-                "encoder_hidden_states": encHiddenVal,
-                "cross_attention_mask": crossMaskVal,
-                "attention_mask": selfMaskVal,
-            ]
-            for i in 0..<numLayers {
-                inputs[kInNames[i]] = MLFeatureValue(multiArray: kCaches[i])
-                inputs[vInNames[i]] = MLFeatureValue(multiArray: vCaches[i])
-            }
+                var inputs: [String: MLFeatureValue] = [
+                    "input_id": inputIdVal,
+                    "position_id": positionIdVal,
+                    "encoder_hidden_states": encHiddenVal,
+                    "cross_attention_mask": crossMaskVal,
+                    "attention_mask": selfMaskVal,
+                ]
+                for i in 0..<numLayers {
+                    inputs[kInNames[i]] = MLFeatureValue(multiArray: kCaches[i])
+                    inputs[vInNames[i]] = MLFeatureValue(multiArray: vCaches[i])
+                }
 
-            let provider = try MLDictionaryFeatureProvider(dictionary: inputs)
-            // Each step autoreleases IOSurface-backed outputs (the logits and
-            // 2·L cache tensors); without draining them per step a long run
-            // exhausts IOSurface allocation after a few thousand steps (#1237).
-            let out = try autoreleasepool { try decoder.prediction(from: provider) }
+                let provider = try MLDictionaryFeatureProvider(dictionary: inputs)
+                // Each step autoreleases IOSurface-backed outputs (the logits and
+                // 2·L cache tensors); without draining them per step a long run
+                // exhausts IOSurface allocation after a few thousand steps (#1237).
+                out = try autoreleasepool { try decoder.prediction(from: provider) }
+            }
 
             let nextToken: Int
             if step < prompt.count - 1 {
@@ -1459,22 +1548,61 @@ public actor CoherePipeline {
                 outputTokens.append(nextToken)
             }
 
-            for i in 0..<numLayers {
-                guard
-                    let kOut = out.featureValue(for: kOutNames[i])?.multiArrayValue,
-                    let vOut = out.featureValue(for: vOutNames[i])?.multiArrayValue
-                else {
-                    throw CohereAsrError.decodingFailed(
-                        "Missing updated cache for layer \(i)")
+            if pingPong == nil {
+                for i in 0..<numLayers {
+                    guard
+                        let kOut = out.featureValue(for: kOutNames[i])?.multiArrayValue,
+                        let vOut = out.featureValue(for: vOutNames[i])?.multiArrayValue
+                    else {
+                        throw CohereAsrError.decodingFailed(
+                            "Missing updated cache for layer \(i)")
+                    }
+                    kCaches[i] = kOut
+                    vCaches[i] = vOut
                 }
-                kCaches[i] = kOut
-                vCaches[i] = vOut
             }
 
             currentToken = nextToken
         }
 
         return DecodeOutput(tokens: outputTokens, hitCap: !sawEos)
+    }
+
+    /// Allocates `count` IOSurface-backed FP16 KV-cache `MLMultiArray`s with shape
+    /// `[1, kvHeads, cacheLength, headDim]` so ANE can read/write them directly via `outputBackings`.
+    /// Optional zero-initialization happens on the `CVPixelBuffer` *before* wrapping it in
+    /// `MLMultiArray`, because accessing `MLMultiArray.dataPointer` locks the backing pixel buffer
+    /// for the rest of its lifetime and disqualifies it as an `outputBackings` target.
+    static func makeIOSurfaceCaches(
+        count: Int, kvHeads: Int, cacheLength: Int, headDim: Int, zero: Bool
+    ) -> [MLMultiArray]? {
+        #if canImport(CoreVideo)
+        let shape: [NSNumber] = [1, NSNumber(value: kvHeads), NSNumber(value: cacheLength), NSNumber(value: headDim)]
+        let width = headDim
+        let height = kvHeads * cacheLength
+        let attrs = [kCVPixelBufferIOSurfacePropertiesKey as String: [:] as [String: Any]] as CFDictionary
+        var result: [MLMultiArray] = []
+        result.reserveCapacity(count)
+        for _ in 0..<count {
+            var pb: CVPixelBuffer?
+            let status = CVPixelBufferCreate(
+                kCFAllocatorDefault, width, height, kCVPixelFormatType_OneComponent16Half, attrs, &pb)
+            guard status == kCVReturnSuccess, let pb else { return nil }
+            if zero {
+                // A bank that could not be zeroed must not be reported as zeroed: the
+                // caller then takes the per-step path instead of decoding from garbage.
+                guard CVPixelBufferLockBaseAddress(pb, []) == kCVReturnSuccess,
+                    let base = CVPixelBufferGetBaseAddress(pb)
+                else { return nil }
+                memset(base, 0, CVPixelBufferGetBytesPerRow(pb) * height)
+                CVPixelBufferUnlockBaseAddress(pb, [])
+            }
+            result.append(MLMultiArray(pixelBuffer: pb, shape: shape))
+        }
+        return result
+        #else
+        return nil
+        #endif
     }
 
     // MARK: Helpers

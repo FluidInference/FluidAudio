@@ -302,4 +302,30 @@ final class CoherePipelineMaskTests: XCTestCase {
             ModelNames.getRequiredModelNames(for: .cohereTranscribeCoreml, variant: "v1"),
             ModelNames.CohereTranscribe.requiredModelsLegacy)
     }
+
+    func testIOSurfaceCachesHaveExpectedShapeTypeAndPixelBuffer() throws {
+        #if canImport(CoreVideo)
+        let caches = try XCTUnwrap(
+            CoherePipeline.makeIOSurfaceCaches(count: 4, kvHeads: 4, cacheLength: 256, headDim: 128, zero: true))
+        XCTAssertEqual(caches.count, 4)
+        for cache in caches {
+            XCTAssertEqual(cache.shape.map(\.intValue), [1, 4, 256, 128])
+            XCTAssertEqual(cache.dataType, .float16)
+            let pixelBuffer = try XCTUnwrap(cache.pixelBuffer)
+            // IOSurface-backed, so Core ML can use it as an output backing without a copy.
+            XCTAssertNotNil(CVPixelBufferGetIOSurface(pixelBuffer))
+            // 128 half floats per row is 256 bytes: no row padding, so the array is contiguous.
+            XCTAssertEqual(cache.strides.map(\.intValue), [4 * 256 * 128, 256 * 128, 128, 1])
+        }
+        // `zero: true` really zeroes the bank (reading the pixel buffer here is fine for a test array).
+        let probe = try XCTUnwrap(caches.first?.pixelBuffer)
+        CVPixelBufferLockBaseAddress(probe, .readOnly)
+        defer { CVPixelBufferUnlockBaseAddress(probe, .readOnly) }
+        let base = try XCTUnwrap(CVPixelBufferGetBaseAddress(probe))
+        let bytes = CVPixelBufferGetBytesPerRow(probe) * CVPixelBufferGetHeight(probe)
+        let buffer = UnsafeRawBufferPointer(start: base, count: bytes)
+        XCTAssertEqual(bytes, 4 * 256 * 128 * 2)
+        XCTAssertTrue(buffer.allSatisfy { $0 == 0 })
+        #endif
+    }
 }
