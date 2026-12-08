@@ -262,4 +262,28 @@ final class CohereLongFormTests: XCTestCase {
         }
         return Array(UnsafeBufferPointer(start: channel, count: Int(buffer.frameLength)))
     }
+
+    // MARK: - Peak-gated silence detection & chunking modes
+
+    func testSilenceDetectionCatchesDigitalSilence() {
+        let silent = [Float](repeating: 0, count: 16_000 * 10)
+        XCTAssertTrue(CoherePipeline.isEffectivelySilent(silent[...]))
+        XCTAssertTrue(CoherePipeline.isEffectivelySilent([Float]()[...]))
+    }
+
+    func testSilenceDetectionPreservesBriefQuietUtterance() {
+        // 24 seconds of silence with a single 0.2 s quiet utterance (-40 dBFS = 0.01 peak).
+        // Whole-window RMS would be below -55 dBFS, but peak-gating keeps the window.
+        var audio = [Float](repeating: 0, count: 16_000 * 24)
+        for i in 100_000..<103_200 {
+            audio[i] = 0.01 * sin(Float(i) * 0.1)
+        }
+        XCTAssertFalse(CoherePipeline.isEffectivelySilent(audio[...]))
+    }
+
+    func testChunkingModeEquatableAndDefaults() {
+        XCTAssertEqual(CoherePipeline.ChunkingMode.automatic, .automatic)
+        XCTAssertEqual(CoherePipeline.ChunkingMode.pauseAligned(), .pauseAligned(maxSeconds: 24.0, searchSeconds: 8.0))
+        XCTAssertNotEqual(CoherePipeline.ChunkingMode.sliding, .automatic)
+    }
 }
