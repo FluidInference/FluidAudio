@@ -236,6 +236,61 @@ final class CoherePipelineMaskTests: XCTestCase {
         }
     }
 
+    // MARK: - Mask fill, logits copy and argmax helpers behind the decode loop
+
+    func testIncrementalUnmaskMatchesTheMaskBuilderAtEveryStep() throws {
+        for dtype in [MLMultiArrayDataType.float16, .float32] {
+            let length = 12
+            let live = try MLMultiArray(shape: [1, 1, 1, NSNumber(value: length)], dataType: dtype)
+            CoherePipeline.fill(live, range: 0..<length, with: CoherePipeline.maskedValue)
+            for step in 0..<length {
+                CoherePipeline.fill(live, range: step..<(step + 1), with: 0)
+                let built = try CoherePipeline.buildSelfAttentionMask(
+                    step: step, length: length, useStatic: true, dtype: dtype)
+                for i in 0..<length {
+                    XCTAssertEqual(live[i].floatValue, built[i].floatValue, "dtype \(dtype) step \(step) slot \(i)")
+                }
+            }
+        }
+        // An empty range is a no-op.
+        let mask = try MLMultiArray(shape: [1, 1, 1, 4], dataType: .float32)
+        CoherePipeline.zeroFill(mask)
+        CoherePipeline.fill(mask, range: 2..<2, with: CoherePipeline.maskedValue)
+        XCTAssertEqual((0..<4).map { mask[$0].floatValue }, [0, 0, 0, 0])
+    }
+
+    func testFloat16BitsRoundTrip() {
+        XCTAssertEqual(CoherePipeline.float16Bits(0), 0)
+        XCTAssertEqual(CoherePipeline.float16Bits(1.0), 0x3C00)
+        XCTAssertEqual(CoherePipeline.float16Bits(-1.0e4), 0xF0E2)
+    }
+
+    func testCopyLogitsFloat32ReusesTheBufferAndWidensFloat16() throws {
+        let values: [Float] = [-3.5, 0, 0.25, 7, -1.0e4]
+        let f32 = try MLMultiArray(shape: [NSNumber(value: values.count)], dataType: .float32)
+        let f16 = try MLMultiArray(shape: [NSNumber(value: values.count)], dataType: .float16)
+        for (i, v) in values.enumerated() {
+            f32[i] = NSNumber(value: v)
+            f16[i] = NSNumber(value: v)
+        }
+        var out: [Float] = []
+        CoherePipeline.copyLogitsFloat32(f32, into: &out)
+        XCTAssertEqual(out, values)
+        out.withUnsafeMutableBufferPointer { $0[0] = 99 }
+        CoherePipeline.copyLogitsFloat32(f16, into: &out)
+        XCTAssertEqual(out.count, values.count)
+        for (o, v) in zip(out, values) { XCTAssertEqual(o, v, accuracy: 1e-3) }
+    }
+
+    func testArgmaxPointerAndArrayAgree() {
+        let logits: [Float] = [0.5, 2, 2, -1, 1.5]
+        XCTAssertEqual(CoherePipeline.argmax(logits), 1)
+        logits.withUnsafeBufferPointer { buf in
+            XCTAssertEqual(CoherePipeline.argmax(buf.baseAddress!, count: buf.count), 1)
+        }
+        XCTAssertEqual(CoherePipeline.argmax([]), 0)
+    }
+
     func testRequiredModelsFollowDecoderVariant() {
         XCTAssertEqual(
             ModelNames.getRequiredModelNames(for: .cohereTranscribeCoreml, variant: nil),

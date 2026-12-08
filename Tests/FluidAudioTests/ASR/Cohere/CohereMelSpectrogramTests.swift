@@ -5,42 +5,44 @@ import XCTest
 
 final class CohereMelSpectrogramTests: XCTestCase {
 
-    func testComputeProducesExpectedShapeAndNormalizedStats() {
-        let mel = CohereMelSpectrogram()
-        let sr = 16_000
-        // 2 seconds of multi-tone signal
-        var audio = [Float](repeating: 0, count: 2 * sr)
-        for i in 0..<audio.count {
-            let t = Float(i) / Float(sr)
-            audio[i] = 0.4 * sin(2 * .pi * 440 * t) + 0.25 * sin(2 * .pi * 1320 * t)
+    /// Values the scalar front end (pre-vDSP) produced for this fixture; the
+    /// Accelerate path must reproduce them to float rounding.
+    func testMatchesTheScalarFrontEndOnRealSpeech() throws {
+        guard let url = Bundle.module.url(forResource: "Fixtures/03-diff-explanation-16.9s.wav", withExtension: nil)
+        else {
+            XCTFail("fixture missing")
+            return
         }
+        let samples = try AudioConverter().resampleAudioFile(path: url.path)
+        XCTAssertEqual(samples.count, 270_997)
+        let out = CohereMelSpectrogram().compute(audio: samples)
 
-        let out = mel.compute(audio: audio)
         XCTAssertEqual(out.mel.count, 128)
-        XCTAssertEqual(out.validFrames, 200)
-        XCTAssertGreaterThanOrEqual(out.mel[0].count, out.validFrames)
-
-        // Valid frames are per-feature CMVN normalized (mean ~ 0), trailing frames are zero.
+        XCTAssertEqual(out.validFrames, 1693)
+        XCTAssertEqual(out.mel[0].count, 1694)
+        let golden: [(mel: Int, frame: Int, value: Float)] = [
+            (0, 0, -0.415419), (0, 500, -1.760977), (17, 123, -0.962287),
+            (64, 1000, -0.802913), (100, 1234, 0.008557), (127, 1692, -0.828006),
+        ]
+        for g in golden {
+            XCTAssertEqual(out.mel[g.mel][g.frame], g.value, accuracy: 1e-4, "mel[\(g.mel)][\(g.frame)]")
+        }
+        // Whole-matrix checksum against the scalar implementation.
+        let absSum = out.mel.map { $0.prefix(out.validFrames).reduce(0) { $0 + abs($1) } }.reduce(0, +)
+        XCTAssertEqual(absSum, 180_922.06, accuracy: 2.0)
+        // Per-feature CMVN leaves a zero mean over the valid frames, and the
+        // padding frame after them is zero.
         for m in 0..<128 {
             let valid = out.mel[m].prefix(out.validFrames)
-            let mean = valid.reduce(0, +) / Float(valid.count)
-            XCTAssertTrue(mean.isFinite)
-            XCTAssertLessThan(abs(mean), 1e-4, "Bin \(m) mean should be ~0 after CMVN")
-            for f in out.validFrames..<out.mel[m].count {
-                XCTAssertEqual(out.mel[m][f], 0, "Trailing frame \(f) in bin \(m) should be zero")
-            }
+            XCTAssertLessThan(abs(valid.reduce(0, +) / Float(valid.count)), 1e-4, "bin \(m)")
+            XCTAssertEqual(out.mel[m][out.validFrames], 0)
         }
     }
 
-    func testComputeHandlesSilenceWithoutNaN() {
-        let mel = CohereMelSpectrogram()
-        let audio = [Float](repeating: 0, count: 16_000)
-        let out = mel.compute(audio: audio)
+    func testDigitalSilenceStaysFinite() {
+        let out = CohereMelSpectrogram().compute(audio: [Float](repeating: 0, count: 16_000))
         XCTAssertEqual(out.mel.count, 128)
-        for row in out.mel {
-            for v in row {
-                XCTAssertTrue(v.isFinite)
-            }
-        }
+        XCTAssertEqual(out.validFrames, 100)
+        XCTAssertTrue(out.mel.allSatisfy { $0.allSatisfy(\.isFinite) })
     }
 }
