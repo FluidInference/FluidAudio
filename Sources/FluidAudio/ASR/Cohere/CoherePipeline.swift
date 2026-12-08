@@ -683,6 +683,28 @@ public actor CoherePipeline {
         /// windows was dropped; the budget is `maxNewTokens` or, by default,
         /// the decoder's cache length minus the prompt.
         public let cappedWindows: Int
+        /// Word-level timings on the input audio's clock (with `transcribeLong`
+        /// window offsets applied) when aligned with Cohere 2.0's `alignment_head`;
+        /// `nil` when timing heads are not loaded or for 03-2026.
+        public let tokenTimings: [TokenTiming]?
+
+        public init(
+            text: String,
+            tokenIds: [Int],
+            encoderSeconds: Double,
+            decoderSeconds: Double,
+            totalSeconds: Double,
+            cappedWindows: Int,
+            tokenTimings: [TokenTiming]? = nil
+        ) {
+            self.text = text
+            self.tokenIds = tokenIds
+            self.encoderSeconds = encoderSeconds
+            self.decoderSeconds = decoderSeconds
+            self.totalSeconds = totalSeconds
+            self.cappedWindows = cappedWindows
+            self.tokenTimings = tokenTimings
+        }
     }
 
     /// Output-token budget for one window: the caller's `maxNewTokens` if
