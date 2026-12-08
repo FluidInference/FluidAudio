@@ -81,6 +81,7 @@ public final class CohereMelSpectrogram {
     public let nFFT: Int
     private let paddedWindow: [Float]
     private let melFilter: [[Float]]
+    private let melFilterFlat: [Float]
     private let fftSetup: vDSP.FFT<DSPSplitComplex>
 
     public init(config: Config = Config()) {
@@ -106,9 +107,11 @@ public final class CohereMelSpectrogram {
         }
         self.paddedWindow = padded
 
-        self.melFilter = Self.slaneyMelFilter(
+        let fb = Self.slaneyMelFilter(
             sampleRate: config.sampleRate, nFFT: self.nFFT,
             nMels: config.nMels, fMin: config.fMin, fMax: config.fMax)
+        self.melFilter = fb
+        self.melFilterFlat = fb.flatMap { $0 }
 
         let log2n = vDSP_Length(Int(log2(Double(self.nFFT))))
         guard let setup = vDSP.FFT(log2n: log2n, radix: .radix2, ofType: DSPSplitComplex.self) else {
@@ -153,68 +156,87 @@ public final class CohereMelSpectrogram {
         var imagp = [Float](repeating: 0, count: halfN)
         var windowed = [Float](repeating: 0, count: nFFT)
 
-        for frame in 0..<nFrames {
-            let start = frame * config.hopLength
-            vDSP_vmul(
-                UnsafePointer(padded).advanced(by: start), 1,
-                paddedWindow, 1,
-                &windowed, 1,
-                vDSP_Length(nFFT))
+        padded.withUnsafeBufferPointer { paddedBuf in
+            guard let paddedBase = paddedBuf.baseAddress else { return }
+            for frame in 0..<nFrames {
+                let start = frame * config.hopLength
+                vDSP_vmul(
+                    paddedBase.advanced(by: start), 1,
+                    paddedWindow, 1,
+                    &windowed, 1,
+                    vDSP_Length(nFFT))
 
-            // Pack to split-complex.
-            windowed.withUnsafeBufferPointer { buf in
-                guard let base = buf.baseAddress else { return }
-                base.withMemoryRebound(to: DSPComplex.self, capacity: halfN) { cbuf in
-                    realp.withUnsafeMutableBufferPointer { rBuf in
-                        imagp.withUnsafeMutableBufferPointer { iBuf in
-                            var split = DSPSplitComplex(
-                                realp: rBuf.baseAddress!, imagp: iBuf.baseAddress!)
-                            vDSP_ctoz(cbuf, 2, &split, 1, vDSP_Length(halfN))
+                // Pack to split-complex.
+                windowed.withUnsafeBufferPointer { buf in
+                    guard let base = buf.baseAddress else { return }
+                    base.withMemoryRebound(to: DSPComplex.self, capacity: halfN) { cbuf in
+                        realp.withUnsafeMutableBufferPointer { rBuf in
+                            imagp.withUnsafeMutableBufferPointer { iBuf in
+                                var split = DSPSplitComplex(
+                                    realp: rBuf.baseAddress!, imagp: iBuf.baseAddress!)
+                                vDSP_ctoz(cbuf, 2, &split, 1, vDSP_Length(halfN))
+                            }
                         }
                     }
                 }
-            }
 
-            realp.withUnsafeMutableBufferPointer { rBuf in
-                imagp.withUnsafeMutableBufferPointer { iBuf in
-                    var split = DSPSplitComplex(
-                        realp: rBuf.baseAddress!, imagp: iBuf.baseAddress!)
-                    fftSetup.forward(input: split, output: &split)
+                realp.withUnsafeMutableBufferPointer { rBuf in
+                    imagp.withUnsafeMutableBufferPointer { iBuf in
+                        var split = DSPSplitComplex(
+                            realp: rBuf.baseAddress!, imagp: iBuf.baseAddress!)
+                        fftSetup.forward(input: split, output: &split)
+                    }
+                }
+
+                // vDSP packed: realp[0] = DC real, imagp[0] = Nyquist real.
+                // Interior bins (1..<halfN): (realp[k], imagp[k]). Scale by 0.5 to
+                // match numpy/torch rfft.
+                let scale: Float = 0.5
+                if config.magPower == 2.0 {
+                    let dc = realp[0] * scale
+                    power[0 * nFrames + frame] = dc * dc
+                    let ny = imagp[0] * scale
+                    power[(nBins - 1) * nFrames + frame] = ny * ny
+                    for k in 1..<halfN {
+                        let r = realp[k] * scale
+                        let im = imagp[k] * scale
+                        power[k * nFrames + frame] = r * r + im * im
+                    }
+                } else {
+                    let dcMag = abs(realp[0] * scale)
+                    power[0 * nFrames + frame] = pow(dcMag, config.magPower)
+                    let nyMag = abs(imagp[0] * scale)
+                    power[(nBins - 1) * nFrames + frame] = pow(nyMag, config.magPower)
+                    for k in 1..<halfN {
+                        let r = realp[k] * scale
+                        let im = imagp[k] * scale
+                        let mag = sqrt(r * r + im * im)
+                        power[k * nFrames + frame] = pow(mag, config.magPower)
+                    }
                 }
             }
-
-            // vDSP packed: realp[0] = DC real, imagp[0] = Nyquist real.
-            // Interior bins (1..<halfN): (realp[k], imagp[k]). Scale by 0.5 to
-            // match numpy/torch rfft.
-            let scale: Float = 0.5
-            let dcMag = abs(realp[0] * scale)
-            power[0 * nFrames + frame] = pow(dcMag, config.magPower)
-            let nyMag = abs(imagp[0] * scale)
-            power[(nBins - 1) * nFrames + frame] = pow(nyMag, config.magPower)
-            for k in 1..<halfN {
-                let r = realp[k] * scale
-                let im = imagp[k] * scale
-                let mag = sqrt(r * r + im * im)
-                power[k * nFrames + frame] = pow(mag, config.magPower)
-            }
         }
 
-        // Mel filterbank.
-        var mel = [[Float]](repeating: [Float](repeating: 0, count: nFrames), count: config.nMels)
-        for m in 0..<config.nMels {
-            let filt = melFilter[m]
-            for f in 0..<nFrames {
-                var sum: Float = 0
-                for k in 0..<nBins { sum += filt[k] * power[k * nFrames + f] }
-                mel[m][f] = sum
-            }
-        }
+        // Mel filterbank via Accelerate matrix multiply: [nMels, nBins] x [nBins, nFrames].
+        var melFlat = [Float](repeating: 0, count: config.nMels * nFrames)
+        vDSP_mmul(
+            melFilterFlat, 1,
+            power, 1,
+            &melFlat, 1,
+            vDSP_Length(config.nMels),
+            vDSP_Length(nFrames),
+            vDSP_Length(nBins))
 
         // Natural log with additive guard.
+        var logGuard = config.logZeroGuard
+        vDSP_vsadd(melFlat, 1, &logGuard, &melFlat, 1, vDSP_Length(melFlat.count))
+        var totalElements = Int32(melFlat.count)
+        vvlogf(&melFlat, melFlat, &totalElements)
+
+        var mel = [[Float]](repeating: [], count: config.nMels)
         for m in 0..<config.nMels {
-            for f in 0..<nFrames {
-                mel[m][f] = log(mel[m][f] + config.logZeroGuard)
-            }
+            let base = m * nFrames
+            mel[m] = Array(melFlat[base..<(base + nFrames)])
         }
 
         // Per-feature CMVN (ddof=1) over valid frames.
@@ -1173,47 +1195,125 @@ public actor CoherePipeline {
 
         var allTokens: [Int] = []
         var outputTokens: [Int] = []
+        allTokens.reserveCapacity(cacheLength)
+        outputTokens.reserveCapacity(cacheLength)
         var currentToken = prompt[0]
         var sawEos = false
         let effectiveMax = Self.decodeStepCount(
             maxNewTokens: maxNewTokens, promptCount: prompt.count, cacheLength: cacheLength)
 
+        // Reuse fixed-shape scalar inputs and feature wrappers across steps.
+        // KV caches intentionally stay as Core ML output objects (ANE-resident IOSurfaces)
+        // rather than CPU outputBackings to avoid per-step ANE->CPU copies.
+        let inputId = try MLMultiArray(shape: [1, 1], dataType: .int32)
+        let positionId = try MLMultiArray(shape: [1, 1], dataType: .int32)
+        let inputIdPtr = inputId.dataPointer.bindMemory(to: Int32.self, capacity: 1)
+        let posIdPtr = positionId.dataPointer.bindMemory(to: Int32.self, capacity: 1)
+        let inputIdVal = MLFeatureValue(multiArray: inputId)
+        let positionIdVal = MLFeatureValue(multiArray: positionId)
+        let encHiddenVal = MLFeatureValue(multiArray: encoderHidden)
+        let crossMaskVal = MLFeatureValue(multiArray: crossMask)
+        let kInNames = (0..<numLayers).map { "k_cache_\($0)" }
+        let vInNames = (0..<numLayers).map { "v_cache_\($0)" }
+        let kOutNames = (0..<numLayers).map { "k_cache_\($0)_out" }
+        let vOutNames = (0..<numLayers).map { "v_cache_\($0)_out" }
+
+        // For static v2/v3 decoders, pre-fill the additive causal mask once with -1e4
+        // and unmask a single slot (`selfMask[step] = 0`) on each decode step.
+        let staticSelfMask: MLMultiArray?
+        let staticSelfMaskVal: MLFeatureValue?
+        if useStaticSelfMask {
+            let mask = try MLMultiArray(shape: [1, 1, 1, NSNumber(value: cacheLength)], dataType: cacheDType)
+            let invalidValue: Float = -1.0e4
+            switch cacheDType {
+            case .float16:
+                let ptr = mask.dataPointer.bindMemory(to: UInt16.self, capacity: cacheLength)
+                let bits = Self.float16Bits(invalidValue)
+                for idx in 0..<cacheLength { ptr[idx] = bits }
+            case .float32:
+                let ptr = mask.dataPointer.bindMemory(to: Float.self, capacity: cacheLength)
+                for idx in 0..<cacheLength { ptr[idx] = invalidValue }
+            default:
+                for idx in 0..<cacheLength {
+                    mask[[0, 0, 0, NSNumber(value: idx)] as [NSNumber]] = NSNumber(value: invalidValue)
+                }
+            }
+            staticSelfMask = mask
+            staticSelfMaskVal = MLFeatureValue(multiArray: mask)
+        } else {
+            staticSelfMask = nil
+            staticSelfMaskVal = nil
+        }
+
+        let needsPenalties = (repetitionPenalty != 1.0 && repetitionPenalty > 0) || noRepeatNgram > 0
+        var logitBuf: [Float] = []
+
         for step in 0..<effectiveMax {
             if step < prompt.count { currentToken = prompt[step] }
 
-            let inputId = try MLMultiArray(shape: [1, 1], dataType: .int32)
-            inputId[0] = NSNumber(value: currentToken)
+            inputIdPtr[0] = Int32(currentToken)
+            posIdPtr[0] = Int32(step)
 
-            let positionId = try MLMultiArray(shape: [1, 1], dataType: .int32)
-            positionId[0] = NSNumber(value: step)
-
-            let selfMask = try Self.buildSelfAttentionMask(
-                step: step, length: cacheLength, useStatic: useStaticSelfMask, dtype: cacheDType)
+            let selfMaskVal: MLFeatureValue
+            if let mask = staticSelfMask, let val = staticSelfMaskVal {
+                switch cacheDType {
+                case .float16:
+                    mask.dataPointer.bindMemory(to: UInt16.self, capacity: cacheLength)[step] = 0
+                case .float32:
+                    mask.dataPointer.bindMemory(to: Float.self, capacity: cacheLength)[step] = 0
+                default:
+                    mask[[0, 0, 0, NSNumber(value: step)] as [NSNumber]] = 0
+                }
+                selfMaskVal = val
+            } else {
+                let dynMask = try Self.buildSelfAttentionMask(
+                    step: step, length: cacheLength, useStatic: false, dtype: cacheDType)
+                selfMaskVal = MLFeatureValue(multiArray: dynMask)
+            }
 
             var inputs: [String: MLFeatureValue] = [
-                "input_id": MLFeatureValue(multiArray: inputId),
-                "position_id": MLFeatureValue(multiArray: positionId),
-                "encoder_hidden_states": MLFeatureValue(multiArray: encoderHidden),
-                "cross_attention_mask": MLFeatureValue(multiArray: crossMask),
-                "attention_mask": MLFeatureValue(multiArray: selfMask),
+                "input_id": inputIdVal,
+                "position_id": positionIdVal,
+                "encoder_hidden_states": encHiddenVal,
+                "cross_attention_mask": crossMaskVal,
+                "attention_mask": selfMaskVal,
             ]
             for i in 0..<numLayers {
-                inputs["k_cache_\(i)"] = MLFeatureValue(multiArray: kCaches[i])
-                inputs["v_cache_\(i)"] = MLFeatureValue(multiArray: vCaches[i])
+                inputs[kInNames[i]] = MLFeatureValue(multiArray: kCaches[i])
+                inputs[vInNames[i]] = MLFeatureValue(multiArray: vCaches[i])
             }
 
             let provider = try MLDictionaryFeatureProvider(dictionary: inputs)
             let out = try await decoder.prediction(from: provider)
 
-            guard let logits = out.featureValue(for: "logits")?.multiArrayValue else {
-                throw CohereAsrError.decodingFailed("Decoder output missing 'logits'")
+            let nextToken: Int
+            if step < prompt.count - 1 {
+                // Prompt-feeding step: output logits are discarded and the next input is forced.
+                nextToken = prompt[step + 1]
+            } else {
+                guard let logits = out.featureValue(for: "logits")?.multiArrayValue else {
+                    throw CohereAsrError.decodingFailed("Decoder output missing 'logits'")
+                }
+                if !needsPenalties && logits.dataType == .float32 {
+                    let count = logits.count
+                    let ptr = logits.dataPointer.bindMemory(to: Float.self, capacity: count)
+                    var bestIdx = 0
+                    var bestVal: Float = -.infinity
+                    for idx in 0..<count {
+                        let v = ptr[idx]
+                        if v > bestVal {
+                            bestVal = v
+                            bestIdx = idx
+                        }
+                    }
+                    nextToken = bestIdx
+                } else {
+                    Self.copyLogitsFloat32(logits, into: &logitBuf)
+                    Self.applyRepetitionPenalty(&logitBuf, history: allTokens, penalty: repetitionPenalty)
+                    Self.applyNoRepeatNgram(&logitBuf, history: allTokens, n: noRepeatNgram)
+                    nextToken = Self.argmax(logitBuf)
+                }
             }
-
-            var logitBuf = Self.copyLogitsFloat32(logits)
-            Self.applyRepetitionPenalty(&logitBuf, history: allTokens, penalty: repetitionPenalty)
-            Self.applyNoRepeatNgram(&logitBuf, history: allTokens, n: noRepeatNgram)
-
-            let nextToken = Self.argmax(logitBuf)
             // Record the token that was actually consumed at this step:
             // a prompt token during prompt-feeding (model prediction discarded,
             // input is forced) and the previously-generated token afterwards.
@@ -1235,8 +1335,8 @@ public actor CoherePipeline {
 
             for i in 0..<numLayers {
                 guard
-                    let kOut = out.featureValue(for: "k_cache_\(i)_out")?.multiArrayValue,
-                    let vOut = out.featureValue(for: "v_cache_\(i)_out")?.multiArrayValue
+                    let kOut = out.featureValue(for: kOutNames[i])?.multiArrayValue,
+                    let vOut = out.featureValue(for: vOutNames[i])?.multiArrayValue
                 else {
                     throw CohereAsrError.decodingFailed(
                         "Missing updated cache for layer \(i)")
@@ -1341,9 +1441,9 @@ public actor CoherePipeline {
         return dst
     }
 
-    static func copyLogitsFloat32(_ logits: MLMultiArray) -> [Float] {
+    static func copyLogitsFloat32(_ logits: MLMultiArray, into out: inout [Float]) {
         let count = logits.count
-        var out = [Float](repeating: 0, count: count)
+        if out.count != count { out = [Float](repeating: 0, count: count) }
         switch logits.dataType {
         case .float32:
             let src = logits.dataPointer.bindMemory(to: Float.self, capacity: count)
@@ -1366,6 +1466,11 @@ public actor CoherePipeline {
         default:
             for i in 0..<count { out[i] = logits[i].floatValue }
         }
+    }
+
+    static func copyLogitsFloat32(_ logits: MLMultiArray) -> [Float] {
+        var out: [Float] = []
+        copyLogitsFloat32(logits, into: &out)
         return out
     }
 
