@@ -302,4 +302,17 @@ final class CoherePipelineMaskTests: XCTestCase {
             ModelNames.getRequiredModelNames(for: .cohereTranscribeCoreml, variant: "v1"),
             ModelNames.CohereTranscribe.requiredModelsLegacy)
     }
+
+    func testIOSurfaceCachesHaveExpectedShapeTypeAndPixelBuffer() throws {
+        #if canImport(CoreVideo)
+        let caches = try XCTUnwrap(
+            CoherePipeline.makeIOSurfaceCaches(count: 4, kvHeads: 4, cacheLength: 256, headDim: 128, zero: true))
+        XCTAssertEqual(caches.count, 4)
+        for cache in caches {
+            XCTAssertEqual(cache.shape.map(\.intValue), [1, 4, 256, 128])
+            XCTAssertEqual(cache.dataType, .float16)
+            XCTAssertNotNil(cache.pixelBuffer)
+        }
+        #endif
+    }
 }
