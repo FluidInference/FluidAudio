@@ -1550,7 +1550,6 @@ public enum TtsBenchmarkCommand {
                 decoderDir: modelDir,
                 vocabDir: modelDir,
                 model: model,
-                decoderVariant: .v3,
                 computeUnits: computeUnits)
             logger.info(
                 "Cohere compute: encoder=\(CoherePipeline.describe(models.encoderComputeUnits)), "

@@ -267,6 +267,22 @@ languages keep the sliding window.
 `TranscriptionResult` also exposes `encoderSeconds`, `decoderSeconds`,
 `alignmentSeconds` and `totalSeconds` for per-stage profiling.
 
+### fp16 `pow` on the Neural Engine (#1242)
+
+The first 2.0 exports squared the RMSNorm input with the Core ML `pow` op in
+fp16. On an M2 Pro with macOS 15.6 that op returns 1.0 for small inputs
+((−0.000393)² → 1.0), so every norm fed the next block garbage and the Neural
+Engine decoded "I'm sorry. I'm sorry. …" or runs of punctuation to the token
+cap, while the GPU and CPU were correct; the M5 Pro / macOS 27 the port was
+validated on computes it exactly, so the bug never showed here. The fixed
+exports square with `mul` (no `pow` op remains) and compute the subsampled
+frame counts in INT32 (the fp16 version was off by one on that machine).
+They ship as `cohere_encoder_v3` (with the alignment states) and
+`cohere_decoder_cache_external_v4` on both 2.0 repos, which `loadModels`
+prefers and the 2.0 repos download by default; an older download falls back
+to the v2 / v3 files with a warning naming the issue. 03-2026 uses LayerNorm
+and is unaffected.
+
 ### Word timestamps (2.0 and 2.0 Nano)
 
 Cohere Transcribe 2.0 carries two small heads for word times (#1237): a CTC
@@ -278,9 +294,9 @@ moving each boundary to the frame the boundary head prefers. The port runs
 the same steps on the host (`CohereWordAligner`, incl. `torchaudio`'s
 `forced_align` with its tie rules and the boundary dynamic program).
 
-The models: `cohere_encoder_v2.mlmodelc` is the shipped encoder with two more
-outputs, the block states the heads read (its `hidden_states` are identical,
-so it is the encoder for decoding too), and `cohere_alignment_head.mlmodelc`
+The models: `cohere_encoder_v3.mlmodelc` (`_v2` before #1242) is the shipped
+encoder with two more outputs, the block states the heads read (its
+`hidden_states` are identical, so it is the encoder for decoding too), and `cohere_alignment_head.mlmodelc`
 holds both heads in FP32 (the CTC logits run past FP16); the upstream
 `alignment_tokenizer/tokenizer.json` ships as `alignment_tokenizer.json`. The
 2.0 repos download all three by default (`Repo` variant `base` skips them).
@@ -540,6 +556,8 @@ Takeaways:
 |---|---|
 | `cohere_encoder.mlmodelc` | Encoder: 48-layer Conformer for 03-2026 and 2.0, 24 layers for 2.0 Nano (INT8 or FP16) |
 | `cohere_encoder_v2.mlmodelc` | 2.0 repos: the same encoder with the `word_timestamp_states` / `word_boundary_states` outputs the heads read (same `hidden_states`) |
+| `cohere_encoder_v3.mlmodelc` | 2.0 repos: `cohere_encoder_v2` re-exported with `x * x` squares and integer frame counts (#1242); the default download |
+| `cohere_decoder_cache_external_v4.mlmodelc` | 2.0 repos: the v3 decoder re-exported with `x * x` squares (#1242); the default for 2.0 |
 | `cohere_alignment_head.mlmodelc` | 2.0 repos: word timestamp (CTC, 14,965 classes, 80 ms) and word boundary (10 ms) heads, FP32 (51 MB Nano, 81 MB 2.0) |
 | `alignment_tokenizer.json` | 2.0 repos: the upstream alignment tokenizer (BPE over casefolded text, blank = `▁`) |
 | `cohere_decoder_cache_external_v3.mlmodelc` | Static 256-slot cache-external decoder, all checkpoints (8 layers for 03-2026 and 2.0, 4 for 2.0 Nano; the runtime reads the layout) |

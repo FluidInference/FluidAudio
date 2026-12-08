@@ -433,8 +433,12 @@ public actor CoherePipeline {
     /// `attention_mask` shape, the KV-cache length and how position is
     /// sourced.
     public enum DecoderVariant: Sendable {
+        /// `cohere_decoder_cache_external_v4.mlmodelc` — the v3 graph of the
+        /// 2.0 repos re-exported with `x * x` squares, which the fp16 `pow`
+        /// of v3 got wrong on some Neural Engines (#1242). Default for 2.0.
+        case v4
         /// `cohere_decoder_cache_external_v3.mlmodelc` — static shapes like
-        /// v2 with a 256-slot KV cache. Default.
+        /// v2 with a 256-slot KV cache. Default for 03-2026.
         case v3
         /// `cohere_decoder_cache_external_v2.mlmodelc` — fixed
         /// `attention_mask` shape `[1, 1, 1, 108]`, ANE-friendly.
@@ -445,6 +449,7 @@ public actor CoherePipeline {
 
         public var compiledFileName: String {
             switch self {
+            case .v4: return ModelNames.CohereTranscribe.decoderCacheExternalV4CompiledFile
             case .v3: return ModelNames.CohereTranscribe.decoderCacheExternalV3CompiledFile
             case .v2: return ModelNames.CohereTranscribe.decoderCacheExternalV2CompiledFile
             case .v1: return ModelNames.CohereTranscribe.decoderCacheExternalCompiledFile
@@ -456,7 +461,7 @@ public actor CoherePipeline {
         /// takes a `[1, 1, 1, step+1]` zero-filled mask.
         public var usesStaticSelfMask: Bool {
             switch self {
-            case .v3, .v2: return true
+            case .v4, .v3, .v2: return true
             case .v1: return false
             }
         }
@@ -515,7 +520,7 @@ public actor CoherePipeline {
         decoderDir: URL,
         vocabDir: URL,
         model: CohereAsrConfig.Model = .transcribeMarch2026,
-        decoderVariant: DecoderVariant = .v3,
+        decoderVariant requestedDecoderVariant: DecoderVariant? = nil,
         computeUnits: MLComputeUnits? = nil,
         encoderComputeUnits: MLComputeUnits? = nil,
         decoderComputeUnits: MLComputeUnits? = nil,
@@ -532,25 +537,52 @@ public actor CoherePipeline {
         let fm = FileManager.default
         let encoderV1URL = encoderDir.appendingPathComponent(ModelNames.CohereTranscribe.encoderCompiledFile)
         let encoderV2URL = encoderDir.appendingPathComponent(ModelNames.CohereTranscribe.encoderV2CompiledFile)
+        let encoderV3URL = encoderDir.appendingPathComponent(ModelNames.CohereTranscribe.encoderV3CompiledFile)
         let headURL = encoderDir.appendingPathComponent(ModelNames.CohereTranscribe.alignmentHeadCompiledFile)
         let alignmentTokenizerURL = vocabDir.appendingPathComponent(ModelNames.CohereTranscribe.alignmentTokenizer)
+        // Newest encoder export present: v3 (`x * x` squares, #1242) over v2 (alignment
+        // states) over the original. Only v2 and v3 carry the alignment states.
+        let alignmentEncoderURL = [encoderV3URL, encoderV2URL].first { fm.fileExists(atPath: $0.path) }
         let wantAlignment = wordTimestamps && model.supportsWordTimestamps
         let haveAlignment =
-            wantAlignment && fm.fileExists(atPath: encoderV2URL.path) && fm.fileExists(atPath: headURL.path)
+            wantAlignment && alignmentEncoderURL != nil && fm.fileExists(atPath: headURL.path)
             && fm.fileExists(atPath: alignmentTokenizerURL.path)
         if wantAlignment, !haveAlignment {
             pipelineLogger.info(
-                "Word timestamps off: \(ModelNames.CohereTranscribe.encoderV2CompiledFile), "
+                "Word timestamps off: \(ModelNames.CohereTranscribe.encoderV3CompiledFile), "
                     + "\(ModelNames.CohereTranscribe.alignmentHeadCompiledFile) or "
                     + "\(ModelNames.CohereTranscribe.alignmentTokenizer) missing next to the encoder / vocab.")
         }
-        // The v2 encoder decodes identically; use it whenever it is the only one present.
-        let useV2 =
-            haveAlignment || (!fm.fileExists(atPath: encoderV1URL.path) && fm.fileExists(atPath: encoderV2URL.path))
-        let encoderURL = useV2 ? encoderV2URL : encoderV1URL
-        let decoderURL = decoderDir.appendingPathComponent(decoderVariant.compiledFileName)
+        // The v2 / v3 encoders decode identically to the original, so the newest file present wins.
+        let encoderURL =
+            [encoderV3URL, encoderV2URL, encoderV1URL].first { fm.fileExists(atPath: $0.path) } ?? encoderV1URL
+        if model.supportsWordTimestamps,
+            fm.fileExists(atPath: encoderV1URL.path) || fm.fileExists(atPath: encoderV2URL.path),
+            !fm.fileExists(atPath: encoderV3URL.path)
+        {
+            pipelineLogger.warning(
+                "\(encoderURL.lastPathComponent) squares with the fp16 `pow` op, which some Neural Engines get "
+                    + "wrong (#1242); re-download the 2.0 model files for "
+                    + "\(ModelNames.CohereTranscribe.encoderV3CompiledFile).")
+        }
 
-        guard FileManager.default.fileExists(atPath: decoderURL.path) else {
+        // The decoder: the caller's variant, else the checkpoint's default; a missing
+        // v4 (an older download of a 2.0 repo) falls back to v3 with a warning.
+        var decoderVariant = requestedDecoderVariant ?? model.defaultDecoderVariant
+        var decoderURL = decoderDir.appendingPathComponent(decoderVariant.compiledFileName)
+        if requestedDecoderVariant == nil, decoderVariant == .v4, !fm.fileExists(atPath: decoderURL.path) {
+            let v3URL = decoderDir.appendingPathComponent(DecoderVariant.v3.compiledFileName)
+            if fm.fileExists(atPath: v3URL.path) {
+                pipelineLogger.warning(
+                    "\(DecoderVariant.v4.compiledFileName) missing; using \(DecoderVariant.v3.compiledFileName), "
+                        + "whose fp16 `pow` squares decode garbage on some Neural Engines (#1242). "
+                        + "Re-download the 2.0 model files.")
+                decoderVariant = .v3
+                decoderURL = v3URL
+            }
+        }
+
+        guard fm.fileExists(atPath: decoderURL.path) else {
             throw CohereAsrError.modelNotFound(
                 "Decoder not found at \(decoderURL.path) (variant: \(decoderVariant)).")
         }
@@ -1705,8 +1737,8 @@ public actor CoherePipeline {
         let melFrames = min(featureLength, boundary.shape[1].intValue)
         guard numFrames <= ctc.shape[1].intValue else {
             throw CohereAsrError.encodingFailed(
-                "Alignment head returned \(ctc.shape[1]) CTC frames for \(featureLength) mel frames (\(numFrames) needed)"
-            )
+                "Alignment head returned \(ctc.shape[1]) CTC frames for \(featureLength) mel frames "
+                    + "(\(numFrames) needed)")
         }
         let ctcLogits = copyLeadingRows(ctc, rows: numFrames, columns: alignment.vocabSize)
         let boundaryLogits = copyLeadingRows(boundary, rows: melFrames, columns: 2)
