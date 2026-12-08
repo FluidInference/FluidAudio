@@ -379,6 +379,46 @@ public actor CoherePipeline {
         /// Head dimension, from the last axis of the `k_cache_0` shape (128 in
         /// all three exports).
         public let headDim: Int
+        /// The word timestamp heads and their tokenizer, when `loadModels`
+        /// found `cohere_encoder_v2` and `cohere_alignment_head` (2.0 repos);
+        /// `nil` means results carry no word timings.
+        public let alignment: AlignmentModels?
+
+        public init(
+            encoder: MLModel, decoder: MLModel, vocabulary: [Int: String], decoderVariant: DecoderVariant,
+            cacheLength: Int, cacheDataType: MLMultiArrayDataType, encoderComputeUnits: MLComputeUnits,
+            decoderComputeUnits: MLComputeUnits, model: CohereAsrConfig.Model, numDecoderLayers: Int,
+            numKVHeads: Int, headDim: Int, alignment: AlignmentModels? = nil
+        ) {
+            self.encoder = encoder
+            self.decoder = decoder
+            self.vocabulary = vocabulary
+            self.decoderVariant = decoderVariant
+            self.cacheLength = cacheLength
+            self.cacheDataType = cacheDataType
+            self.encoderComputeUnits = encoderComputeUnits
+            self.decoderComputeUnits = decoderComputeUnits
+            self.model = model
+            self.numDecoderLayers = numDecoderLayers
+            self.numKVHeads = numKVHeads
+            self.headDim = headDim
+            self.alignment = alignment
+        }
+    }
+
+    /// Cohere Transcribe 2.0's word timestamp heads (`cohere_alignment_head`,
+    /// FP32): a CTC head over the 80 ms encoder frames of an early block and a
+    /// word boundary head over the 10 ms mel frames, fed with the two block
+    /// states `cohere_encoder_v2` returns next to `hidden_states`. The host
+    /// aligns the transcript on them (`CohereWordAligner`), as upstream
+    /// `CohereAsrV2Processor.align_word_timestamps` does.
+    public struct AlignmentModels: Sendable {
+        public let head: MLModel
+        public let tokenizer: CohereAlignmentTokenizer
+        /// Classes per CTC frame (14,965: the alignment vocabulary plus the
+        /// blank), read from the head's `word_timestamp_logits` output.
+        public let vocabSize: Int
+        public let computeUnits: MLComputeUnits
     }
 
     private let melExtractor: CohereMelSpectrogram
@@ -460,6 +500,16 @@ public actor CoherePipeline {
     /// `defaultEncoderComputeUnits` / `defaultDecoderComputeUnits` (both
     /// `.cpuAndNeuralEngine`). Keep the encoder off the GPU unless you can
     /// spare ~10 GB; see `defaultEncoderComputeUnits`.
+    ///
+    /// `wordTimestamps` (default on) loads Cohere Transcribe 2.0's word
+    /// timestamp heads when `encoderDir` holds `cohere_encoder_v2.mlmodelc`
+    /// and `cohere_alignment_head.mlmodelc` and `vocabDir` holds
+    /// `alignment_tokenizer.json`; results then carry `wordTimings`. The v2
+    /// encoder is the shipped encoder with two extra outputs, so it is used
+    /// for decoding too. Without those files, or with `wordTimestamps: false`,
+    /// the plain `cohere_encoder.mlmodelc` loads and results have no timings.
+    /// The heads are FP32 and load with `alignmentComputeUnits` (default
+    /// `.cpuAndGPU`; they take ~17 ms per 35 s window on an M5 Pro).
     public static func loadModels(
         encoderDir: URL,
         decoderDir: URL,
@@ -468,7 +518,9 @@ public actor CoherePipeline {
         decoderVariant: DecoderVariant = .v3,
         computeUnits: MLComputeUnits? = nil,
         encoderComputeUnits: MLComputeUnits? = nil,
-        decoderComputeUnits: MLComputeUnits? = nil
+        decoderComputeUnits: MLComputeUnits? = nil,
+        wordTimestamps: Bool = true,
+        alignmentComputeUnits: MLComputeUnits = .cpuAndGPU
     ) async throws -> LoadedModels {
         let units = resolveComputeUnits(
             shared: computeUnits, encoder: encoderComputeUnits, decoder: decoderComputeUnits)
@@ -477,8 +529,25 @@ public actor CoherePipeline {
         let decoderConfig = MLModelConfiguration()
         decoderConfig.computeUnits = units.decoder
 
-        let encoderURL = encoderDir.appendingPathComponent(
-            ModelNames.CohereTranscribe.encoderCompiledFile)
+        let fm = FileManager.default
+        let encoderV1URL = encoderDir.appendingPathComponent(ModelNames.CohereTranscribe.encoderCompiledFile)
+        let encoderV2URL = encoderDir.appendingPathComponent(ModelNames.CohereTranscribe.encoderV2CompiledFile)
+        let headURL = encoderDir.appendingPathComponent(ModelNames.CohereTranscribe.alignmentHeadCompiledFile)
+        let alignmentTokenizerURL = vocabDir.appendingPathComponent(ModelNames.CohereTranscribe.alignmentTokenizer)
+        let wantAlignment = wordTimestamps && model.supportsWordTimestamps
+        let haveAlignment =
+            wantAlignment && fm.fileExists(atPath: encoderV2URL.path) && fm.fileExists(atPath: headURL.path)
+            && fm.fileExists(atPath: alignmentTokenizerURL.path)
+        if wantAlignment, !haveAlignment {
+            pipelineLogger.info(
+                "Word timestamps off: \(ModelNames.CohereTranscribe.encoderV2CompiledFile), "
+                    + "\(ModelNames.CohereTranscribe.alignmentHeadCompiledFile) or "
+                    + "\(ModelNames.CohereTranscribe.alignmentTokenizer) missing next to the encoder / vocab.")
+        }
+        // The v2 encoder decodes identically; use it whenever it is the only one present.
+        let useV2 =
+            haveAlignment || (!fm.fileExists(atPath: encoderV1URL.path) && fm.fileExists(atPath: encoderV2URL.path))
+        let encoderURL = useV2 ? encoderV2URL : encoderV1URL
         let decoderURL = decoderDir.appendingPathComponent(decoderVariant.compiledFileName)
 
         guard FileManager.default.fileExists(atPath: decoderURL.path) else {
@@ -513,6 +582,38 @@ public actor CoherePipeline {
                 + "\(layout.kvHeads) KV heads x \(layout.headDim), \(cacheLength)-slot KV cache")
 
         let vocab = try loadVocabulary(vocabDir: vocabDir)
+
+        var alignment: AlignmentModels?
+        if haveAlignment {
+            guard encoder.modelDescription.outputDescriptionsByName["word_timestamp_states"] != nil,
+                encoder.modelDescription.outputDescriptionsByName["word_boundary_states"] != nil
+            else {
+                throw CohereAsrError.modelNotFound(
+                    "Encoder at \(encoderURL.path) lacks the word_timestamp_states / word_boundary_states "
+                        + "outputs the word timestamp heads read; re-download the 2.0 model files.")
+            }
+            let headConfig = MLModelConfiguration()
+            headConfig.computeUnits = alignmentComputeUnits
+            pipelineLogger.info(
+                "Loading word timestamp heads from \(headURL.path) (\(describe(alignmentComputeUnits)))")
+            let head = try await MLModel.load(contentsOf: headURL, configuration: headConfig)
+            guard
+                let logitsShape = head.modelDescription.outputDescriptionsByName["word_timestamp_logits"]?
+                    .multiArrayConstraint?.shape, logitsShape.count == 3
+            else {
+                throw CohereAsrError.modelNotFound(
+                    "Alignment head at \(headURL.path) declares no [1, frames, classes] word_timestamp_logits output.")
+            }
+            let tokenizer = try CohereAlignmentTokenizer.load(from: alignmentTokenizerURL)
+            let vocabSize = logitsShape[2].intValue
+            guard tokenizer.blankId < vocabSize else {
+                throw CohereAsrError.modelNotFound(
+                    "Alignment tokenizer blank id \(tokenizer.blankId) is outside the head's \(vocabSize) classes.")
+            }
+            alignment = AlignmentModels(
+                head: head, tokenizer: tokenizer, vocabSize: vocabSize, computeUnits: alignmentComputeUnits)
+        }
+
         return LoadedModels(
             encoder: encoder,
             decoder: decoder,
@@ -525,7 +626,8 @@ public actor CoherePipeline {
             model: model,
             numDecoderLayers: layout.layers,
             numKVHeads: layout.kvHeads,
-            headDim: layout.headDim)
+            headDim: layout.headDim,
+            alignment: alignment)
     }
 
     /// Layer count, KV heads and head dimension of a cache-external decoder:
@@ -686,6 +788,51 @@ public actor CoherePipeline {
         /// windows was dropped; the budget is `maxNewTokens` or, by default,
         /// the decoder's cache length minus the prompt.
         public let cappedWindows: Int
+        /// Word times on the input audio's clock from Cohere Transcribe 2.0's
+        /// word timestamp heads (`LoadedModels.alignment`): one entry per
+        /// word of `text` that has CTC labels (punctuation-only words have
+        /// none), in text order; one per decoder piece for Japanese and
+        /// Chinese, as upstream. `nil` when the heads are not loaded. Over
+        /// several `transcribeLong` windows the lists are cut where the text
+        /// is, so they follow `text` word for word.
+        public let wordTimings: [WordTiming]?
+        /// The same timings as `TokenTiming`s for callers that consume
+        /// Parakeet's: `token` is the word with a leading `▁` (so
+        /// `buildWordTimings` returns `wordTimings`), `tokenId` is -1 (a word
+        /// spans several decoder tokens) and `confidence` the mean CTC
+        /// posterior of the word's labels along the alignment path.
+        public let tokenTimings: [TokenTiming]?
+        /// What the aligner could not do, when anything: words left untimed
+        /// because a window held too few frames, or a word boundary placement
+        /// that fell back to the 80 ms CTC times. `nil` when all went well.
+        public let alignmentError: String?
+        /// Time in the word timestamp heads and the host alignment, summed
+        /// over the windows (0 without heads).
+        public let alignmentSeconds: Double
+
+        public init(
+            text: String,
+            tokenIds: [Int],
+            encoderSeconds: Double,
+            decoderSeconds: Double,
+            totalSeconds: Double,
+            cappedWindows: Int,
+            wordTimings: [WordTiming]? = nil,
+            tokenTimings: [TokenTiming]? = nil,
+            alignmentError: String? = nil,
+            alignmentSeconds: Double = 0
+        ) {
+            self.text = text
+            self.tokenIds = tokenIds
+            self.encoderSeconds = encoderSeconds
+            self.decoderSeconds = decoderSeconds
+            self.totalSeconds = totalSeconds
+            self.cappedWindows = cappedWindows
+            self.wordTimings = wordTimings
+            self.tokenTimings = tokenTimings
+            self.alignmentError = alignmentError
+            self.alignmentSeconds = alignmentSeconds
+        }
     }
 
     /// Output-token budget for one window: the caller's `maxNewTokens` if
@@ -718,6 +865,10 @@ public actor CoherePipeline {
         let budget: Int
         let repetitionPenalty: Float
         let noRepeatNgram: Int
+        /// The named language, or `nil` for detection; the aligner times
+        /// Japanese and Chinese per decoder piece, and guesses from the text
+        /// when the language was detected.
+        let language: CohereAsrConfig.Language?
 
         init(
             models: LoadedModels,
@@ -727,6 +878,7 @@ public actor CoherePipeline {
             repetitionPenalty: Float?,
             noRepeatNgram: Int?
         ) throws {
+            self.language = language
             prompt = try models.model.promptSequence(language: language, mode: transcriptMode)
             budget = CoherePipeline.resolveMaxNewTokens(
                 requested: maxNewTokens, cacheLength: models.cacheLength, promptCount: prompt.count)
@@ -761,7 +913,17 @@ public actor CoherePipeline {
             models: models, language: language, transcriptMode: transcriptMode,
             maxNewTokens: maxNewTokens, repetitionPenalty: repetitionPenalty, noRepeatNgram: noRepeatNgram)
         return try await Self.transcribeWindow(
-            audio: audio, models: models, settings: settings, melConfig: melExtractor.config, label: nil)
+            audio: audio, models: models, settings: settings, melConfig: melExtractor.config, label: nil
+        ).result
+    }
+
+    /// One window's result plus, for `transcribeLong`'s stitching, which
+    /// decoder tokens each timed word covers (see `stitchWindows`).
+    struct WindowOutput: Sendable {
+        let result: TranscriptionResult
+        /// Token index ranges (into `result.tokenIds`) of the words that
+        /// have timings, in order; empty without heads.
+        let timedWordTokenRanges: [Range<Int>]
     }
 
     /// Mel → encoder → cache-external decode → detokenize for one window of at
@@ -775,8 +937,9 @@ public actor CoherePipeline {
         models: LoadedModels,
         settings: WindowSettings,
         melConfig: CohereMelSpectrogram.Config,
-        label: String?
-    ) async throws -> TranscriptionResult {
+        label: String?,
+        timeOffset: Double = 0
+    ) async throws -> WindowOutput {
         let total0 = CFAbsoluteTimeGetCurrent()
 
         // 1) Mel spectrogram + pad to 3500
@@ -789,9 +952,11 @@ public actor CoherePipeline {
 
         // 2) Encoder
         let enc0 = CFAbsoluteTimeGetCurrent()
-        let (encoderHidden, encoderValid) = try await runEncoder(
+        let encoded = try await runEncoder(
             paddedMel: paddedMel, featureLength: featureLength, encoder: models.encoder,
-            model: models.model)
+            model: models.model, keepAlignmentInputs: models.alignment != nil)
+        let encoderHidden = encoded.hidden
+        let encoderValid = encoded.encoderValidFrames
         let encoderSecs = CFAbsoluteTimeGetCurrent() - enc0
 
         // 3) Cache-external decode
@@ -828,13 +993,40 @@ public actor CoherePipeline {
         // 4) Detokenize
         let text = convertTokensToText(decoded.tokens, vocabulary: models.vocabulary)
 
-        return TranscriptionResult(
+        // 5) Word timestamps
+        var wordTimings: [WordTiming]?
+        var tokenTimings: [TokenTiming]?
+        var alignmentError: String?
+        var alignmentSecs: Double = 0
+        var timedRanges: [Range<Int>] = []
+        if let alignment = models.alignment, let inputs = encoded.alignmentInputs {
+            let align0 = CFAbsoluteTimeGetCurrent()
+            let aligned = try alignWords(
+                tokenIds: decoded.tokens, text: text, alignment: alignment, inputs: inputs,
+                featureLength: featureLength, vocabulary: models.vocabulary, language: settings.language,
+                timeOffset: timeOffset)
+            alignmentSecs = CFAbsoluteTimeGetCurrent() - align0
+            wordTimings = aligned.result.wordTimings
+            tokenTimings = aligned.result.tokenTimings
+            alignmentError = aligned.result.alignmentError
+            timedRanges = aligned.timedWordTokenRanges
+            if let alignmentError {
+                pipelineLogger.warning("\(prefix)Word timestamps: \(alignmentError)")
+            }
+        }
+
+        let result = TranscriptionResult(
             text: text,
             tokenIds: decoded.tokens,
             encoderSeconds: encoderSecs,
             decoderSeconds: decoderSecs,
             totalSeconds: CFAbsoluteTimeGetCurrent() - total0,
-            cappedWindows: decoded.hitCap ? 1 : 0)
+            cappedWindows: decoded.hitCap ? 1 : 0,
+            wordTimings: wordTimings,
+            tokenTimings: tokenTimings,
+            alignmentError: alignmentError,
+            alignmentSeconds: alignmentSecs)
+        return WindowOutput(result: result, timedWordTokenRanges: timedRanges)
     }
 
     // MARK: Long-form (sliding-window over the 35 s single-chunk encoder)
@@ -929,6 +1121,80 @@ public actor CoherePipeline {
         return out
     }
 
+    struct StitchedWindows {
+        let tokens: [Int]
+        let wordTimings: [WordTiming]
+        let tokenTimings: [TokenTiming]
+    }
+
+    /// `stitchTokens` for whole windows: the token streams are joined as
+    /// there, and the windows' word timings are cut at the same places, so
+    /// the stitched timings follow the stitched text word for word. At a
+    /// merged seam the prefix keeps the words that end before its cut and the
+    /// suffix drops the words that start before its cut, the same tokens the
+    /// text drops. A word the cut splits keeps the prefix's timing and takes
+    /// its text from the merged tokens (the prefix's head pieces and the
+    /// suffix's tail pieces), as the stitched text spells it.
+    static func stitchWindows(
+        _ windows: [(range: Range<Int>, output: WindowOutput)], vocabulary: [Int: String]
+    ) -> StitchedWindows {
+        var tokens: [Int] = []
+        var wordTimings: [WordTiming] = []
+        var tokenTimings: [TokenTiming] = []
+        // Token range, in `tokens`, of each kept timing's word: the prefix cut
+        // needs to know which timings fall in the dropped tail.
+        var timingRanges: [Range<Int>] = []
+        var previousEnd: Int?
+        for window in windows {
+            let result = window.output.result
+            let ranges = window.output.timedWordTokenRanges
+            let words = result.wordTimings ?? []
+            let wordTokens = result.tokenTimings ?? []
+            let count = min(ranges.count, words.count, wordTokens.count)
+            var firstKept = 0
+            var base = tokens.count
+            if let previousEnd, previousEnd > window.range.lowerBound {
+                let merge = mergeTokenStreamsWithCut(prefix: tokens, suffix: result.tokenIds)
+                // Drop the timings whose word lies entirely in the dropped prefix tail.
+                let keepBelow = merge.prefixKept
+                while let last = timingRanges.last, last.lowerBound >= keepBelow {
+                    timingRanges.removeLast()
+                    wordTimings.removeLast()
+                    tokenTimings.removeLast()
+                }
+                // Skip the suffix words that start before its cut.
+                while firstKept < count, ranges[firstKept].lowerBound < merge.suffixSkipped { firstKept += 1 }
+                tokens = merge.tokens
+                base = merge.prefixKept - merge.suffixSkipped
+                // A word split by the cut: respell it from the merged tokens.
+                if let last = timingRanges.last, last.upperBound > keepBelow {
+                    var end = keepBelow
+                    if firstKept > 0, ranges[firstKept - 1].upperBound > merge.suffixSkipped {
+                        end += ranges[firstKept - 1].upperBound - merge.suffixSkipped
+                    }
+                    let spelled = convertTokensToText(Array(tokens[last.lowerBound..<end]), vocabulary: vocabulary)
+                    let old = wordTimings[wordTimings.count - 1]
+                    let oldToken = tokenTimings[tokenTimings.count - 1]
+                    wordTimings[wordTimings.count - 1] = WordTiming(
+                        word: spelled, startTime: old.startTime, endTime: old.endTime)
+                    tokenTimings[tokenTimings.count - 1] = TokenTiming(
+                        token: CohereAlignmentTokenizer.defaultWordStartToken + spelled, tokenId: oldToken.tokenId,
+                        startTime: oldToken.startTime, endTime: oldToken.endTime, confidence: oldToken.confidence)
+                    timingRanges[timingRanges.count - 1] = last.lowerBound..<end
+                }
+            } else {
+                tokens += result.tokenIds
+            }
+            for i in firstKept..<count {
+                wordTimings.append(words[i])
+                tokenTimings.append(wordTokens[i])
+                timingRanges.append((base + ranges[i].lowerBound)..<(base + ranges[i].upperBound))
+            }
+            previousEnd = window.range.upperBound
+        }
+        return StitchedWindows(tokens: tokens, wordTimings: wordTimings, tokenTimings: tokenTimings)
+    }
+
     /// Whether `text` reads as a script written without spaces: it has
     /// Han, Hiragana or Katakana characters and no internal whitespace.
     static func looksSpaceless(_ text: String) -> Bool {
@@ -993,7 +1259,8 @@ public actor CoherePipeline {
                 return Self.emptyResult(since: total0)
             }
             return try await Self.transcribeWindow(
-                audio: audio, models: models, settings: settings, melConfig: melExtractor.config, label: nil)
+                audio: audio, models: models, settings: settings, melConfig: melExtractor.config, label: nil
+            ).result
         }
 
         // Language detection (`nil`) cannot tell a spaceless script apart, so
@@ -1031,16 +1298,23 @@ public actor CoherePipeline {
 
         var encoderSecs: Double = 0
         var decoderSecs: Double = 0
+        var alignmentSecs: Double = 0
         var cappedWindows = 0
-        for window in windows {
-            encoderSecs += window.result.encoderSeconds
-            decoderSecs += window.result.decoderSeconds
-            cappedWindows += window.result.cappedWindows
+        var alignmentErrors: [String] = []
+        for (index, window) in windows.enumerated() {
+            encoderSecs += window.output.result.encoderSeconds
+            decoderSecs += window.output.result.decoderSeconds
+            alignmentSecs += window.output.result.alignmentSeconds
+            cappedWindows += window.output.result.cappedWindows
+            if let error = window.output.result.alignmentError {
+                alignmentErrors.append("window \(index): \(error)")
+            }
         }
-        let tokens = Self.stitchTokens(windows.map { ($0.range, $0.result.tokenIds) })
+        let stitched = Self.stitchWindows(windows.map { ($0.range, $0.output) }, vocabulary: models.vocabulary)
+        let tokens = stitched.tokens
 
         let text: String
-        let texts = windows.map { $0.result.text.trimmingCharacters(in: .whitespacesAndNewlines) }
+        let texts = windows.map { $0.output.result.text.trimmingCharacters(in: .whitespacesAndNewlines) }
         let spaceless = language?.writesWithoutSpaces ?? texts.filter { !$0.isEmpty }.allSatisfy(Self.looksSpaceless)
         if pause != nil, spaceless {
             // The SentencePiece `▁` that opens each chunk would otherwise turn
@@ -1056,7 +1330,11 @@ public actor CoherePipeline {
             encoderSeconds: encoderSecs,
             decoderSeconds: decoderSecs,
             totalSeconds: CFAbsoluteTimeGetCurrent() - total0,
-            cappedWindows: cappedWindows)
+            cappedWindows: cappedWindows,
+            wordTimings: models.alignment == nil ? nil : stitched.wordTimings,
+            tokenTimings: models.alignment == nil ? nil : stitched.tokenTimings,
+            alignmentError: alignmentErrors.isEmpty ? nil : alignmentErrors.joined(separator: " "),
+            alignmentSeconds: alignmentSecs)
     }
 
     private static func emptyResult(since start: CFAbsoluteTime) -> TranscriptionResult {
@@ -1077,12 +1355,12 @@ public actor CoherePipeline {
         settings: WindowSettings,
         melConfig: CohereMelSpectrogram.Config,
         maxConcurrency: Int
-    ) async throws -> [(range: Range<Int>, result: TranscriptionResult)] {
+    ) async throws -> [(range: Range<Int>, output: WindowOutput)] {
         let width = max(1, min(maxConcurrency, ranges.count))
         let sr = Double(CohereAsrConfig.sampleRate)
-        var results = [TranscriptionResult?](repeating: nil, count: ranges.count)
+        var results = [WindowOutput?](repeating: nil, count: ranges.count)
 
-        try await withThrowingTaskGroup(of: (Int, TranscriptionResult).self) { group in
+        try await withThrowingTaskGroup(of: (Int, WindowOutput).self) { group in
             var next = 0
             func addNext() {
                 guard next < ranges.count else { return }
@@ -1093,10 +1371,17 @@ public actor CoherePipeline {
                 let label = String(
                     format: "Window %d [%.2fs, %.2fs)", index, Double(range.lowerBound) / sr,
                     Double(range.upperBound) / sr)
+                // Word times are reported on the mel grid of the window, so the
+                // offset is the window start rounded to a whole 10 ms frame.
+                let offsetFrames =
+                    (range.lowerBound + CohereAsrConfig.MelSpec.hopLength / 2)
+                    / CohereAsrConfig.MelSpec.hopLength
+                let timeOffset = Double(offsetFrames) * Double(CohereAsrConfig.MelSpec.hopLength) / sr
                 _ = group.addTaskUnlessCancelled {
                     try Task.checkCancellation()
                     let result = try await transcribeWindow(
-                        audio: chunk, models: models, settings: settings, melConfig: melConfig, label: label)
+                        audio: chunk, models: models, settings: settings, melConfig: melConfig, label: label,
+                        timeOffset: timeOffset)
                     return (index, result)
                 }
             }
@@ -1107,7 +1392,7 @@ public actor CoherePipeline {
             }
         }
 
-        var out: [(range: Range<Int>, result: TranscriptionResult)] = []
+        var out: [(range: Range<Int>, output: WindowOutput)] = []
         out.reserveCapacity(ranges.count)
         for (range, result) in zip(ranges, results) {
             guard let result else {
@@ -1205,14 +1490,33 @@ public actor CoherePipeline {
         windowTokens: Int = 48,
         minMatch: Int = 4
     ) -> [Int] {
-        if prefix.isEmpty { return suffix }
-        if suffix.isEmpty { return prefix }
+        mergeTokenStreamsWithCut(prefix: prefix, suffix: suffix, windowTokens: windowTokens, minMatch: minMatch).tokens
+    }
+
+    struct TokenMerge {
+        let tokens: [Int]
+        /// Tokens of `prefix` kept (the rest of its tail was dropped).
+        let prefixKept: Int
+        /// Tokens of `suffix` dropped from its head; the merged stream is
+        /// `prefix[..<prefixKept] + suffix[suffixSkipped...]`.
+        let suffixSkipped: Int
+    }
+
+    /// `mergeTokenStreams` with the cut it made, for `stitchWindows`.
+    static func mergeTokenStreamsWithCut(
+        prefix: [Int],
+        suffix: [Int],
+        windowTokens: Int = 48,
+        minMatch: Int = 4
+    ) -> TokenMerge {
+        if prefix.isEmpty { return TokenMerge(tokens: suffix, prefixKept: 0, suffixSkipped: 0) }
+        if suffix.isEmpty { return TokenMerge(tokens: prefix, prefixKept: prefix.count, suffixSkipped: 0) }
 
         let pTail = Array(prefix.suffix(windowTokens))
         let sHead = Array(suffix.prefix(windowTokens))
         let m = pTail.count
         let n = sHead.count
-        if m == 0 || n == 0 { return prefix + suffix }
+        if m == 0 || n == 0 { return TokenMerge(tokens: prefix + suffix, prefixKept: prefix.count, suffixSkipped: 0) }
 
         // Classic LCS-substring DP (O(m·n), m,n ≤ windowTokens).
         var dp = [Int](repeating: 0, count: n + 1)
@@ -1239,19 +1543,43 @@ public actor CoherePipeline {
             }
         }
 
-        guard bestLen >= minMatch else { return prefix + suffix }
+        guard bestLen >= minMatch else {
+            return TokenMerge(tokens: prefix + suffix, prefixKept: prefix.count, suffixSkipped: 0)
+        }
         let prefixDrop = m - bestPEnd
-        guard prefixDrop + bestSEnd <= windowTokens else { return prefix + suffix }
+        guard prefixDrop + bestSEnd <= windowTokens else {
+            return TokenMerge(tokens: prefix + suffix, prefixKept: prefix.count, suffixSkipped: 0)
+        }
 
         // Cut both streams at the end of the matched run.
-        return Array(prefix.prefix(prefix.count - prefixDrop)) + Array(suffix.dropFirst(bestSEnd))
+        let kept = prefix.count - prefixDrop
+        return TokenMerge(
+            tokens: Array(prefix.prefix(kept)) + Array(suffix.dropFirst(bestSEnd)),
+            prefixKept: kept, suffixSkipped: bestSEnd)
     }
 
     // MARK: Encoder
 
+    /// What the word timestamp heads read: the two encoder block states and
+    /// the mel the encoder saw.
+    struct AlignmentInputs {
+        let wordTimestampStates: MLMultiArray
+        let wordBoundaryStates: MLMultiArray
+        let mel: MLMultiArray
+    }
+
+    struct EncoderOutput {
+        let hidden: MLMultiArray
+        let encoderValidFrames: Int
+        /// Present when the loaded encoder is `cohere_encoder_v2` and the
+        /// caller asked for them.
+        let alignmentInputs: AlignmentInputs?
+    }
+
     private static func runEncoder(
-        paddedMel: [[Float]], featureLength: Int, encoder: MLModel, model: CohereAsrConfig.Model
-    ) async throws -> (hidden: MLMultiArray, encoderValidFrames: Int) {
+        paddedMel: [[Float]], featureLength: Int, encoder: MLModel, model: CohereAsrConfig.Model,
+        keepAlignmentInputs: Bool = false
+    ) async throws -> EncoderOutput {
         let nMels = CohereAsrConfig.numMelBins
         let nFrames = 3_500
 
@@ -1277,7 +1605,155 @@ public actor CoherePipeline {
         let encoderSeqLen = hidden.shape[1].intValue
         let encoderValid = model.encoderValidFrames(
             featureLength: featureLength, encoderSeqLen: encoderSeqLen)
-        return (hidden, encoderValid)
+        var alignmentInputs: AlignmentInputs?
+        if keepAlignmentInputs,
+            let ts = out.featureValue(for: "word_timestamp_states")?.multiArrayValue,
+            let wb = out.featureValue(for: "word_boundary_states")?.multiArrayValue
+        {
+            alignmentInputs = AlignmentInputs(wordTimestampStates: ts, wordBoundaryStates: wb, mel: mel)
+        }
+        return EncoderOutput(hidden: hidden, encoderValidFrames: encoderValid, alignmentInputs: alignmentInputs)
+    }
+
+    // MARK: Word timestamps
+
+    /// One unit the aligner times, and the decoder tokens it covers.
+    struct AlignmentUnit: Equatable {
+        let text: String
+        let tokens: Range<Int>
+    }
+
+    /// The words of a window as `CohereAsrV2Processor._split_words` sees
+    /// them, from the decoder pieces rather than the text: for Japanese and
+    /// Chinese every piece is a unit (upstream times the main tokenizer's
+    /// pieces), otherwise the pieces between two `▁` word starts make a
+    /// word. A byte-fallback piece on its own reads as U+FFFD, which gets no
+    /// CTC labels, as upstream. Special tokens are skipped but keep their
+    /// index, so `tokens` indexes `tokenIds`.
+    static func alignmentUnits(tokenIds: [Int], vocabulary: [Int: String], noSpace: Bool) -> [AlignmentUnit] {
+        var units: [AlignmentUnit] = []
+        var groupStart: Int?
+        func isSpecial(_ id: Int) -> Bool {
+            if id <= 4 || id == CohereAsrConfig.SpecialTokens.eosToken { return true }
+            guard let piece = vocabulary[id] else { return true }
+            return piece.isEmpty || piece.hasPrefix("<|")
+        }
+        func flush(_ end: Int) {
+            guard let start = groupStart, start < end else { return }
+            let text = convertTokensToText(Array(tokenIds[start..<end]), vocabulary: vocabulary)
+            units.append(AlignmentUnit(text: text, tokens: start..<end))
+            groupStart = nil
+        }
+        for (index, id) in tokenIds.enumerated() {
+            if isSpecial(id) {
+                flush(index)
+                continue
+            }
+            let piece = vocabulary[id] ?? ""
+            if noSpace {
+                let text: String
+                if parseByteFallback(piece) != nil {
+                    text = "\u{FFFD}"
+                } else {
+                    text = piece.replacingOccurrences(of: "\u{2581}", with: " ").trimmingCharacters(in: .whitespaces)
+                }
+                units.append(AlignmentUnit(text: text, tokens: index..<(index + 1)))
+            } else {
+                if piece.hasPrefix("\u{2581}") { flush(index) }
+                if groupStart == nil { groupStart = index }
+            }
+        }
+        flush(tokenIds.count)
+        return units
+    }
+
+    /// Run the word timestamp heads on one window and align its words.
+    private static func alignWords(
+        tokenIds: [Int],
+        text: String,
+        alignment: AlignmentModels,
+        inputs: AlignmentInputs,
+        featureLength: Int,
+        vocabulary: [Int: String],
+        language: CohereAsrConfig.Language?,
+        timeOffset: Double
+    ) throws -> (result: CohereWordAligner.AlignmentResult, timedWordTokenRanges: [Range<Int>]) {
+        let featLen = try MLMultiArray(shape: [1], dataType: .int32)
+        featLen[0] = NSNumber(value: featureLength)
+        let provider = try MLDictionaryFeatureProvider(dictionary: [
+            "word_timestamp_states": MLFeatureValue(multiArray: inputs.wordTimestampStates),
+            "word_boundary_states": MLFeatureValue(multiArray: inputs.wordBoundaryStates),
+            "input_features": MLFeatureValue(multiArray: inputs.mel),
+            "feature_length": MLFeatureValue(multiArray: featLen),
+        ])
+        let out = try autoreleasepool { try alignment.head.prediction(from: provider) }
+        guard let ctc = out.featureValue(for: "word_timestamp_logits")?.multiArrayValue,
+            let boundary = out.featureValue(for: "word_boundary_logits")?.multiArrayValue
+        else {
+            throw CohereAsrError.encodingFailed(
+                "Alignment head output missing 'word_timestamp_logits' or 'word_boundary_logits'")
+        }
+        guard ctc.shape.count == 3, ctc.shape[2].intValue == alignment.vocabSize,
+            boundary.shape.count == 3, boundary.shape[2].intValue == 2
+        else {
+            throw CohereAsrError.encodingFailed(
+                "Alignment head outputs have shapes \(ctc.shape) / \(boundary.shape); expected "
+                    + "[1, frames, \(alignment.vocabSize)] and [1, melFrames, 2]")
+        }
+        let config = CohereWordAligner.Config()
+        let numFrames = (featureLength + config.subsamplingFactor - 1) / config.subsamplingFactor
+        let melFrames = min(featureLength, boundary.shape[1].intValue)
+        guard numFrames <= ctc.shape[1].intValue else {
+            throw CohereAsrError.encodingFailed(
+                "Alignment head returned \(ctc.shape[1]) CTC frames for \(featureLength) mel frames (\(numFrames) needed)"
+            )
+        }
+        let ctcLogits = copyLeadingRows(ctc, rows: numFrames, columns: alignment.vocabSize)
+        let boundaryLogits = copyLeadingRows(boundary, rows: melFrames, columns: 2)
+
+        let noSpace = language?.writesWithoutSpaces ?? CohereWordAligner.isNoSpaceText(text, language: nil)
+        let units = alignmentUnits(tokenIds: tokenIds, vocabulary: vocabulary, noSpace: noSpace)
+        let result = CohereWordAligner.alignWindow(
+            text: text,
+            units: units.map(\.text),
+            wordTimestampLogits: ctcLogits,
+            vocabSize: alignment.vocabSize,
+            validMelFrames: melFrames,
+            wordBoundaryLogits: boundaryLogits,
+            tokenizer: alignment.tokenizer,
+            language: language,
+            timeOffsetSeconds: timeOffset,
+            config: config)
+        let ranges = result.timedUnitIndices.map { units[$0].tokens }
+        return (result, ranges)
+    }
+
+    /// The first `rows` rows of a `[1, rows', columns]` array as a flat
+    /// row-major `[Float]`, from Float32 or Float16 storage.
+    static func copyLeadingRows(_ array: MLMultiArray, rows: Int, columns: Int) -> [Float] {
+        let count = rows * columns
+        var out = [Float](repeating: 0, count: count)
+        guard count > 0 else { return out }
+        let strides = array.strides.map(\.intValue)
+        let contiguous = strides.count == 3 && strides[2] == 1 && strides[1] == columns
+        switch (array.dataType, contiguous) {
+        case (.float32, true):
+            let src = array.dataPointer.bindMemory(to: Float.self, capacity: count)
+            out.withUnsafeMutableBufferPointer { _ = memcpy($0.baseAddress, src, count * MemoryLayout<Float>.size) }
+        case (.float16, true):
+            let src = array.dataPointer.bindMemory(to: UInt16.self, capacity: count)
+            out.withUnsafeMutableBufferPointer { buf in
+                guard let dst = buf.baseAddress else { return }
+                Float16Conversion.toFloat32(src: src, dst: dst, count: count)
+            }
+        default:
+            for r in 0..<rows {
+                for c in 0..<columns {
+                    out[r * columns + c] = array[[0, r, c] as [NSNumber]].floatValue
+                }
+            }
+        }
+        return out
     }
 
     /// ceil(feature_length * 438 / 3500), clamped to [1, encoderSeqLen]: the

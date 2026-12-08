@@ -1891,21 +1891,47 @@ public enum ModelNames {
     ///     `k_cache_0` shape, so all three variants load with the same code.
     public enum CohereTranscribe {
         public static let encoder = "cohere_encoder"
+        /// 2.0 repos only: the encoder with two extra outputs, the block states
+        /// the word timestamp and word boundary heads read
+        /// (`word_timestamp_states`, `word_boundary_states`). Its
+        /// `hidden_states` output is identical to `cohere_encoder`'s, so the
+        /// pipeline decodes from either.
+        public static let encoderV2 = "cohere_encoder_v2"
         public static let decoderCacheExternal = "cohere_decoder_cache_external"
         public static let decoderCacheExternalV2 = "cohere_decoder_cache_external_v2"
         public static let decoderCacheExternalV3 = "cohere_decoder_cache_external_v3"
+        /// 2.0 repos only: the FP32 word timestamp (CTC, 80 ms) and word
+        /// boundary (10 ms) heads. See Documentation/ASR/Cohere.md, "Word timestamps".
+        public static let alignmentHead = "cohere_alignment_head"
         public static let vocab = "vocab.json"
+        /// 2.0 repos only: the upstream `alignment_tokenizer/tokenizer.json`
+        /// (BPE over casefolded text, 14,965 CTC classes with the blank last).
+        public static let alignmentTokenizer = "alignment_tokenizer.json"
 
         public static let encoderCompiledFile = encoder + ".mlmodelc"
+        public static let encoderV2CompiledFile = encoderV2 + ".mlmodelc"
         public static let decoderCacheExternalCompiledFile = decoderCacheExternal + ".mlmodelc"
         public static let decoderCacheExternalV2CompiledFile = decoderCacheExternalV2 + ".mlmodelc"
         public static let decoderCacheExternalV3CompiledFile = decoderCacheExternalV3 + ".mlmodelc"
+        public static let alignmentHeadCompiledFile = alignmentHead + ".mlmodelc"
 
         /// Default required set — ships the 256-slot static v3 decoder.
         public static let requiredModels: Set<String> = [
             encoderCompiledFile,
             decoderCacheExternalV3CompiledFile,
             vocab,
+        ]
+
+        /// Cohere Transcribe 2.0 and 2.0 Nano: the encoder that also returns
+        /// the alignment states, the v3 decoder, and the word timestamp heads
+        /// with their tokenizer. `CoherePipeline.loadModels` falls back to
+        /// `cohere_encoder` without timestamps when these are absent.
+        public static let requiredModelsWithWordTimestamps: Set<String> = [
+            encoderV2CompiledFile,
+            decoderCacheExternalV3CompiledFile,
+            vocab,
+            alignmentHeadCompiledFile,
+            alignmentTokenizer,
         ]
 
         /// 108-slot static v2 decoder set (pre-v3).
@@ -2208,8 +2234,11 @@ public enum ModelNames {
             return ModelNames.MultilingualG2P.requiredModels
         case .cohereTranscribe2NanoCoreml, .cohereTranscribe2Coreml:
             // The 2.0 repos publish the static v3 decoder only; there is no
-            // v1/v2 variant to select.
-            return ModelNames.CohereTranscribe.requiredModels
+            // v1/v2 variant to select. "base" skips the word timestamp files.
+            switch variant {
+            case "base": return ModelNames.CohereTranscribe.requiredModels
+            default: return ModelNames.CohereTranscribe.requiredModelsWithWordTimestamps
+            }
         case .cohereTranscribeCoreml:
             switch variant {
             case "v2": return ModelNames.CohereTranscribe.requiredModelsV2

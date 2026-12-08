@@ -37,6 +37,7 @@ prompt.
 | Release CLI, whole `transcribeLong` call (M5 Pro) | 16.9 s clip ~1.5 s (compute-units table below) | 23.7 s French clip 0.37–0.48 s (49–64x); 147 s English 1.7–2.3 s (63–85x); 107 s Japanese, pause chunks, 1.6–1.8 s (60–65x) | 23.7 s clip 1.70 s (14x); 147 s English 6.6 s (22x); 107 s Japanese 10.4 s (10x) |
 | Max RSS, release CLI, 3 calls (`/usr/bin/time -l`) | 7.4 GB (table below) | 80 MB | 4.2 GB |
 | Default anti-loop filters | repetition penalty 1.1, no-repeat 3-gram | none (plain greedy, as upstream) | none |
+| Word timestamps | – | `wordTimings` (10 ms) from the CTC + word boundary heads, `cohere_encoder_v2` + `cohere_alignment_head` (51 MB FP32) | same, 81 MB heads |
 
 Both decoders are static 256-slot cache-external graphs (`DecoderVariant.v3`);
 the runtime reads the layer count from the `k_cache_N` inputs and the KV-head
@@ -53,7 +54,8 @@ period on one English clip; the FP16 encoder also writes `τον` for `το` onc
 in a 177-token Greek clip, the INT8 encoder instead ends one French clip two
 words early. The full 2.0 model in FP16 is token-identical on 28/28. The Swift
 CLI with FluidAudio's own mel front-end reproduces the Python Core ML harness
-clip for clip. Word timestamps (the 2.0 alignment heads) are not exported yet.
+clip for clip. Word timestamps come from the 2.0 checkpoints' alignment heads;
+see "Word timestamps" below.
 
 The full 2.0 model ships in FP16 only. Its encoder carries massive-activation
 channels (values near 7,000 next to O(1) ones from layer 8 on); INT8 weights,
@@ -262,8 +264,70 @@ Japanese and from 26.9% / 15.5% to 11.9% / 12.2% for Chinese. The same cut
 did not help German or Spanish, whose long sentences get split, so the other
 languages keep the sliding window.
 
-`TranscriptionResult` also exposes `encoderSeconds`, `decoderSeconds`, and
-`totalSeconds` for per-stage profiling.
+`TranscriptionResult` also exposes `encoderSeconds`, `decoderSeconds`,
+`alignmentSeconds` and `totalSeconds` for per-stage profiling.
+
+### Word timestamps (2.0 and 2.0 Nano)
+
+Cohere Transcribe 2.0 carries two small heads for word times (#1237): a CTC
+head over the 80 ms frames of an early encoder block (block 8) and a word
+boundary head over the 10 ms mel frames (block 18 on the Nano, 24 on 2.0),
+which upstream `CohereAsrV2Processor.align_word_timestamps` turns into
+`(word, start, end)` by force-aligning the transcript's labels and then
+moving each boundary to the frame the boundary head prefers. The port runs
+the same steps on the host (`CohereWordAligner`, incl. `torchaudio`'s
+`forced_align` with its tie rules and the boundary dynamic program).
+
+The models: `cohere_encoder_v2.mlmodelc` is the shipped encoder with two more
+outputs, the block states the heads read (its `hidden_states` are identical,
+so it is the encoder for decoding too), and `cohere_alignment_head.mlmodelc`
+holds both heads in FP32 (the CTC logits run past FP16); the upstream
+`alignment_tokenizer/tokenizer.json` ships as `alignment_tokenizer.json`. The
+2.0 repos download all three by default (`Repo` variant `base` skips them).
+`loadModels` picks them up when present and otherwise loads `cohere_encoder`
+without timings; `wordTimestamps: false` opts out, `alignmentComputeUnits:`
+places the heads (default `.cpuAndGPU`). On an M5 Pro the heads and the host
+alignment add about 20 ms to a 35 s Nano window (release CLI: 213 vs 211 ms
+per call over 10 calls, within noise) and ~0.25 s to model loading; max RSS
+stays ~425 MB with the INT8 Nano encoder on the ANE.
+
+```swift
+let models = try await CoherePipeline.loadModels(
+    encoderDir: dir, decoderDir: dir, vocabDir: dir, model: .transcribe2Nano)
+let result = try await CoherePipeline().transcribeLong(audio: samples, models: models, language: .german)
+for word in result.wordTimings ?? [] {
+    print(String(format: "[%6.2f - %6.2f] %@", word.startTime, word.endTime, word.word))
+}
+```
+
+`wordTimings` holds one `WordTiming` per word of `text` that has CTC labels
+(punctuation-only words have none), in text order, on the recording's clock;
+for Japanese and Chinese one per decoder piece, as upstream times those
+languages. `tokenTimings` carries the same entries as `TokenTiming` for
+callers that consume Parakeet's (`token` is `▁` + the word, `tokenId` is -1
+since a word spans several decoder tokens, `confidence` the mean CTC
+posterior along the alignment path), so `buildWordTimings(from:)` gives
+`wordTimings` back. Over several `transcribeLong` windows the per-window
+timings are cut where the text is cut (at the longest common token run for
+sliding windows, concatenated for pause chunks), so the list follows `text`
+word for word. `alignmentError` says when a window held too few frames for
+its text or the boundary placement fell back to the 80 ms CTC times.
+`cohere-transcribe --timestamps` prints one `[start - end] word` line per
+word; `--no-word-timestamps` skips the heads.
+
+Parity, Nano INT8 encoder on the ANE, Swift CLI, the 28 upstream test clips
+with the reference transcripts, against `transformers` fp32: 926 of 953 word
+times identical, 27 within 0.08 s. The FP16 encoder's states on the ANE (and
+on Core ML's CPU path) drift on quiet frames, where the model's
+massive-activation channels form, and the heads read those states raw: in
+Python harness runs the fp16 Nano encoder moved 2.9% of the words by one
+frame and, in 2 of 56 clip runs, one word by 1–4 s onto a long silence (the
+CTC head saw spurious labels there). Upstream's own bf16 inference moves
+1.4% of the words on the same clips. Core ML's GPU path keeps the block
+states within ~1% of fp32 (the ANE and CPU paths within ~50% on those
+frames), so `encoderComputeUnits: .cpuAndGPU` is the choice when word times
+matter more than the ANE's memory footprint; its word times matched fp32 on
+927 of 953 words, none further than 0.08 s.
 
 ## Compute units and memory
 
@@ -475,6 +539,9 @@ Takeaways:
 | Component | Description |
 |---|---|
 | `cohere_encoder.mlmodelc` | Encoder: 48-layer Conformer for 03-2026 and 2.0, 24 layers for 2.0 Nano (INT8 or FP16) |
+| `cohere_encoder_v2.mlmodelc` | 2.0 repos: the same encoder with the `word_timestamp_states` / `word_boundary_states` outputs the heads read (same `hidden_states`) |
+| `cohere_alignment_head.mlmodelc` | 2.0 repos: word timestamp (CTC, 14,965 classes, 80 ms) and word boundary (10 ms) heads, FP32 (51 MB Nano, 81 MB 2.0) |
+| `alignment_tokenizer.json` | 2.0 repos: the upstream alignment tokenizer (BPE over casefolded text, blank = `▁`) |
 | `cohere_decoder_cache_external_v3.mlmodelc` | Static 256-slot cache-external decoder, all checkpoints (8 layers for 03-2026 and 2.0, 4 for 2.0 Nano; the runtime reads the layout) |
 | `cohere_decoder_cache_external.mlmodelc` | 03-2026 v1 decoder, dynamic cache (8 layers) |
 | `vocab.json` | id → piece map (16,384 entries) |
