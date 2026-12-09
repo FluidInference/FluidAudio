@@ -80,6 +80,33 @@ public actor AsrManager {
     internal var vocabulary: [Int: String] = [:]
     /// Sentence-final punctuation ids resolved from `vocabulary` (issue #905).
     internal var punctuationTokenIds: Set<Int> = Set(ASRConstants.punctuationTokens)
+    /// Decode-time custom vocabulary (v3-family models), see `setCustomVocabulary`.
+    internal var customVocabularyTerms: [CustomVocabularyTerm] = []
+
+    /// Configure decode-time hotword biasing for v3-family models (`NemotronVocabularyBias`
+    /// on the TDT joint's top-K logits). Needs no CTC model, so non-English terms work.
+    /// Pass an empty list to disable. Other model versions ignore it.
+    ///
+    /// `weight` is a per-token log-prob bonus; most terms should omit it
+    /// (default `NemotronVocabularyBias.defaultBoost`). Set it before transcribing, not during:
+    /// the match state restarts with every window.
+    public func setCustomVocabulary(_ terms: [CustomVocabularyTerm]) {
+        customVocabularyTerms = terms
+        if !terms.isEmpty, !terms.contains(where: NemotronVocabularyBias.isUsable) {
+            logger.warning("Custom vocabulary has no usable term (min. 3 letters, positive weight); biasing is off.")
+        }
+        warnIfVocabularyUnsupported()
+    }
+
+    /// Worker clones take the vocabulary without repeating the warnings.
+    internal func adoptCustomVocabulary(_ terms: [CustomVocabularyTerm]) {
+        customVocabularyTerms = terms
+    }
+
+    private func warnIfVocabularyUnsupported() {
+        guard !customVocabularyTerms.isEmpty, let version = asrModels?.version, !version.isV3Family else { return }
+        logger.warning("Custom vocabulary needs a v3-family model; \(version) ignores it.")
+    }
     #if DEBUG
     // Test-only setter
     internal func setVocabularyForTesting(_ vocab: [Int: String]) {
@@ -197,6 +224,7 @@ public actor AsrManager {
         logger.info("Loading AsrManager with provided models")
 
         self.asrModels = models
+        warnIfVocabularyUnsupported()
         self.preprocessorModel = models.preprocessor
         self.encoderModel = models.encoder
         self.encoderLadder = models.encoderLadder
@@ -373,7 +401,8 @@ public actor AsrManager {
                 vocabulary: vocabulary,
                 punctuationTokenIds: punctuationTokenIds,
                 emitTokensAfterGlobalFrame: emitTokensAfterGlobalFrame,
-                initialTimeIndexOverride: initialTimeIndexOverride
+                initialTimeIndexOverride: initialTimeIndexOverride,
+                vocabularyTerms: customVocabularyTerms
             )
         case .tdtJa:
             // The Japanese model outputs Kanji / Hiragana / Katakana, none of

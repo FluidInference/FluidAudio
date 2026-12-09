@@ -24,6 +24,11 @@ The paper introduces a dynamic programming algorithm for CTC-based keyword spott
 
 Both approaches achieve identical 99.4% accuracy. Approach 1 is faster but only works with TDT-CTC-110M because that model has a built-in CTC head. Approach 2 works with any TDT model but loads a separate CTC encoder.
 
+Both CTC models are English-only. For other languages, v3-family models (v3, Ultra, Redux, ...) can bias
+decoding directly, without a CTC model: `await asrManager.setCustomVocabulary([CustomVocabularyTerm(text: "Giano")])`.
+This applies the Nemotron engine (`NemotronVocabularyBias`, see [NemotronMultilingual.md](NemotronMultilingual.md))
+to the joint's top-64 logits in the greedy decode; like there, an over-fire cannot be undone.
+
 ## Optional preflight for transcript-only consumers
 
 A prepared `VocabularyBoostingSession` can check whether a transcript has any

@@ -65,6 +65,11 @@ final class NemotronVocabularyBias {
         /// bare characters for an unanchored (CJK-initial) term.
         let pieceForm: [Unicode.Scalar]
         let boost: Float
+        /// Exact-spelling single-letter start pieces ("Giano" is spelled
+        /// `▁G` + `ian` + `o`), kept boostable when the term has no
+        /// multi-letter start piece in its own spelling and the caller
+        /// opted in. Empty otherwise.
+        let singleLetterStartIds: [Int]
     }
 
     /// Trie over entry piece-forms. Each node at depth `d` records every
@@ -113,6 +118,7 @@ final class NemotronVocabularyBias {
     private var tail: [Unicode.Scalar] = []
     private let tailCap: Int
     private var cached: [Candidate]?
+    private var cachedBoosts: [Int: Float]?
 
     /// Builds the biasing state, or `nil` when no usable term remains.
     ///
@@ -123,18 +129,26 @@ final class NemotronVocabularyBias {
     ///   - pieces: the model's id → piece table (`▁` markers intact, case
     ///     preserved).
     ///   - defaultBoost: bonus for terms without a `weight`.
+    ///   - singleLetterStarts: let a term open with its exact-spelling
+    ///     single-letter piece when no multi-letter piece starts it.
     init?(
         terms: [CustomVocabularyTerm],
         pieces: [Int: String],
-        defaultBoost: Float = NemotronVocabularyBias.defaultBoost
+        defaultBoost: Float = NemotronVocabularyBias.defaultBoost,
+        singleLetterStarts: Bool = false
     ) {
+        var exactIds: [String: [Int]] = [:]
+        if singleLetterStarts {
+            for (id, piece) in pieces { exactIds[piece.precomposedStringWithCanonicalMapping, default: []].append(id) }
+        }
         var entries: [Entry] = []
         var maxLen = 0
         for term in terms {
             let boost = Self.effectiveBoost(of: term, defaultBoost: defaultBoost)
             for surface in Self.usableSurfaces(of: term, defaultBoost: defaultBoost) {
                 let form = Self.pieceForm(surface)
-                entries.append(Entry(pieceForm: form, boost: boost))
+                let single = singleLetterStarts ? Self.singleLetterStartIds(surface, exactIds: exactIds) : []
+                entries.append(Entry(pieceForm: form, boost: boost, singleLetterStartIds: single))
                 maxLen = max(maxLen, form.count)
             }
         }
@@ -230,8 +244,8 @@ final class NemotronVocabularyBias {
     /// `"Steve Jobs"` → the NFC scalars of `"▁steve▁jobs"`; a CJK-initial
     /// term stays unanchored (no markers at all), because the vocab spells
     /// CJK with unmarked pieces.
-    private static func pieceForm(_ text: String) -> [Unicode.Scalar] {
-        let folded = text.lowercased().precomposedStringWithCanonicalMapping
+    private static func pieceForm(_ text: String, folding: Bool = true) -> [Unicode.Scalar] {
+        let folded = (folding ? text.lowercased() : text).precomposedStringWithCanonicalMapping
         let anchored = !(folded.unicodeScalars.first.map(isCJK) ?? false)
         var form: [Unicode.Scalar] = []
         var atBoundary = true
@@ -258,6 +272,7 @@ final class NemotronVocabularyBias {
             tail.removeFirst(tail.count - tailCap)
         }
         cached = nil
+        cachedBoosts = nil
     }
 
     /// Forget the match state (stream reset / finish). The vocabulary
@@ -265,6 +280,15 @@ final class NemotronVocabularyBias {
     func resetMatchState() {
         tail.removeAll(keepingCapacity: true)
         cached = nil
+        cachedBoosts = nil
+    }
+
+    /// `candidates()` as token id → boost, cached like it.
+    func candidateBoosts() -> [Int: Float] {
+        if let cachedBoosts { return cachedBoosts }
+        let map = Dictionary(uniqueKeysWithValues: candidates().map { ($0.tokenId, $0.boost) })
+        cachedBoosts = map
+        return map
     }
 
     /// The boostable continuations at the current match state, one entry
@@ -330,12 +354,33 @@ final class NemotronVocabularyBias {
             // every step of every utterance is a fresh-start opportunity.
             // A continuation (offset > 0) may still narrow an open match
             // one letter at a time, and an unanchored CJK term's single
-            // characters stay (each is a selective full syllable).
-            if offset == 0, form.first == marker, letters < 2 { continue }
+            // characters stay (each is a selective full syllable). A term
+            // that can only open with one letter keeps that exact piece.
+            if offset == 0, form.first == marker, letters < 2 {
+                for id in entry.singleLetterStartIds where entry.boost > best[id, default: -.infinity] {
+                    best[id] = entry.boost
+                }
+                continue
+            }
             for id in ids where entry.boost > best[id, default: -.infinity] {
                 best[id] = entry.boost
             }
         }
+    }
+
+    /// The exact-spelling single-letter start pieces of `surface`, or none when a multi-letter
+    /// piece in the same spelling starts it (or the term is unanchored).
+    private static func singleLetterStartIds(_ surface: String, exactIds: [String: [Int]]) -> [Int] {
+        let form = pieceForm(surface, folding: false)
+        guard form.first == marker, form.count > 1 else { return [] }
+        var piece = ""
+        var letters = 0
+        for scalar in form {
+            piece.unicodeScalars.append(scalar)
+            if scalar != marker { letters += 1 }
+            if letters >= 2, exactIds[piece] != nil { return [] }
+        }
+        return exactIds[String(String.UnicodeScalarView(form[0...1]))] ?? []
     }
 }
 
