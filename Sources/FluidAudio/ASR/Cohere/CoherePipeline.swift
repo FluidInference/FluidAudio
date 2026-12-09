@@ -1033,10 +1033,12 @@ public actor CoherePipeline {
         var timedRanges: [Range<Int>] = []
         if let alignment = models.alignment, let inputs = encoded.alignmentInputs {
             let align0 = CFAbsoluteTimeGetCurrent()
-            let aligned = try alignWords(
-                tokenIds: decoded.tokens, text: text, alignment: alignment, inputs: inputs,
-                featureLength: featureLength, vocabulary: models.vocabulary, language: settings.language,
-                timeOffset: timeOffset)
+            let aligned = try autoreleasepool {
+                try alignWords(
+                    tokenIds: decoded.tokens, text: text, alignment: alignment, inputs: inputs,
+                    featureLength: featureLength, vocabulary: models.vocabulary, language: settings.language,
+                    timeOffset: timeOffset)
+            }
             alignmentSecs = CFAbsoluteTimeGetCurrent() - align0
             wordTimings = aligned.result.wordTimings
             tokenTimings = aligned.result.tokenTimings
@@ -1612,6 +1614,18 @@ public actor CoherePipeline {
         paddedMel: [[Float]], featureLength: Int, encoder: MLModel, model: CohereAsrConfig.Model,
         keepAlignmentInputs: Bool = false
     ) async throws -> EncoderOutput {
+        // One pool per window around the input wrappers as well (#1245).
+        try autoreleasepool {
+            try encodeWindow(
+                paddedMel: paddedMel, featureLength: featureLength, encoder: encoder, model: model,
+                keepAlignmentInputs: keepAlignmentInputs)
+        }
+    }
+
+    private static func encodeWindow(
+        paddedMel: [[Float]], featureLength: Int, encoder: MLModel, model: CohereAsrConfig.Model,
+        keepAlignmentInputs: Bool
+    ) throws -> EncoderOutput {
         let nMels = CohereAsrConfig.numMelBins
         let nFrames = 3_500
 
@@ -1630,20 +1644,25 @@ public actor CoherePipeline {
             "input_features": MLFeatureValue(multiArray: mel),
             "feature_length": MLFeatureValue(multiArray: featLen),
         ])
-        let out = try autoreleasepool { try encoder.prediction(from: provider) }
-        guard let hidden = out.featureValue(for: "hidden_states")?.multiArrayValue else {
-            throw CohereAsrError.encodingFailed("Encoder output missing 'hidden_states'")
+        // The outputs are read inside the pool that ran the prediction, see
+        // `decodeCacheExternal` (#1245).
+        let (hidden, alignmentInputs) = try autoreleasepool { () throws -> (MLMultiArray, AlignmentInputs?) in
+            let out = try encoder.prediction(from: provider)
+            guard let hidden = out.featureValue(for: "hidden_states")?.multiArrayValue else {
+                throw CohereAsrError.encodingFailed("Encoder output missing 'hidden_states'")
+            }
+            var alignmentInputs: AlignmentInputs?
+            if keepAlignmentInputs,
+                let ts = out.featureValue(for: "word_timestamp_states")?.multiArrayValue,
+                let wb = out.featureValue(for: "word_boundary_states")?.multiArrayValue
+            {
+                alignmentInputs = AlignmentInputs(wordTimestampStates: ts, wordBoundaryStates: wb, mel: mel)
+            }
+            return (hidden, alignmentInputs)
         }
         let encoderSeqLen = hidden.shape[1].intValue
         let encoderValid = model.encoderValidFrames(
             featureLength: featureLength, encoderSeqLen: encoderSeqLen)
-        var alignmentInputs: AlignmentInputs?
-        if keepAlignmentInputs,
-            let ts = out.featureValue(for: "word_timestamp_states")?.multiArrayValue,
-            let wb = out.featureValue(for: "word_boundary_states")?.multiArrayValue
-        {
-            alignmentInputs = AlignmentInputs(wordTimestampStates: ts, wordBoundaryStates: wb, mel: mel)
-        }
         return EncoderOutput(hidden: hidden, encoderValidFrames: encoderValid, alignmentInputs: alignmentInputs)
     }
 
@@ -1718,30 +1737,37 @@ public actor CoherePipeline {
             "input_features": MLFeatureValue(multiArray: inputs.mel),
             "feature_length": MLFeatureValue(multiArray: featLen),
         ])
-        let out = try autoreleasepool { try alignment.head.prediction(from: provider) }
-        guard let ctc = out.featureValue(for: "word_timestamp_logits")?.multiArrayValue,
-            let boundary = out.featureValue(for: "word_boundary_logits")?.multiArrayValue
-        else {
-            throw CohereAsrError.encodingFailed(
-                "Alignment head output missing 'word_timestamp_logits' or 'word_boundary_logits'")
-        }
-        guard ctc.shape.count == 3, ctc.shape[2].intValue == alignment.vocabSize,
-            boundary.shape.count == 3, boundary.shape[2].intValue == 2
-        else {
-            throw CohereAsrError.encodingFailed(
-                "Alignment head outputs have shapes \(ctc.shape) / \(boundary.shape); expected "
-                    + "[1, frames, \(alignment.vocabSize)] and [1, melFrames, 2]")
-        }
         let config = CohereWordAligner.Config()
         let numFrames = (featureLength + config.subsamplingFactor - 1) / config.subsamplingFactor
-        let melFrames = min(featureLength, boundary.shape[1].intValue)
-        guard numFrames <= ctc.shape[1].intValue else {
-            throw CohereAsrError.encodingFailed(
-                "Alignment head returned \(ctc.shape[1]) CTC frames for \(featureLength) mel frames "
-                    + "(\(numFrames) needed)")
+        // The head's outputs are copied out inside the pool that ran the
+        // prediction, see `decodeCacheExternal` (#1245).
+        let (ctcLogits, boundaryLogits, melFrames) = try autoreleasepool { () throws -> ([Float], [Float], Int) in
+            let out = try alignment.head.prediction(from: provider)
+            guard let ctc = out.featureValue(for: "word_timestamp_logits")?.multiArrayValue,
+                let boundary = out.featureValue(for: "word_boundary_logits")?.multiArrayValue
+            else {
+                throw CohereAsrError.encodingFailed(
+                    "Alignment head output missing 'word_timestamp_logits' or 'word_boundary_logits'")
+            }
+            guard ctc.shape.count == 3, ctc.shape[2].intValue == alignment.vocabSize,
+                boundary.shape.count == 3, boundary.shape[2].intValue == 2
+            else {
+                throw CohereAsrError.encodingFailed(
+                    "Alignment head outputs have shapes \(ctc.shape) / \(boundary.shape); expected "
+                        + "[1, frames, \(alignment.vocabSize)] and [1, melFrames, 2]")
+            }
+            let melFrames = min(featureLength, boundary.shape[1].intValue)
+            guard numFrames <= ctc.shape[1].intValue else {
+                throw CohereAsrError.encodingFailed(
+                    "Alignment head returned \(ctc.shape[1]) CTC frames for \(featureLength) mel frames "
+                        + "(\(numFrames) needed)")
+            }
+            return (
+                copyLeadingRows(ctc, rows: numFrames, columns: alignment.vocabSize),
+                copyLeadingRows(boundary, rows: melFrames, columns: 2),
+                melFrames
+            )
         }
-        let ctcLogits = copyLeadingRows(ctc, rows: numFrames, columns: alignment.vocabSize)
-        let boundaryLogits = copyLeadingRows(boundary, rows: melFrames, columns: 2)
 
         let noSpace = language?.writesWithoutSpaces ?? CohereWordAligner.isNoSpaceText(text, language: nil)
         let units = alignmentUnits(tokenIds: tokenIds, vocabulary: vocabulary, noSpace: noSpace)
@@ -1822,6 +1848,41 @@ public actor CoherePipeline {
         cacheDType: MLMultiArrayDataType,
         useStaticSelfMask: Bool
     ) async throws -> DecodeOutput {
+        // One pool per window around the caches, masks and feature wrappers
+        // the loop sets up once; each step drains its own pool inside (#1245).
+        try autoreleasepool {
+            try decodeWindow(
+                encoderHidden: encoderHidden,
+                encoderValidFrames: encoderValidFrames,
+                prompt: prompt,
+                maxNewTokens: maxNewTokens,
+                repetitionPenalty: repetitionPenalty,
+                noRepeatNgram: noRepeatNgram,
+                decoder: decoder,
+                numLayers: numLayers,
+                kvHeads: kvHeads,
+                headDim: headDim,
+                cacheLength: cacheLength,
+                cacheDType: cacheDType,
+                useStaticSelfMask: useStaticSelfMask)
+        }
+    }
+
+    private static func decodeWindow(
+        encoderHidden: MLMultiArray,
+        encoderValidFrames: Int,
+        prompt: [Int],
+        maxNewTokens: Int,
+        repetitionPenalty: Float,
+        noRepeatNgram: Int,
+        decoder: MLModel,
+        numLayers: Int,
+        kvHeads: Int,
+        headDim: Int,
+        cacheLength: Int,
+        cacheDType: MLMultiArrayDataType,
+        useStaticSelfMask: Bool
+    ) throws -> DecodeOutput {
         let cacheShape: [NSNumber] = [
             1,
             NSNumber(value: kvHeads),
@@ -1955,72 +2016,88 @@ public actor CoherePipeline {
             inputIdPtr[0] = Int32(currentToken)
             posIdPtr[0] = Int32(step)
 
-            let out: MLFeatureProvider
-            if let state = pingPong, let mask = staticSelfMask {
-                Self.fill(mask, range: step..<(step + 1), with: 0)
-                let parity = step & 1
-                out = try autoreleasepool {
-                    try decoder.prediction(from: state.providers[parity], options: state.options[parity])
-                }
-                // `outputBackings` is a request: when Core ML cannot write an output
-                // into the given array it allocates its own, and the next step would
-                // read a bank that was never written. Check every cache output landed
-                // in its bank; otherwise carry the returned caches and finish the
-                // window on the per-step path.
-                let outputs = kOutNames + vOutNames
-                var honoured = true
-                var returned: [MLMultiArray] = []
-                returned.reserveCapacity(outputs.count)
-                for (name, bank) in zip(outputs, state.writeBanks[parity]) {
-                    guard let array = out.featureValue(for: name)?.multiArrayValue else {
-                        throw CohereAsrError.decodingFailed("Missing updated cache \(name)")
-                    }
-                    returned.append(array)
-                    if array !== bank, array.pixelBuffer !== bank.pixelBuffer { honoured = false }
-                }
-                if !honoured {
-                    pipelineLogger.info(
-                        "Core ML did not write the KV caches into their IOSurface backings at step \(step); "
-                            + "finishing the window with per-step cache outputs.")
-                    kCaches = Array(returned[0..<numLayers])
-                    vCaches = Array(returned[numLayers...])
-                    pingPong = nil
-                }
-            } else {
-                let selfMaskVal: MLFeatureValue
-                if let mask = staticSelfMask, let val = staticSelfMaskVal {
+            // Every Core ML object this step hands back is read inside one
+            // autorelease pool. The output provider builds its MLMultiArray
+            // wrappers lazily and autoreleases them when first read; read
+            // outside this block they lived until the enclosing pool drained,
+            // which single-window `transcribeLong` calls never saw between
+            // calls, so every decode step pinned ~0.5 MB of ANE/GPU output
+            // and each call grew the footprint by tens of MB (#1245). Only
+            // Swift-retained references leave the block.
+            let nextToken: Int = try autoreleasepool { () throws -> Int in
+                let out: MLFeatureProvider
+                if let state = pingPong, let mask = staticSelfMask {
                     Self.fill(mask, range: step..<(step + 1), with: 0)
-                    selfMaskVal = val
+                    let parity = step & 1
+                    out = try decoder.prediction(from: state.providers[parity], options: state.options[parity])
+                    // `outputBackings` is a request: when Core ML cannot write an output
+                    // into the given array it allocates its own, and the next step would
+                    // read a bank that was never written. Check every cache output landed
+                    // in its bank; otherwise carry the returned caches and finish the
+                    // window on the per-step path.
+                    let outputs = kOutNames + vOutNames
+                    var honoured = true
+                    var returned: [MLMultiArray] = []
+                    returned.reserveCapacity(outputs.count)
+                    for (name, bank) in zip(outputs, state.writeBanks[parity]) {
+                        guard let array = out.featureValue(for: name)?.multiArrayValue else {
+                            throw CohereAsrError.decodingFailed("Missing updated cache \(name)")
+                        }
+                        returned.append(array)
+                        if array !== bank, array.pixelBuffer !== bank.pixelBuffer { honoured = false }
+                    }
+                    if !honoured {
+                        pipelineLogger.info(
+                            "Core ML did not write the KV caches into their IOSurface backings at step \(step); "
+                                + "finishing the window with per-step cache outputs.")
+                        kCaches = Array(returned[0..<numLayers])
+                        vCaches = Array(returned[numLayers...])
+                        pingPong = nil
+                    }
                 } else {
-                    let dynMask = try Self.buildSelfAttentionMask(
-                        step: step, length: cacheLength, useStatic: false, dtype: cacheDType)
-                    selfMaskVal = MLFeatureValue(multiArray: dynMask)
+                    let selfMaskVal: MLFeatureValue
+                    if let mask = staticSelfMask, let val = staticSelfMaskVal {
+                        Self.fill(mask, range: step..<(step + 1), with: 0)
+                        selfMaskVal = val
+                    } else {
+                        let dynMask = try Self.buildSelfAttentionMask(
+                            step: step, length: cacheLength, useStatic: false, dtype: cacheDType)
+                        selfMaskVal = MLFeatureValue(multiArray: dynMask)
+                    }
+
+                    var inputs: [String: MLFeatureValue] = [
+                        "input_id": inputIdVal,
+                        "position_id": positionIdVal,
+                        "encoder_hidden_states": encHiddenVal,
+                        "cross_attention_mask": crossMaskVal,
+                        "attention_mask": selfMaskVal,
+                    ]
+                    for i in 0..<numLayers {
+                        inputs[kInNames[i]] = MLFeatureValue(multiArray: kCaches[i])
+                        inputs[vInNames[i]] = MLFeatureValue(multiArray: vCaches[i])
+                    }
+
+                    let provider = try MLDictionaryFeatureProvider(dictionary: inputs)
+                    // Each step autoreleases IOSurface-backed outputs (the logits and
+                    // 2·L cache tensors); without draining them per step a long run
+                    // exhausts IOSurface allocation after a few thousand steps (#1237).
+                    out = try decoder.prediction(from: provider)
+                    for i in 0..<numLayers {
+                        guard
+                            let kOut = out.featureValue(for: kOutNames[i])?.multiArrayValue,
+                            let vOut = out.featureValue(for: vOutNames[i])?.multiArrayValue
+                        else {
+                            throw CohereAsrError.decodingFailed(
+                                "Missing updated cache for layer \(i)")
+                        }
+                        kCaches[i] = kOut
+                        vCaches[i] = vOut
+                    }
                 }
-
-                var inputs: [String: MLFeatureValue] = [
-                    "input_id": inputIdVal,
-                    "position_id": positionIdVal,
-                    "encoder_hidden_states": encHiddenVal,
-                    "cross_attention_mask": crossMaskVal,
-                    "attention_mask": selfMaskVal,
-                ]
-                for i in 0..<numLayers {
-                    inputs[kInNames[i]] = MLFeatureValue(multiArray: kCaches[i])
-                    inputs[vInNames[i]] = MLFeatureValue(multiArray: vCaches[i])
+                if step < prompt.count - 1 {
+                    // Prompt-feeding step: output logits are discarded and the next input is forced.
+                    return prompt[step + 1]
                 }
-
-                let provider = try MLDictionaryFeatureProvider(dictionary: inputs)
-                // Each step autoreleases IOSurface-backed outputs (the logits and
-                // 2·L cache tensors); without draining them per step a long run
-                // exhausts IOSurface allocation after a few thousand steps (#1237).
-                out = try autoreleasepool { try decoder.prediction(from: provider) }
-            }
-
-            let nextToken: Int
-            if step < prompt.count - 1 {
-                // Prompt-feeding step: output logits are discarded and the next input is forced.
-                nextToken = prompt[step + 1]
-            } else {
                 guard let logits = out.featureValue(for: "logits")?.multiArrayValue else {
                     throw CohereAsrError.decodingFailed("Decoder output missing 'logits'")
                 }
@@ -2029,13 +2106,12 @@ public actor CoherePipeline {
                     // vDSP call (and tie / NaN behaviour) as the penalty path.
                     let count = logits.count
                     let ptr = logits.dataPointer.bindMemory(to: Float.self, capacity: count)
-                    nextToken = Self.argmax(ptr, count: count)
-                } else {
-                    Self.copyLogitsFloat32(logits, into: &logitBuf)
-                    Self.applyRepetitionPenalty(&logitBuf, history: allTokens, penalty: repetitionPenalty)
-                    Self.applyNoRepeatNgram(&logitBuf, history: allTokens, n: noRepeatNgram)
-                    nextToken = Self.argmax(logitBuf)
+                    return Self.argmax(ptr, count: count)
                 }
+                Self.copyLogitsFloat32(logits, into: &logitBuf)
+                Self.applyRepetitionPenalty(&logitBuf, history: allTokens, penalty: repetitionPenalty)
+                Self.applyNoRepeatNgram(&logitBuf, history: allTokens, n: noRepeatNgram)
+                return Self.argmax(logitBuf)
             }
             // Record the token that was actually consumed at this step:
             // a prompt token during prompt-feeding (model prediction discarded,
@@ -2054,20 +2130,6 @@ public actor CoherePipeline {
             }
             if step >= prompt.count - 1 {
                 outputTokens.append(nextToken)
-            }
-
-            if pingPong == nil {
-                for i in 0..<numLayers {
-                    guard
-                        let kOut = out.featureValue(for: kOutNames[i])?.multiArrayValue,
-                        let vOut = out.featureValue(for: vOutNames[i])?.multiArrayValue
-                    else {
-                        throw CohereAsrError.decodingFailed(
-                            "Missing updated cache for layer \(i)")
-                    }
-                    kCaches[i] = kOut
-                    vCaches[i] = vOut
-                }
             }
 
             currentToken = nextToken
