@@ -1788,27 +1788,50 @@ public actor CoherePipeline {
 
     /// The first `rows` rows of a `[1, rows', columns]` array as a flat
     /// row-major `[Float]`, from Float32 or Float16 storage.
+    ///
+    /// Reads through `strides`: GPU-backed outputs can pad each row
+    /// (`strides[1] > columns`). The `MLMultiArray` subscript is used only for
+    /// other data types or ranks, as it costs over 1 s per window of CTC logits.
     static func copyLeadingRows(_ array: MLMultiArray, rows: Int, columns: Int) -> [Float] {
         let count = rows * columns
         var out = [Float](repeating: 0, count: count)
         guard count > 0 else { return out }
         let strides = array.strides.map(\.intValue)
-        let contiguous = strides.count == 3 && strides[2] == 1 && strides[1] == columns
-        switch (array.dataType, contiguous) {
-        case (.float32, true):
-            let src = array.dataPointer.bindMemory(to: Float.self, capacity: count)
-            out.withUnsafeMutableBufferPointer { _ = memcpy($0.baseAddress, src, count * MemoryLayout<Float>.size) }
-        case (.float16, true):
-            let src = array.dataPointer.bindMemory(to: UInt16.self, capacity: count)
-            out.withUnsafeMutableBufferPointer { buf in
-                guard let dst = buf.baseAddress else { return }
-                Float16Conversion.toFloat32(src: src, dst: dst, count: count)
-            }
-        default:
+        guard strides.count == 3, array.dataType == .float32 || array.dataType == .float16 else {
             for r in 0..<rows {
                 for c in 0..<columns {
                     out[r * columns + c] = array[[0, r, c] as [NSNumber]].floatValue
                 }
+            }
+            return out
+        }
+        let rowStride = strides[1]
+        let columnStride = strides[2]
+        out.withUnsafeMutableBufferPointer { buf in
+            guard let dst = buf.baseAddress else { return }
+            switch (array.dataType, columnStride) {
+            case (.float32, 1):
+                let src = array.dataPointer.assumingMemoryBound(to: Float.self)
+                vDSP_mmov(
+                    src, dst, vDSP_Length(columns), vDSP_Length(rows), vDSP_Length(rowStride), vDSP_Length(columns))
+            case (.float16, 1):
+                let src = array.dataPointer.assumingMemoryBound(to: UInt16.self)
+                Float16Conversion.toFloat32(src: src, dst: dst, rows: rows, columns: columns, srcRowStride: rowStride)
+            case (.float32, _):
+                let src = array.dataPointer.assumingMemoryBound(to: Float.self)
+                for r in 0..<rows {
+                    for c in 0..<columns { dst[r * columns + c] = src[r * rowStride + c * columnStride] }
+                }
+            case (.float16, _):
+                // Gather into a packed half buffer, then widen in one call.
+                let src = array.dataPointer.assumingMemoryBound(to: UInt16.self)
+                var packed = [UInt16](repeating: 0, count: count)
+                for r in 0..<rows {
+                    for c in 0..<columns { packed[r * columns + c] = src[r * rowStride + c * columnStride] }
+                }
+                Float16Conversion.toFloat32(src: packed, dst: dst, count: count)
+            default:
+                break  // Unreachable: the guard above admits only .float32 and .float16.
             }
         }
         return out
