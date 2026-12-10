@@ -119,8 +119,8 @@ struct VBxClustering {
         let elboHistory: [Double]
 
         do {
-            let result = try runVBx(
-                features: featureBuffer,
+            let result = try Self.runVBx(
+                scaledRho: featureBuffer,
                 frameCount: frameCount,
                 dimension: dimension,
                 phi: phi,
@@ -166,8 +166,19 @@ struct VBxClustering {
         return output
     }
 
-    private func runVBx(
-        features: [Double],
+    /// VBx on PLDA features as `PldaRho.mlmodelc` returns them.
+    ///
+    /// The model's output is already `rho = X * sqrt(phi)`: its description reads
+    /// "features scaled by sqrt(phi) for VBx clustering" and its final op is
+    /// `rho = mul(x = features, y = sqrt_phi)`. pyannote's `VBx(X, Phi, ...)` takes
+    /// the unscaled `X` and computes `rho = X * sqrt(Phi)` and
+    /// `G = -0.5 * (sum(X**2) + D * log(2 * pi))` itself, so here the scale is
+    /// applied exactly once and `G` is computed from `X = rho / sqrt(phi)`.
+    ///
+    /// Static, with no model or config dependency, so the arithmetic can be checked
+    /// directly against the reference equations.
+    static func runVBx(
+        scaledRho: [Double],
         frameCount: Int,
         dimension: Int,
         phi: [Double],
@@ -241,23 +252,26 @@ struct VBxClustering {
         let phiClamped = phi.map { max($0, 1e-12) }
         let sqrtPhi = phiClamped.map { sqrt($0) }
 
-        var rho = [Double](repeating: 0, count: features.count)
-        features.withUnsafeBufferPointer { featurePtr in
-            rho.withUnsafeMutableBufferPointer { rhoPtr in
-                sqrtPhi.withUnsafeBufferPointer { sqrtPtr in
+        // `scaledRho` is already rho; recover the unscaled X for the Gaussian term.
+        let rho = scaledRho
+        var features = [Double](repeating: 0, count: scaledRho.count)
+        let inverseSqrtPhi = sqrtPhi.map { 1.0 / $0 }
+        scaledRho.withUnsafeBufferPointer { rhoPtr in
+            features.withUnsafeMutableBufferPointer { featurePtr in
+                inverseSqrtPhi.withUnsafeBufferPointer { inversePtr in
                     guard
-                        let featureBase = featurePtr.baseAddress,
                         let rhoBase = rhoPtr.baseAddress,
-                        let sqrtBase = sqrtPtr.baseAddress
+                        let featureBase = featurePtr.baseAddress,
+                        let inverseBase = inversePtr.baseAddress
                     else { return }
                     for t in 0..<frameCount {
                         let offset = t * dimension
                         vDSP_vmulD(
-                            featureBase.advanced(by: offset),
-                            1,
-                            sqrtBase,
-                            1,
                             rhoBase.advanced(by: offset),
+                            1,
+                            inverseBase,
+                            1,
+                            featureBase.advanced(by: offset),
                             1,
                             dimensionLength
                         )
