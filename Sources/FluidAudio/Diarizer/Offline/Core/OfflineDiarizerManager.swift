@@ -323,8 +323,11 @@ public final class OfflineDiarizerManager {
 
         return PreparedDiarization(
             audioSource: audioSource,
-            segmentation: segmentation,
-            timedEmbeddings: timedEmbeddings,
+            features: DiarizationFeatures(
+                configurationKey: DiarizationFeatures.configurationKey(for: config),
+                segmentation: segmentation,
+                timedEmbeddings: timedEmbeddings
+            ),
             audioLoadingSeconds: audioLoadingSeconds,
             segmentationSeconds: segmentationTime,
             embeddingExtractionSeconds: embeddingTime,
@@ -332,13 +335,91 @@ public final class OfflineDiarizerManager {
         )
     }
 
+    /// Segmentation and embeddings for a single window of audio, at most
+    /// `config.samplesPerWindow` samples, placed at time zero.
+    ///
+    /// For callers that diarize as audio arrives: prepare each window once, keep the
+    /// features (they are `Codable`), join them with
+    /// ``DiarizationFeatures/concatenating(_:startTimes:)`` and cluster with
+    /// ``PreparedDiarization/init(features:audioSource:)``.
+    ///
+    /// Unlike `prepare(audio:)` on the same samples, it runs the segmentation model once
+    /// rather than once per step, and a window shorter than the model's input keeps no
+    /// speech in the padding past its end. It also skips the zero-input warmup
+    /// predictions, which would otherwise run on every call; use `prepareModels()` to
+    /// prewarm explicitly.
+    public func prepareWindow(audio: [Float]) async throws -> DiarizationFeatures {
+        try Task.checkCancellation()
+        try config.validate()
+        if models == nil {
+            try await prepareModels()
+        }
+        guard let models else {
+            throw OfflineDiarizationError.modelNotLoaded("offline-diarizer")
+        }
+        guard !audio.isEmpty, audio.count <= config.samplesPerWindow else {
+            throw OfflineDiarizationError.invalidConfiguration(
+                "prepareWindow expects 1...\(config.samplesPerWindow) samples, got \(audio.count)")
+        }
+
+        let source = ArrayAudioSampleSource(samples: audio)
+        let raw = try await OfflineSegmentationProcessor().process(
+            audioSource: source,
+            segmentationModel: models.segmentationModel,
+            config: config,
+            windowStarts: [0],
+            warmUp: false
+        )
+
+        // The model always sees a full window; clear frames that lie in its zero padding.
+        let audioSeconds = Double(audio.count) / Double(config.segmentation.sampleRate)
+        let weights = raw.speakerWeights.map { frames in
+            frames.enumerated().map { index, frame in
+                Double(index + 1) * raw.frameDuration > audioSeconds
+                    ? [Float](repeating: 0, count: frame.count) : frame
+            }
+        }
+        let segmentation = SegmentationOutput(
+            logProbs: raw.logProbs,
+            speakerWeights: weights,
+            numChunks: raw.numChunks,
+            numFrames: raw.numFrames,
+            numSpeakers: raw.numSpeakers,
+            chunkOffsets: raw.chunkOffsets,
+            frameDuration: raw.frameDuration
+        )
+
+        let extractor = OfflineEmbeddingExtractor(
+            fbankModel: models.fbankModel,
+            embeddingModel: models.embeddingModel,
+            pldaTransform: PLDATransform(pldaRhoModel: models.pldaRhoModel, psi: models.pldaPsi, warmUp: false),
+            config: config,
+            warmUp: false
+        )
+        let embeddings = try await extractor.extractEmbeddings(audio: audio, segmentation: segmentation)
+        try Task.checkCancellation()
+
+        let features = DiarizationFeatures(
+            configurationKey: DiarizationFeatures.configurationKey(for: config),
+            segmentation: segmentation,
+            timedEmbeddings: embeddings
+        )
+        try features.validate()
+        return features
+    }
+
     /// Clusters and reconstructs a prepared diarization without repeating model inference.
     ///
     /// The receiving instance supplies its models and configuration, and must already be
-    /// initialized. Reusing a prepared value is supported.
+    /// initialized. Reusing a prepared value is supported. Throws if the features were
+    /// prepared with different feature settings (see `DiarizationFeatures.configurationKey`).
     public func cluster(_ prepared: PreparedDiarization) throws -> DiarizationResult {
         guard let models else {
             throw OfflineDiarizationError.modelNotLoaded("offline-diarizer")
+        }
+        guard prepared.features.configurationKey == DiarizationFeatures.configurationKey(for: config) else {
+            throw OfflineDiarizationError.invalidConfiguration(
+                "Diarization features were prepared with different settings")
         }
 
         let clusterPhaseStart = Date()

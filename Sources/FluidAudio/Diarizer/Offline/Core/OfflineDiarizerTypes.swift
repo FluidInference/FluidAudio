@@ -590,7 +590,7 @@ struct SegmentationLogits: Sendable {
 
 /// Segmentation output aggregated across all processed windows.
 @available(macOS 13.0, iOS 16.0, *)
-public struct SegmentationOutput: Sendable {
+public struct SegmentationOutput: Sendable, Codable {
     public let logProbs: [[[Float]]]
     /// Soft speaker activity weights per chunk/frame/speaker (0.0...1.0 values).
     public let speakerWeights: [[[Float]]]
@@ -729,7 +729,7 @@ public struct VBxOutput: Sendable {
 
 /// Intermediate representation of an embedding associated with its timeline.
 @available(macOS 13.0, iOS 16.0, *)
-struct TimedEmbedding: Sendable {
+struct TimedEmbedding: Sendable, Codable {
     let chunkIndex: Int
     let speakerIndex: Int
     let startFrame: Int
