@@ -91,9 +91,11 @@ struct UnifiedMelExtractor {
 
     /// Valid mel frames for `validCount` real samples.
     ///
-    /// Mid-stream windows use `floor(L / hop)` (see `features`). A window that ends
-    /// the recording counts the frame centred on its last samples too, NeMo's
-    /// `floor(L / hop) + 1`: the RNNT emits a word's tokens a frame or two after the
+    /// Mid-stream windows use `floor(L / hop)` (see `features`), as current NeMo's
+    /// `get_seq_len` does. A window that ends the recording deliberately departs from
+    /// that and counts the frame centred on its last samples too, `floor(L / hop) + 1`
+    /// (older NeMo releases and transcribe.cpp's port count it everywhere): the RNNT
+    /// emits a word's tokens a frame or two after the
     /// word itself, so without that frame a recording whose length is within 10 ms
     /// past a multiple of 80 ms (one encoder frame, 1 in 8 lengths) loses its last
     /// encoder frame, and with it the last word or the final punctuation.
