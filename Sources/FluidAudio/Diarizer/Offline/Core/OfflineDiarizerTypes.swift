@@ -590,7 +590,7 @@ struct SegmentationLogits: Sendable {
 
 /// Segmentation output aggregated across all processed windows.
 @available(macOS 13.0, iOS 16.0, *)
-public struct SegmentationOutput: Sendable {
+public struct SegmentationOutput: Sendable, Codable {
     public let logProbs: [[[Float]]]
     /// Soft speaker activity weights per chunk/frame/speaker (0.0...1.0 values).
     public let speakerWeights: [[[Float]]]
@@ -728,17 +728,53 @@ public struct VBxOutput: Sendable {
 }
 
 /// Intermediate representation of an embedding associated with its timeline.
+///
+/// Stored inside `DiarizationFeatures`: the coded property names are a stored
+/// format, so renaming one needs a `DiarizationFeatures.currentFormatVersion` bump.
 @available(macOS 13.0, iOS 16.0, *)
-struct TimedEmbedding: Sendable {
+struct TimedEmbedding: Sendable, Codable {
     let chunkIndex: Int
     let speakerIndex: Int
     let startFrame: Int
     let endFrame: Int
+    /// Extraction-time mask; not stored (clustering never reads it), so empty after decoding.
     let frameWeights: [Float]
     let startTime: Double
     let endTime: Double
     let embedding256: [Float]
     let rho128: [Double]
+
+    private enum CodingKeys: String, CodingKey {
+        case chunkIndex, speakerIndex, startFrame, endFrame, startTime, endTime, embedding256, rho128
+    }
+
+    init(
+        chunkIndex: Int, speakerIndex: Int, startFrame: Int, endFrame: Int, frameWeights: [Float],
+        startTime: Double, endTime: Double, embedding256: [Float], rho128: [Double]
+    ) {
+        self.chunkIndex = chunkIndex
+        self.speakerIndex = speakerIndex
+        self.startFrame = startFrame
+        self.endFrame = endFrame
+        self.frameWeights = frameWeights
+        self.startTime = startTime
+        self.endTime = endTime
+        self.embedding256 = embedding256
+        self.rho128 = rho128
+    }
+
+    init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        chunkIndex = try container.decode(Int.self, forKey: .chunkIndex)
+        speakerIndex = try container.decode(Int.self, forKey: .speakerIndex)
+        startFrame = try container.decode(Int.self, forKey: .startFrame)
+        endFrame = try container.decode(Int.self, forKey: .endFrame)
+        frameWeights = []
+        startTime = try container.decode(Double.self, forKey: .startTime)
+        endTime = try container.decode(Double.self, forKey: .endTime)
+        embedding256 = try container.decode([Float].self, forKey: .embedding256)
+        rho128 = try container.decode([Double].self, forKey: .rho128)
+    }
 }
 
 // MARK: - Convenience Methods

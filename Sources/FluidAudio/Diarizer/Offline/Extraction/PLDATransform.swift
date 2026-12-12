@@ -15,9 +15,17 @@ public struct PLDATransform {
     private let rhoDimension = 128
     private let maxBatchSize = 32
 
+    private let warmUp: Bool
+
     public init(pldaRhoModel: MLModel, psi: [Double]) {
+        self.init(pldaRhoModel: pldaRhoModel, psi: psi, warmUp: true)
+    }
+
+    /// - Parameter warmUp: Run a zero-input prediction before each transform.
+    init(pldaRhoModel: MLModel, psi: [Double], warmUp: Bool) {
         self.pldaRhoModel = pldaRhoModel
         self.psi = psi
+        self.warmUp = warmUp
     }
 
     public var phiParameters: [Double] { psi }
@@ -38,10 +46,12 @@ public struct PLDATransform {
         var results: [[Double]] = []
         results.reserveCapacity(embeddings.count)
 
-        do {
-            try await performWarmup()
-        } catch {
-            logger.debug("PLDA warmup skipped due to error: \(error.localizedDescription)")
+        if warmUp {
+            do {
+                try await performWarmup()
+            } catch {
+                logger.debug("PLDA warmup skipped due to error: \(error.localizedDescription)")
+            }
         }
 
         var startIndex = 0

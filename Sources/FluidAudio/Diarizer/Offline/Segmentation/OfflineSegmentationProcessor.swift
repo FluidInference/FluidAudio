@@ -42,10 +42,17 @@ struct OfflineSegmentationProcessor {
         )
     }
 
+    /// - Parameters:
+    ///   - windowStarts: Sample offsets of the windows to run; nil runs the configured
+    ///     stride over the whole source. Must be increasing and inside the source.
+    ///   - warmUp: Run a zero-input prediction first. Single-window callers that run
+    ///     often can skip it; the first real prediction initializes the model.
     func process(
         audioSource: AudioSampleSource,
         segmentationModel: MLModel,
         config: OfflineDiarizerConfig,
+        windowStarts: [Int]? = nil,
+        warmUp: Bool = true,
         chunkHandler: SegmentationChunkHandler? = nil
     ) async throws -> SegmentationOutput {
         let totalSamples = audioSource.sampleCount
@@ -188,14 +195,22 @@ struct OfflineSegmentationProcessor {
         }
 
         var processedAnyBatch = false
-        var offsetIterator = stride(from: 0, to: totalSamples, by: stepSize).makeIterator()
+        let offsets = windowStarts ?? Array(stride(from: 0, to: totalSamples, by: stepSize))
+        guard !offsets.isEmpty, offsets.allSatisfy({ (0..<totalSamples).contains($0) }),
+            zip(offsets, offsets.dropFirst()).allSatisfy({ $0 < $1 })
+        else {
+            throw OfflineDiarizationError.invalidConfiguration("Invalid segmentation window starts")
+        }
+        var offsetIterator = offsets.makeIterator()
         var batchOffsets: [Int] = []
         batchOffsets.reserveCapacity(batchCapacity)
 
-        do {
-            try await performWarmup()
-        } catch {
-            logger.debug("Segmentation warmup skipped due to error: \(error.localizedDescription)")
+        if warmUp {
+            do {
+                try await performWarmup()
+            } catch {
+                logger.debug("Segmentation warmup skipped due to error: \(error.localizedDescription)")
+            }
         }
 
         while true {
