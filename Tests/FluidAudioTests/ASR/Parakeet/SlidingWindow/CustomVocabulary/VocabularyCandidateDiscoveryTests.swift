@@ -208,6 +208,45 @@ final class VocabularyCandidateDiscoveryTests: XCTestCase {
         }
     }
 
+    /// A multi-word alias span with a function word must spell the alias closely, as compound spans already
+    /// must (#1151: "of lime" reached scoring through an alias at 0.625). Runs in the CI E2E step.
+    func testMultiWordAliasSpanWithStopwordNeedsCloseSpellingWithInstalledModels() async throws {
+        let directory = CtcModels.defaultCacheDirectory()
+        let models = try await installedCtcModels()
+        let spotter = CtcKeywordSpotter(models: models)
+        let tokenizer = try await CtcTokenizer.load(from: directory)
+        // Both spans clear the multi-word floor but not the stopword span floor; only "of" is a stopword.
+        for span in ["of nish", "ox nish"] {
+            let similarity = VocabularyRescorer.stringSimilarity(span, "av nish")
+            XCTAssertGreaterThanOrEqual(similarity, 0.55, span)
+            XCTAssertLessThan(similarity, ContextBiasingConstants.stopwordSpanSimilarity, span)
+        }
+        // A function word the term spells itself still counts as part of the form ("The Witcher 3").
+        XCTAssertLessThan(
+            VocabularyRescorer.stringSimilarity("the wicher free", "the witcher 3"),
+            ContextBiasingConstants.stopwordSpanSimilarity)
+        let cases: [(transcript: String, term: String, alias: String, expected: Bool)] = [
+            ("we met of nish today", "Avnish", "av nish", false),
+            ("we met ox nish today", "Avnish", "av nish", true),
+            ("we played the wicher free today", "The Witcher 3", "the witcher 3", true),
+        ]
+        for (transcript, term, alias, expected) in cases {
+            let context = CustomVocabularyContext(terms: [
+                CustomVocabularyTerm(text: term, aliases: [alias], ctcTokenIds: tokenizer.encode(term))
+            ])
+            let rescorer = try await VocabularyRescorer.create(
+                spotter: spotter, vocabulary: context,
+                config: .init(spotterRescueEnabled: false), ctcModelDirectory: directory)
+            let timings = transcript.split(separator: " ").enumerated().map { index, word in
+                TokenTiming(
+                    token: "▁" + word, tokenId: index + 1, startTime: Double(index), endTime: Double(index + 1),
+                    confidence: 1)
+            }
+            XCTAssertEqual(
+                rescorer.hasCTCRescoringCandidates(transcript: transcript, tokenTimings: timings), expected, transcript)
+        }
+    }
+
     /// CTC 110M from the cache, or downloaded when `FLUIDAUDIO_RUN_ASR_E2E=1` (the CI E2E step).
     private func installedCtcModels() async throws -> CtcModels {
         let directory = CtcModels.defaultCacheDirectory()

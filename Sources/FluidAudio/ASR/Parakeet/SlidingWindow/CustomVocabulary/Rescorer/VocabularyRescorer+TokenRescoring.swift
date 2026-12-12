@@ -870,6 +870,8 @@ extension VocabularyRescorer {
                     multiWordForms.map {
                         $0.normalized.split { $0 == " " || $0 == "-" }.count
                     })
+                // A function word the term itself spells ("The Witcher 3") is not held against a span.
+                let formWords = Set(multiWordForms.flatMap { $0.normalized.split(separator: " ").map(String.init) })
 
                 for spanLength in minSpan...maxSpan {
                     guard spanLength <= wordTimings.count else { break }
@@ -922,7 +924,17 @@ extension VocabularyRescorer {
                             minSimilarity: termMinSimilarity,
                             spanLength: max(2, spanLength)
                         )
-                        if bestSimilarity < minSimilarityForSpan { continue }
+                        // The stopword rules the single-word and word-centric paths apply: a span
+                        // with a function word ("of lime") must spell a form closely (#1151).
+                        let (shouldSkipStopword, stopwordSimilarity) = checkStopwordRules(
+                            normalizedWord: normalizedWords[startIdx],
+                            spanLength: spanLength,
+                            spanWords: spanIndices.map { normalizedWords[$0] }.filter { !formWords.contains($0) },
+                            vocabTerm: vocabTerm,
+                            termForms: normalizedCurrentSet,
+                            currentSimilarity: minSimilarityForSpan
+                        )
+                        if shouldSkipStopword || bestSimilarity < stopwordSimilarity { continue }
 
                         // Get temporal window for the entire span
                         guard let firstIdx = spanIndices.first, let lastIdx = spanIndices.last else { continue }

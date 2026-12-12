@@ -8,8 +8,9 @@ import Foundation
 /// ## Similarity Threshold Hierarchy
 /// The similarity thresholds form a hierarchy from lenient to strict:
 /// ```
-/// 0.50 (floor) < 0.52 (default) < 0.55 (single-word) < 0.65 (alias) < 0.75 (length-ratio) < 0.80 (multi-word/short) < 0.85 (stopword)
+/// 0.50 (floor) < 0.52 (default) < 0.55 (single-word) < 0.75 (length-ratio) < 0.80 (multi-word/short) < 0.85 (stopword)
 /// ```
+/// Aliases are matched with the same thresholds as the canonical term.
 public enum ContextBiasingConstants {
 
     // MARK: - Token IDs
