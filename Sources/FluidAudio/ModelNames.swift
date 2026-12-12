@@ -1908,6 +1908,13 @@ public enum ModelNames {
         public static let decoderCacheExternalV3 = "cohere_decoder_cache_external_v3"
         /// 2.0 repos only: the v3 decoder re-exported with `x * x` squares (#1242).
         public static let decoderCacheExternalV4 = "cohere_decoder_cache_external_v4"
+        /// 2.0 repos only: the v4 decoder step with the cross-attention K/V as
+        /// inputs (`cross_k_N` / `cross_v_N`) instead of projected from
+        /// `encoder_hidden_states` on every step (#1237).
+        public static let decoderCacheExternalV5 = "cohere_decoder_cache_external_v5"
+        /// 2.0 repos only: each decoder layer's cross-attention K/V for one
+        /// window's encoder states, computed once per window for the v5 decoder (#1237).
+        public static let crossKV = "cohere_cross_kv"
         /// 2.0 repos only: the FP32 word timestamp (CTC, 80 ms) and word
         /// boundary (10 ms) heads. See Documentation/ASR/Cohere.md, "Word timestamps".
         public static let alignmentHead = "cohere_alignment_head"
@@ -1923,6 +1930,8 @@ public enum ModelNames {
         public static let decoderCacheExternalV2CompiledFile = decoderCacheExternalV2 + ".mlmodelc"
         public static let decoderCacheExternalV3CompiledFile = decoderCacheExternalV3 + ".mlmodelc"
         public static let decoderCacheExternalV4CompiledFile = decoderCacheExternalV4 + ".mlmodelc"
+        public static let decoderCacheExternalV5CompiledFile = decoderCacheExternalV5 + ".mlmodelc"
+        public static let crossKVCompiledFile = crossKV + ".mlmodelc"
         public static let alignmentHeadCompiledFile = alignmentHead + ".mlmodelc"
 
         /// Default required set — ships the 256-slot static v3 decoder.
@@ -1933,13 +1942,14 @@ public enum ModelNames {
         ]
 
         /// Cohere Transcribe 2.0 and 2.0 Nano: the `x * x` encoder that also
-        /// returns the alignment states, the `x * x` decoder, and the word
-        /// timestamp heads with their tokenizer (#1237, #1242).
-        /// `CoherePipeline.loadModels` falls back to the earlier files when
-        /// these are absent.
+        /// returns the alignment states, the v5 decoder with its cross-attention
+        /// K/V model, and the word timestamp heads with their tokenizer
+        /// (#1237, #1242). `CoherePipeline.loadModels` falls back to the
+        /// earlier files when these are absent.
         public static let requiredModelsWithWordTimestamps: Set<String> = [
             encoderV3CompiledFile,
-            decoderCacheExternalV4CompiledFile,
+            decoderCacheExternalV5CompiledFile,
+            crossKVCompiledFile,
             vocab,
             alignmentHeadCompiledFile,
             alignmentTokenizer,

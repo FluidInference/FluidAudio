@@ -232,8 +232,8 @@ final class CoherePipelineMaskTests: XCTestCase {
         XCTAssertEqual(
             timestamps,
             [
-                "cohere_encoder_v3.mlmodelc", "cohere_decoder_cache_external_v4.mlmodelc", "vocab.json",
-                "cohere_alignment_head.mlmodelc", "alignment_tokenizer.json",
+                "cohere_encoder_v3.mlmodelc", "cohere_decoder_cache_external_v5.mlmodelc",
+                "cohere_cross_kv.mlmodelc", "vocab.json", "cohere_alignment_head.mlmodelc", "alignment_tokenizer.json",
             ])
         for variant in [nil, "v1", "v2", "v3"] {
             XCTAssertEqual(
@@ -253,14 +253,32 @@ final class CoherePipelineMaskTests: XCTestCase {
             ModelNames.CohereTranscribe.requiredModels)
     }
 
-    func testDecoderVariantDefaultsPerCheckpointAndV4IsStatic() {
-        // 2.0 repos ship the `x * x` re-export as v4 (#1242); 03-2026 keeps v3.
-        XCTAssertEqual(CohereAsrConfig.Model.transcribe2Nano.defaultDecoderVariant, .v4)
-        XCTAssertEqual(CohereAsrConfig.Model.transcribe2.defaultDecoderVariant, .v4)
+    func testDecoderVariantDefaultsPerCheckpointAndStaticVariants() {
+        // 2.0 repos default to v5, which takes the cross-attention K/V from cohere_cross_kv (#1237);
+        // v4 is its `x * x` predecessor (#1242); 03-2026 keeps v3.
+        XCTAssertEqual(CohereAsrConfig.Model.transcribe2Nano.defaultDecoderVariant, .v5)
+        XCTAssertEqual(CohereAsrConfig.Model.transcribe2.defaultDecoderVariant, .v5)
         XCTAssertEqual(CohereAsrConfig.Model.transcribeMarch2026.defaultDecoderVariant, .v3)
+        XCTAssertEqual(CoherePipeline.DecoderVariant.v5.compiledFileName, "cohere_decoder_cache_external_v5.mlmodelc")
         XCTAssertEqual(CoherePipeline.DecoderVariant.v4.compiledFileName, "cohere_decoder_cache_external_v4.mlmodelc")
+        XCTAssertTrue(CoherePipeline.DecoderVariant.v5.usesStaticSelfMask)
         XCTAssertTrue(CoherePipeline.DecoderVariant.v4.usesStaticSelfMask)
         XCTAssertEqual(ModelNames.CohereTranscribe.encoderV3CompiledFile, "cohere_encoder_v3.mlmodelc")
+        XCTAssertEqual(ModelNames.CohereTranscribe.crossKVCompiledFile, "cohere_cross_kv.mlmodelc")
+    }
+
+    func testOnlyV5TakesTheCrossAttentionKV() {
+        let variants: [CoherePipeline.DecoderVariant] = [.v1, .v2, .v3, .v4, .v5]
+        XCTAssertEqual(variants.filter(\.takesCrossKV), [.v5])
+        XCTAssertEqual(
+            CoherePipeline.crossKVNames(layers: 2), ["cross_k_0", "cross_v_0", "cross_k_1", "cross_v_1"])
+    }
+
+    func testWindowInputsWithoutCrossKVPassTheEncoderStates() throws {
+        let hidden = try MLMultiArray(shape: [1, 438, 1024], dataType: .float16)
+        let inputs = try CoherePipeline.windowInputs(encoderHidden: hidden, crossKV: nil, numLayers: 4)
+        XCTAssertEqual(Array(inputs.keys), ["encoder_hidden_states"])
+        XCTAssertTrue(inputs["encoder_hidden_states"]?.multiArrayValue === hidden)
     }
 
     // MARK: - Mask fill, logits copy and argmax helpers behind the decode loop

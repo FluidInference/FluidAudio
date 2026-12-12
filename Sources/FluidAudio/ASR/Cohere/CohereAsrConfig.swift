@@ -182,10 +182,10 @@ public enum CohereAsrConfig {
 
         /// Decoder file `CoherePipeline.loadModels` opens when the caller
         /// names none: the 256-slot static decoder, which the 2.0 repos ship
-        /// as `cohere_decoder_cache_external_v4` (the `x * x` re-export of
-        /// #1242) and 03-2026 as `..._v3`.
+        /// as `cohere_decoder_cache_external_v5` (cross-attention K/V computed
+        /// once per window, #1237) and 03-2026 as `..._v3`.
         public var defaultDecoderVariant: CoherePipeline.DecoderVariant {
-            self == .transcribeMarch2026 ? .v3 : .v4
+            self == .transcribeMarch2026 ? .v3 : .v5
         }
 
         /// Decoder layout the checkpoint's export declares through its
