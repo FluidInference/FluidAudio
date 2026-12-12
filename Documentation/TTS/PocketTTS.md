@@ -278,7 +278,7 @@ A sentence that does not fit is cut, and each cut restarts prosody, so cuts go w
 
 ## EOS Detection
 
-`runFlowLMStep()` returns an `eos_logit`. When it exceeds `-4.0`, the code generates a few extra frames (3 for short text, 1 for long) then stops.
+`runFlowLMStep()` returns an `eos_logit`. When it exceeds `-4.0`, the code generates a few extra frames (3 for short text, 1 for long) then stops. As upstream Kyutai (`_MIN_FRAMES_BEFORE_EOS`), EOS is ignored on the first 6 frames (`PocketTtsConstants.minFramesBeforeEos`): with some voices the logit crosses the threshold before speech starts, and a short text then ended before its words were spoken.
 
 ## CoreML Details
 
