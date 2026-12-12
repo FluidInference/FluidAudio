@@ -145,7 +145,9 @@ struct AHCClustering {
             let newNode = count + mergeIndex
             leftChild[newNode] = left
             rightChild[newNode] = right
-            nodeDistance[newNode] = dist
+            // Centroid linkage can invert: cut on the largest merge distance in the subtree,
+            // as fcluster(criterion="distance") does.
+            nodeDistance[newNode] = max(dist, max(nodeDistance[left], nodeDistance[right]))
         }
 
         let root = totalNodes - 1

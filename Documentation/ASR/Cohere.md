@@ -390,6 +390,17 @@ gap above is per window, not per second of audio. Pass
 `encoderComputeUnits: .all` (or `.cpuAndGPU`) for throughput-bound work on a
 machine with memory to spare; leave the default on 8–16 GB Macs and on iOS.
 
+Repeated calls on one `LoadedModels` hold a flat footprint. Until
+[#1245](https://github.com/FluidInference/FluidAudio/issues/1245) each call
+that fit in one 35 s window kept its decode steps' Core ML output wrappers
+alive, about 0.5 MB of Neural Engine or GPU output per step. On 2.0 Nano q8 a
+loop over 25 s clips grew by about 36 MB per call without word timestamps and
+about 240 MB per call with them, until Core ML failed to allocate an E5 buffer.
+The pipeline now reads every Core ML output inside the autorelease pool that
+ran the prediction and wraps each window's encoder, decoder and alignment work
+in a pool of its own. The "after 3 calls" column above was measured before
+that fix and includes two calls' worth of growth.
+
 ## Benchmarks
 
 ### LibriSpeech test-clean (INT8 encoder + FP16 cache-external decoder)
