@@ -132,6 +132,27 @@ final class AHCClusteringTests: XCTestCase {
         XCTAssertEqual(uniqueClusters.count, 3, "Zero threshold should not merge distinct embeddings")
     }
 
+    // MARK: - Centroid Linkage Inversions
+
+    func testInvertedParentDoesNotHideAboveThresholdMerge() {
+        // Centroid linkage is not monotonic. A and B merge at 0.80; their centroid is
+        // then only 0.71 from C. With the cut at 0.75 the root is below the threshold
+        // while the A-B merge under it is above, so no two points may share a cluster,
+        // as in SciPy's fcluster(Z, t, criterion="distance").
+        let embeddings: [[Double]] = [
+            [0.4619, 0.0, 0.8869],
+            [-0.23095, 0.40002, 0.8869],
+            [-0.24, -0.41569, 0.8773],
+        ]
+
+        let result = clustering.cluster(embeddingFeatures: embeddings, threshold: 0.75)
+        XCTAssertEqual(result.count, 3)
+        XCTAssertEqual(
+            Set(result).count, 3,
+            "A merge above the threshold must stay split under a parent that merged below it"
+        )
+    }
+
     // MARK: - Zero Vector
 
     func testZeroDimensionEmbeddings() {
