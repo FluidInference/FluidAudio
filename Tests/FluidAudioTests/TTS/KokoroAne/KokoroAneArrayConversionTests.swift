@@ -72,6 +72,57 @@ final class KokoroAneArrayConversionTests: XCTestCase {
         }
     }
 
+    /// iOS 17 returns the chain's fp16 outputs with each innermost row padded
+    /// to a multiple of 16 elements (#1222). The padding holds NaN, so a copy
+    /// that reads it, or misplaces a row, fails.
+    func testPaddedFloat16OutputsCopyInLogicalOrder() throws {
+        let shape = [1, 3, 5]
+        let expected = (0..<15).map { Float($0) * 0.5 }
+        try withPaddedFloat16Array(shape: shape, rowStride: 16, values: expected) { source in
+            XCTAssertEqual(KokoroAneArrays.readFloats(source), expected)
+            XCTAssertEqual(
+                KokoroAneArrays.readFloats(try KokoroAneArrays.float32Array(shape: shape, from: source)), expected)
+            XCTAssertEqual(
+                KokoroAneArrays.readFloats(try KokoroAneArrays.float16Array(shape: shape, from: source)), expected)
+            XCTAssertEqual(KokoroAneV3Arrays.readFloats(source), expected)
+            XCTAssertEqual(
+                KokoroAneV3Arrays.readFloats(try KokoroAneV3Arrays.float16Array(shape: shape, from: source)), expected)
+        }
+    }
+
+    func testReadFloatsFollowsANonUnitInnermostStride() throws {
+        var storage: [Float] = [1, 4, 2, 5, 3, 6]
+        try storage.withUnsafeMutableBufferPointer { buffer in
+            let transposed = try MLMultiArray(
+                dataPointer: buffer.baseAddress!, shape: [2, 3], dataType: .float32, strides: [1, 2],
+                deallocator: { _ in })
+            XCTAssertEqual(KokoroAneArrays.readFloats(transposed), [1, 2, 3, 4, 5, 6])
+        }
+    }
+
+    private func withPaddedFloat16Array(
+        shape: [Int], rowStride: Int, values: [Float], _ body: (MLMultiArray) throws -> Void
+    ) throws {
+        let rows = shape.dropLast().reduce(1, *)
+        let rowLength = shape[shape.count - 1]
+        let compact = try KokoroAneArrays.float16Array(shape: [values.count], from: values)
+        let bits = compact.dataPointer.bindMemory(to: UInt16.self, capacity: values.count)
+        let nan: UInt16 = 0x7E00
+        var storage = [UInt16](repeating: nan, count: rows * rowStride)
+        for row in 0..<rows {
+            for column in 0..<rowLength {
+                storage[row * rowStride + column] = bits[row * rowLength + column]
+            }
+        }
+        try storage.withUnsafeMutableBufferPointer { buffer in
+            let source = try MLMultiArray(
+                dataPointer: buffer.baseAddress!, shape: shape.map(NSNumber.init), dataType: .float16,
+                strides: [rows * rowStride, rowStride, 1].suffix(shape.count).map(NSNumber.init),
+                deallocator: { _ in })
+            try body(source)
+        }
+    }
+
     private func makeStridedFloat32Array(buffer: UnsafeMutableBufferPointer<Float>) throws -> MLMultiArray {
         try MLMultiArray(
             dataPointer: buffer.baseAddress!,

@@ -42,20 +42,66 @@ enum KokoroAneArrays {
         }
     }
 
-    /// True when logical linear indexing matches the raw `dataPointer`
-    /// layout. CoreML may return strided outputs; raw pointer copies are only
-    /// valid for compact row-major arrays.
-    private static func isContiguous(_ array: MLMultiArray) -> Bool {
-        let shape = array.shape.map(\.intValue)
-        let strides = array.strides.map(\.intValue)
-        guard shape.count == strides.count else { return false }
-
-        var expectedStride = 1
-        for (dimension, stride) in zip(shape.reversed(), strides.reversed()) {
-            if dimension > 1, stride != expectedStride {
-                return false
+    /// Calls `body(sourceOffset, destinationOffset, count)` for each run of
+    /// elements that sits back to back in `array`'s storage, in row-major
+    /// order. Offsets count elements. A compact array is one run. On iOS 17
+    /// CoreML pads the innermost dimension of fp16 outputs to 16 or 32
+    /// elements, so each row is its own run (#1222).
+    private static func forEachRun(in array: MLMultiArray, _ body: (Int, Int, Int) -> Void) {
+        guard array.count > 0 else { return }
+        var dimensions = zip(array.shape.map(\.intValue), array.strides.map(\.intValue)).filter { $0.0 > 1 }
+        var runLength = 1
+        if let innermost = dimensions.last, innermost.1 == 1 {
+            runLength = innermost.0
+            dimensions.removeLast()
+            while let outer = dimensions.last, outer.1 == runLength {
+                runLength *= outer.0
+                dimensions.removeLast()
             }
-            expectedStride *= max(dimension, 1)
+        }
+        var index = [Int](repeating: 0, count: dimensions.count)
+        var sourceOffset = 0
+        var destinationOffset = 0
+        while true {
+            body(sourceOffset, destinationOffset, runLength)
+            destinationOffset += runLength
+            var dimension = dimensions.count - 1
+            while dimension >= 0 {
+                let (size, stride) = dimensions[dimension]
+                index[dimension] += 1
+                sourceOffset += stride
+                if index[dimension] < size { break }
+                sourceOffset -= stride * size
+                index[dimension] = 0
+                dimension -= 1
+            }
+            if dimension < 0 { return }
+        }
+    }
+
+    /// Copies `source` into `destination` as compact row-major `dataType`
+    /// elements, converting between fp16 and fp32. Returns false, copying
+    /// nothing, for any other pair of element types.
+    private static func copyCompact(
+        _ source: MLMultiArray, into destination: UnsafeMutableRawPointer, as dataType: MLMultiArrayDataType
+    ) -> Bool {
+        let src = source.dataPointer
+        switch (source.dataType, dataType) {
+        case (.float16, .float16), (.float32, .float32):
+            let size = dataType == .float16 ? MemoryLayout<UInt16>.size : MemoryLayout<Float>.size
+            forEachRun(in: source) { from, to, count in
+                memcpy(destination + to * size, src + from * size, count * size)
+            }
+        case (.float16, .float32):
+            let s = src.assumingMemoryBound(to: UInt16.self)
+            let d = destination.assumingMemoryBound(to: Float.self)
+            forEachRun(in: source) { from, to, count in convertF16toF32(src: s + from, dst: d + to, count: count) }
+        case (.float32, .float16):
+            let s = src.assumingMemoryBound(to: Float.self)
+            let d = destination.assumingMemoryBound(to: UInt16.self)
+            forEachRun(in: source) { from, to, count in convertF32toF16(src: s + from, dst: d + to, count: count) }
+        default:
+            return false
         }
         return true
     }
@@ -218,19 +264,9 @@ enum KokoroAneArrays {
         precondition(
             source.count == total,
             "float16Array(from MLMultiArray): source has \(source.count) elements, shape implies \(total)")
-        if isContiguous(source), isContiguous(dst) {
-            if source.dataType == .float16 {
-                memcpy(dst.dataPointer, source.dataPointer, total * MemoryLayout<UInt16>.size)
-                return dst
-            }
-            if source.dataType == .float32 {
-                let f32 = source.dataPointer.bindMemory(to: Float.self, capacity: total)
-                let dstU16 = dst.dataPointer.bindMemory(to: UInt16.self, capacity: total)
-                convertF32toF16(src: f32, dst: dstU16, count: total)
-                return dst
-            }
+        if !copyCompact(source, into: dst.dataPointer, as: .float16) {
+            genericCopy(source, into: dst, count: total)
         }
-        genericCopy(source, into: dst, count: total)
         return dst
     }
 
@@ -256,19 +292,9 @@ enum KokoroAneArrays {
         precondition(
             source.count == total,
             "float32Array(from MLMultiArray): source has \(source.count) elements, shape implies \(total)")
-        if isContiguous(source), isContiguous(dst) {
-            if source.dataType == .float32 {
-                memcpy(dst.dataPointer, source.dataPointer, total * MemoryLayout<Float>.size)
-                return dst
-            }
-            if source.dataType == .float16 {
-                let srcU16 = source.dataPointer.bindMemory(to: UInt16.self, capacity: total)
-                let dstF = dst.dataPointer.bindMemory(to: Float.self, capacity: total)
-                convertF16toF32(src: srcU16, dst: dstF, count: total)
-                return dst
-            }
+        if !copyCompact(source, into: dst.dataPointer, as: .float32) {
+            genericCopy(source, into: dst, count: total)
         }
-        genericCopy(source, into: dst, count: total)
         return dst
     }
 
@@ -296,22 +322,12 @@ enum KokoroAneArrays {
 
     /// Read a Float32 MLMultiArray output into a Swift `[Float]` (flat).
     static func readFloats(_ arr: MLMultiArray) -> [Float] {
-        let count = arr.count
-        if isContiguous(arr) {
-            if arr.dataType == .float32 {
-                let p = arr.dataPointer.bindMemory(to: Float.self, capacity: count)
-                return Array(UnsafeBufferPointer(start: p, count: count))
-            }
-            if arr.dataType == .float16 {
-                let p = arr.dataPointer.bindMemory(to: UInt16.self, capacity: count)
-                var out = [Float](repeating: 0, count: count)
-                out.withUnsafeMutableBufferPointer { outBuf in
-                    convertF16toF32(src: p, dst: outBuf.baseAddress!, count: count)
-                }
-                return out
-            }
+        var out = [Float](repeating: 0, count: arr.count)
+        let copied = out.withUnsafeMutableBytes { bytes in
+            guard let base = bytes.baseAddress else { return true }
+            return copyCompact(arr, into: base, as: .float32)
         }
-        return (0..<arr.count).map { Float(truncating: arr[$0]) }
+        return copied ? out : (0..<arr.count).map { Float(truncating: arr[$0]) }
     }
 }
 #endif
