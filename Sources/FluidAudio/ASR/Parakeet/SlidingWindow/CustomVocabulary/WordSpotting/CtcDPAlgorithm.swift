@@ -352,9 +352,11 @@ enum CtcDPAlgorithm {
             let normalizedScore = normalizedAlignmentScore(rawScore, tokenCount: normFactor)
             guard normalizedScore.isFinite else { continue }
 
-            let prevScore = t > N
+            let prevScore =
+                t > N
                 ? normalizedAlignmentScore(scores[t - 1], tokenCount: normFactor) : -.infinity
-            let nextScore = t < T
+            let nextScore =
+                t < T
                 ? normalizedAlignmentScore(scores[t + 1], tokenCount: normFactor) : -.infinity
 
             let isLocalMax = normalizedScore >= prevScore && normalizedScore > nextScore

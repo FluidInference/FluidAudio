@@ -44,7 +44,7 @@ final class CtcUnavailableAlignmentTests: XCTestCase {
     func testMultipleNeverEmitsUnreachableEvenWithoutAThreshold() {
         for (tokens, frames) in [
             ([99, 99], Array(repeating: [Float]([-0.1, -1, -0.2]), count: 6)),
-            ([0, 0], Array(repeating: [Float]([-0.1, -1, -0.2]), count: 2))
+            ([0, 0], Array(repeating: [Float]([-0.1, -1, -0.2]), count: 2)),
         ] {
             for merge in [false, true] {
                 let result = CtcDPAlgorithm.ctcWordSpotMultiple(
@@ -80,8 +80,9 @@ final class CtcUnavailableAlignmentTests: XCTestCase {
             XCTAssertNil(CtcScoreComparison.shouldReplace(original: -4, vocabulary: unavailable, boost: 4.5))
             XCTAssertNil(CtcScoreComparison.shouldReplace(original: -4, vocabulary: -2, boost: unavailable))
         }
-        XCTAssertNil(CtcScoreComparison.shouldReplace(
-            original: -4, vocabulary: Float.greatestFiniteMagnitude, boost: Float.greatestFiniteMagnitude))
+        XCTAssertNil(
+            CtcScoreComparison.shouldReplace(
+                original: -4, vocabulary: Float.greatestFiniteMagnitude, boost: Float.greatestFiniteMagnitude))
     }
 
     func testHealthyComparisonStillReplacesKeepsAndRejectsTies() {

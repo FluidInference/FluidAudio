@@ -167,9 +167,11 @@ extension VocabularyRescorer {
         let boostedVocabScore = vocabCtcScore + adaptiveCbwValue
 
         // CTC-vs-CTC comparison
-        guard let shouldReplace = CtcScoreComparison.shouldReplace(
-            original: originalCtcScore, vocabulary: vocabCtcScore, boost: adaptiveCbwValue
-        ) else {
+        guard
+            let shouldReplace = CtcScoreComparison.shouldReplace(
+                original: originalCtcScore, vocabulary: vocabCtcScore, boost: adaptiveCbwValue
+            )
+        else {
             debugLog("  [CTC unavailable] Skipping '\(candidate.originalPhrase)' vs '\(candidate.vocabTerm)'")
             return CTCMatchResult(
                 shouldReplace: false,
