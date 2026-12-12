@@ -90,4 +90,17 @@ final class CtcUnavailableAlignmentTests: XCTestCase {
         XCTAssertEqual(CtcScoreComparison.shouldReplace(original: -1, vocabulary: -10, boost: 4.5), false)
         XCTAssertEqual(CtcScoreComparison.shouldReplace(original: -1, vocabulary: -5.5, boost: 4.5), false)
     }
+
+    func testExactAliasReplacesWhenOnlyTheOriginalIsUnavailable() {
+        XCTAssertEqual(
+            CtcScoreComparison.shouldReplace(original: -.infinity, vocabulary: -2, boost: 0, exactAlias: true), true)
+        XCTAssertNil(
+            CtcScoreComparison.shouldReplace(original: -.infinity, vocabulary: -2, boost: 0, exactAlias: false))
+        XCTAssertNil(
+            CtcScoreComparison.shouldReplace(
+                original: -.infinity, vocabulary: -.infinity, boost: 0, exactAlias: true))
+        XCTAssertEqual(
+            CtcScoreComparison.shouldReplace(original: -1, vocabulary: -10, boost: 4.5, exactAlias: true), false,
+            "with both alignments the comparison still decides")
+    }
 }

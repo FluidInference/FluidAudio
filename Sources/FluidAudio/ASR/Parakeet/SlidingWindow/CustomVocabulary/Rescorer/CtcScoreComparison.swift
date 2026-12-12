@@ -9,4 +9,13 @@ enum CtcScoreComparison {
         guard boosted.isFinite else { return nil }
         return boosted > original
     }
+
+    /// As above, except that an exact alias (or compound spelling) already says what the
+    /// span means: when only the original has no alignment (a Cyrillic word spelled with
+    /// one `<unk>` per letter needs more frames than its span has), the term's own
+    /// alignment decides, as it did before unavailable scores abstained.
+    static func shouldReplace(original: Float, vocabulary: Float, boost: Float, exactAlias: Bool) -> Bool? {
+        if exactAlias, !original.isFinite, vocabulary.isFinite { return true }
+        return shouldReplace(original: original, vocabulary: vocabulary, boost: boost)
+    }
 }
