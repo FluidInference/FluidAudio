@@ -356,15 +356,16 @@ public final class OfflineDiarizerManager {
         let rhoFeatures = timedEmbeddings.map { $0.rho128 }
 
         let clusteringStart = Date()
-        let trainingIndices = selectTrainingEmbeddings(
-            timedEmbeddings: timedEmbeddings
+        let trainingIndices = Self.selectTrainingEmbeddings(
+            timedEmbeddings: timedEmbeddings,
+            segmentation: segmentation
         )
 
         let trainingEmbeddings = trainingIndices.map { embeddingFeatures[$0] }
         let trainingRho = trainingIndices.map { rhoFeatures[$0] }
 
         logger.debug(
-            "Clustering will use \(trainingEmbeddings.count)/\(timedEmbeddings.count) embeddings (NaN filtered)"
+            "Clustering will train on \(trainingEmbeddings.count)/\(timedEmbeddings.count) embeddings (finite, clean speech)"
         )
 
         let initialClusters: [Int]
@@ -669,26 +670,49 @@ public final class OfflineDiarizerManager {
         )
     }
 
-    private func selectTrainingEmbeddings(
-        timedEmbeddings: [TimedEmbedding]
+    /// pyannote's `min_active_ratio`: the share of a segmentation window a local
+    /// speaker must occupy alone for their embedding to train the clusters.
+    static let minimumCleanFrameRatio = 0.2
+
+    /// Chooses the embeddings that train AHC and VBx, as pyannote's
+    /// `BaseClustering.filter_embeddings` does: finite, and with the local speaker
+    /// active alone in at least `minimumCleanFrameRatio` of the window's frames.
+    /// Short or overlapped embeddings are still assigned to a cluster afterwards;
+    /// they just don't shape the centroids.
+    ///
+    /// If fewer than two pass (a clip too short or overlapped for clean
+    /// windows), falls back to every finite embedding (then every embedding),
+    /// as before, rather than training on one embedding and forcing one speaker.
+    static func selectTrainingEmbeddings(
+        timedEmbeddings: [TimedEmbedding],
+        segmentation: SegmentationOutput
     ) -> [Int] {
+        var finite: [Int] = []
         var selected: [Int] = []
+        finite.reserveCapacity(timedEmbeddings.count)
         selected.reserveCapacity(timedEmbeddings.count)
 
         for (index, embedding) in timedEmbeddings.enumerated() {
-            let hasNaN = embedding.embedding256.contains { $0.isNaN || $0.isInfinite }
-            if hasNaN {
-                continue
+            guard embedding.embedding256.allSatisfy(\.isFinite) else { continue }
+            finite.append(index)
+
+            guard segmentation.speakerWeights.indices.contains(embedding.chunkIndex) else { continue }
+            let frames = segmentation.speakerWeights[embedding.chunkIndex]
+            guard !frames.isEmpty else { continue }
+            var cleanFrames = 0
+            for frame in frames where frame.indices.contains(embedding.speakerIndex) {
+                // Segmentation weights are binary here (1 for each winning speaker).
+                guard frame[embedding.speakerIndex] > 0.5 else { continue }
+                if frame.lazy.filter({ $0 > 0.5 }).count == 1 { cleanFrames += 1 }
             }
-
-            selected.append(index)
+            if Double(cleanFrames) >= minimumCleanFrameRatio * Double(frames.count) {
+                selected.append(index)
+            }
         }
 
-        if selected.isEmpty {
-            return Array(timedEmbeddings.indices)
-        }
-
-        return selected
+        if selected.count >= 2 { return selected }
+        if !finite.isEmpty { return finite }
+        return Array(timedEmbeddings.indices)
     }
 
     /// Turns a VBx output into per-embedding cluster assignments.
