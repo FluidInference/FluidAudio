@@ -626,4 +626,51 @@ final class SeamGapRepairTests: XCTestCase {
         XCTAssertEqual(recover(gapEndsAtPunctuation: true), [5, 7])
         XCTAssertEqual(recover(gapEndsAtPunctuation: false), [5, 7, 4])
     }
+
+    func testOnlyAClosingMarkClosesTheRun() {
+        var vocab = vocabulary
+        vocab[24] = "%"
+        vocab[25] = "¿"
+        XCTAssertTrue(ChunkProcessor.isClosingMarkPiece(4, vocabulary: vocab))
+        XCTAssertFalse(ChunkProcessor.isClosingMarkPiece(24, vocabulary: vocab), "a symbol")
+        XCTAssertFalse(ChunkProcessor.isClosingMarkPiece(25, vocabulary: vocab), "an opening mark")
+        XCTAssertFalse(ChunkProcessor.isClosingMarkPiece(5, vocabulary: vocab))
+        // "and science %" before the "." after the gap: the symbol belongs to the recovery.
+        let recovered = ChunkProcessor.spliceCandidate(
+            windowTokens: [5, 7, 24],
+            windowTimestamps: [120, 150, 160],
+            windowConfidences: [0.9, 0.9, 0.9],
+            windowDurations: [1, 1, 1],
+            gapStartFrame: 100,
+            gapEndFrame: 200,
+            leadWord: word([10], 95),
+            tailWord: word([9], 205),
+            gapEndsAtPunctuation: true,
+            spliceSafeTokenIds: ChunkProcessor.spliceSafeTokenIds(vocabulary: vocab),
+            vocabulary: vocab
+        ).map { $0.token }
+        XCTAssertEqual(recovered, [5, 7, 24])
+    }
+
+    func testTrailingWindowThatStopsShortLeavesItsLastWord() {
+        // A capped probe of a long span after the last word can stop inside
+        // "Dicev|ano"; the word is left for the next round's probe.
+        func recover(windowCutsSpeech: Bool) -> [Int] {
+            ChunkProcessor.spliceCandidate(
+                windowTokens: [5, 7, 11],
+                windowTimestamps: [120, 150, 199],
+                windowConfidences: [0.9, 0.9, 0.9],
+                windowDurations: [1, 1, 1],
+                gapStartFrame: 100,
+                gapEndFrame: 200,
+                leadWord: word([10], 95),
+                tailWord: nil,
+                windowCutsSpeech: windowCutsSpeech,
+                spliceSafeTokenIds: safeIds,
+                vocabulary: vocabulary
+            ).map { $0.token }
+        }
+        XCTAssertEqual(recover(windowCutsSpeech: true), [5, 7])
+        XCTAssertEqual(recover(windowCutsSpeech: false), [5, 7, 11])
+    }
 }

@@ -1838,7 +1838,10 @@ struct ChunkProcessor {
     /// (LongTranscription.md). A nil `leadWord` is the span before the first
     /// word and a nil `tailWord` the span after the last one, where no word
     /// bounds the gap on that side. `gapEndsAtPunctuation` says the token
-    /// after the gap is a mark, which then closes the spliced run.
+    /// after the gap is a closing mark, which then closes the spliced run.
+    /// `windowCutsSpeech` says the window stopped before the speech it
+    /// covers (a capped probe of a long span after the last word), so its
+    /// last word may be cut in half; it is left to the next round's probe.
     static func spliceCandidate(
         windowTokens: [Int],
         windowTimestamps: [Int],
@@ -1849,6 +1852,7 @@ struct ChunkProcessor {
         leadWord: (text: String, timestamp: Int)?,
         tailWord: (text: String, timestamp: Int)?,
         gapEndsAtPunctuation: Bool = false,
+        windowCutsSpeech: Bool = false,
         spliceSafeTokenIds: Set<Int>?,
         vocabulary: [Int: String]
     ) -> [TokenWindow] {
@@ -1937,6 +1941,11 @@ struct ChunkProcessor {
         if overran, let last = wordRanges().last {
             candidate.removeSubrange(last)
         }
+        // A window that stops before the speech can end inside a word
+        // ("extra|ordinary"); a later round's probe hears it whole.
+        if windowCutsSpeech, let last = wordRanges().last {
+            candidate.removeSubrange(last)
+        }
 
         // Edge dedupe: the probe re-hears the words either side of the gap,
         // often on a slightly shifted frame and sometimes as a different
@@ -1962,8 +1971,9 @@ struct ChunkProcessor {
         {
             candidate.removeLast()
         }
-        // The mark after the gap closes the run; a second one would double it.
-        while gapEndsAtPunctuation, let last = candidate.last, isPunctuation(last.token) {
+        // The closing mark after the gap closes the run; a second one would
+        // double it. Symbols ("5%", "$") and opening marks stay.
+        if gapEndsAtPunctuation, let last = candidate.last, isClosingMarkPiece(last.token, vocabulary: vocabulary) {
             candidate.removeLast()
         }
         trimHead()
@@ -2021,6 +2031,17 @@ struct ChunkProcessor {
         return safeIds.contains(following.token)
     }
 
+    /// A piece that ends a phrase or sentence (".", ",", "?", "。"), as
+    /// opposed to symbols ("%", "$") and opening marks ("¿", "¡").
+    static func isClosingMarkPiece(_ id: Int, vocabulary: [Int: String]) -> Bool {
+        guard let piece = vocabulary[id]?.trimmingCharacters(in: .whitespaces), !piece.isEmpty else { return false }
+        return piece.unicodeScalars.allSatisfy { closingMarkScalars.contains($0) }
+    }
+
+    private static let closingMarkScalars = CharacterSet(
+        charactersIn: ".,?!:;\u{2026}\u{3002}\u{3001}\u{FF0C}\u{FF1F}\u{FF01}\u{FF1B}\u{FF1A}")
+
+    /// A lone apostrophe piece, straight or curly.
     static func isApostrophePiece(_ id: Int, vocabulary: [Int: String]) -> Bool {
         guard let piece = vocabulary[id] else { return false }
         return piece == "'" || piece == "\u{2019}"
@@ -2057,8 +2078,9 @@ struct ChunkProcessor {
 
     /// The windows tried on the span after the last word, in order, as
     /// (start sample, length). Each ends with the speech rather than the
-    /// file, like the chunker's final window, and starts a little before the
-    /// span: a full-length window would replay the history that dropped it.
+    /// file, like the chunker's final window, unless the window length caps
+    /// it first, and starts a little before the span: a full-length window
+    /// would replay the history that dropped it.
     /// A span longer than the window also gets one over its last half window,
     /// since the others can end in a long pause before the final phrase.
     static func trailingGapProbePlacements(
@@ -2198,15 +2220,17 @@ struct ChunkProcessor {
                         padSamples: padSamples,
                         retryPadSamples: retryPadSamples)
                 var placements: [(start: Int, audio: [Float], isLastChunk: Bool)] = []
+                // A window reaching the end of the speech is the last one: it
+                // flushes, and (after the last word) splices its final word.
+                let audioEndSample = next == nil ? speechEndSample : totalSamples
                 if index < 0 {
                     // A full window from sample zero repeats the cut that blanked.
                     // End at the first surviving token instead; residual interior
                     // gaps in a partial recovery use the existing later passes.
                     let windowEnd = min(gapEndSample, windowSamples)
                     let windowAudio = try readSamples(offset: 0, count: windowEnd)
-                    placements.append((0, windowAudio, windowEnd >= totalSamples))
+                    placements.append((0, windowAudio, windowEnd >= audioEndSample))
                 }
-                let audioEndSample = next == nil ? speechEndSample : totalSamples
                 for candidate in index < 0 ? [] : candidates {
                     let length = min(candidate.length, windowSamples)
                     var windowStart = max(0, min(candidate.start, totalSamples - length))
@@ -2234,7 +2258,7 @@ struct ChunkProcessor {
                         // Without word boundaries such a gap was always probed
                         // and its marks kept.
                         gapEndsAtPunctuation: spliceSafeTokenIds != nil
-                            && next.map { Self.isPunctuationOnlyPiece($0.token, vocabulary: vocabulary) } == true,
+                            && next.map { Self.isClosingMarkPiece($0.token, vocabulary: vocabulary) } == true,
                         placements: placements
                     ))
             }
@@ -2332,6 +2356,7 @@ struct ChunkProcessor {
                 leadWord: probe.leadWord,
                 tailWord: probe.tailWord,
                 gapEndsAtPunctuation: probe.gapEndsAtPunctuation,
+                windowCutsSpeech: probe.tailWord == nil && !placement.isLastChunk,
                 spliceSafeTokenIds: spliceSafeTokenIds,
                 vocabulary: vocabulary
             )
