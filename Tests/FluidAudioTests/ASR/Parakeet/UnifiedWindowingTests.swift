@@ -196,6 +196,20 @@ struct UnifiedWindowingTests {
     }
 
     @Test
+    func onlyTheFinalWindowEndsTheAudio() {
+        // Without right context every window holds back 0 frames; only the final
+        // flush may count the extra end-of-audio mel frame.
+        var windower = UnifiedStreamingWindower(config: UnifiedConfig(rightFrames: 0))
+        let total = 16_640 * 3
+        var plans: [UnifiedStreamingWindower.WindowPlan] = []
+        while let plan = windower.nextWindow(totalSamples: total, isFinal: false) { plans.append(plan) }
+        #expect(!plans.isEmpty)
+        #expect(plans.allSatisfy { $0.holdbackFrames == 0 && !$0.endsAudio })
+        while let plan = windower.nextWindow(totalSamples: total + 5_000, isFinal: true) { plans.append(plan) }
+        #expect(plans.last?.endsAudio == true)
+    }
+
+    @Test
     func configDerivedQuantities() {
         #expect(config.windowSamples == 122_880)  // 96 frames × 1280
         #expect(config.chunkSamples == 16_640)
