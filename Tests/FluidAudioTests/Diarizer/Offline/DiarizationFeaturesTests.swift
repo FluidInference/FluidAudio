@@ -41,6 +41,51 @@ final class DiarizationFeaturesTests: XCTestCase {
         XCTAssertEqual(decoded.timedEmbeddings.map(\.startTime), original.timedEmbeddings.map(\.startTime))
     }
 
+    func testStoresOnlyWhatClusteringReads() throws {
+        let original = window(chunks: 1)
+        let full = SegmentationOutput(
+            logProbs: [Array(repeating: Array(repeating: -1, count: 3), count: original.segmentation.numFrames)],
+            speakerWeights: original.segmentation.speakerWeights, numChunks: 1,
+            numFrames: original.segmentation.numFrames, numSpeakers: original.segmentation.numSpeakers,
+            chunkOffsets: original.segmentation.chunkOffsets, frameDuration: original.segmentation.frameDuration)
+        let features = DiarizationFeatures(
+            configurationKey: original.configurationKey, segmentation: full, timedEmbeddings: original.timedEmbeddings)
+        let json = try XCTUnwrap(
+            JSONSerialization.jsonObject(with: JSONEncoder().encode(features)) as? [String: Any])
+        let segmentation = try XCTUnwrap(json["segmentation"] as? [String: Any])
+        XCTAssertEqual((segmentation["logProbs"] as? [Any])?.count, 0)
+        let embeddings = try XCTUnwrap(json["timedEmbeddings"] as? [[String: Any]])
+        XCTAssertNil(embeddings.first?["frameWeights"])
+    }
+
+    func testConcatenatesStoredAndFreshWindows() throws {
+        let fresh = window(chunks: 1)
+        let withLogProbs = DiarizationFeatures(
+            configurationKey: fresh.configurationKey,
+            segmentation: SegmentationOutput(
+                logProbs: [Array(repeating: Array(repeating: -1, count: 3), count: fresh.segmentation.numFrames)],
+                speakerWeights: fresh.segmentation.speakerWeights, numChunks: 1,
+                numFrames: fresh.segmentation.numFrames, numSpeakers: fresh.segmentation.numSpeakers,
+                chunkOffsets: fresh.segmentation.chunkOffsets, frameDuration: fresh.segmentation.frameDuration),
+            timedEmbeddings: fresh.timedEmbeddings)
+        let stored = try JSONDecoder().decode(DiarizationFeatures.self, from: JSONEncoder().encode(withLogProbs))
+
+        let joined = try DiarizationFeatures.concatenating([stored, withLogProbs], startTimes: [0, 10])
+        XCTAssertEqual(joined.windowCount, 2)
+        XCTAssertTrue(joined.segmentation.logProbs.isEmpty)
+    }
+
+    func testDecodingRejectsAnotherFormatVersionFirst() throws {
+        let json: [String: Any] = ["formatVersion": DiarizationFeatures.currentFormatVersion + 1]
+        let data = try JSONSerialization.data(withJSONObject: json)
+        XCTAssertThrowsError(try JSONDecoder().decode(DiarizationFeatures.self, from: data)) { error in
+            guard case DecodingError.dataCorrupted(let context) = error else {
+                return XCTFail("expected dataCorrupted, got \(error)")
+            }
+            XCTAssertTrue(context.debugDescription.contains("Unsupported"))
+        }
+    }
+
     func testDecodingRejectsDamagedData() throws {
         var json = try XCTUnwrap(
             JSONSerialization.jsonObject(with: JSONEncoder().encode(window())) as? [String: Any])
@@ -77,11 +122,18 @@ final class DiarizationFeaturesTests: XCTestCase {
         clustering.clustering.threshold += 0.1
         var onset = base
         onset.segmentation.speechOnsetThreshold += 0.1
+        var overlap = base
+        overlap.embedding.excludeOverlap.toggle()
 
         XCTAssertEqual(
             DiarizationFeatures.configurationKey(for: base), DiarizationFeatures.configurationKey(for: clustering))
+        XCTAssertEqual(
+            DiarizationFeatures.configurationKey(for: base), DiarizationFeatures.configurationKey(for: onset),
+            "the powerset segmentation ignores the onset threshold")
         XCTAssertNotEqual(
-            DiarizationFeatures.configurationKey(for: base), DiarizationFeatures.configurationKey(for: onset))
+            DiarizationFeatures.configurationKey(for: base), DiarizationFeatures.configurationKey(for: overlap))
+        XCTAssertTrue(
+            DiarizationFeatures.configurationKey(for: base).contains(ModelNames.OfflineDiarizer.embeddingPath))
     }
 
     // MARK: - With models
@@ -165,7 +217,8 @@ final class DiarizationFeaturesTests: XCTestCase {
         XCTAssertEqual(fromFresh.segments.map(\.speakerId), fromStored.segments.map(\.speakerId))
         XCTAssertEqual(fromFresh.segments.map(\.startTimeSeconds), fromStored.segments.map(\.startTimeSeconds))
         XCTAssertEqual(fromFresh.segments.map(\.endTimeSeconds), fromStored.segments.map(\.endTimeSeconds))
-        XCTAssertLessThanOrEqual(try XCTUnwrap(fromFresh.segments.map(\.endTimeSeconds).max()), Float(audio.count) / 16_000 + 0.1)
+        XCTAssertLessThanOrEqual(
+            try XCTUnwrap(fromFresh.segments.map(\.endTimeSeconds).max()), Float(audio.count) / 16_000 + 0.1)
         XCTAssertGreaterThan(try XCTUnwrap(fromFresh.segments.map(\.endTimeSeconds).max()), Float(times[2]))
     }
 
@@ -190,7 +243,7 @@ final class DiarizationFeaturesTests: XCTestCase {
     func testClusterRefusesFeaturesFromOtherSettings() async throws {
         try requireOfflineDiarizerModels()
         var other = OfflineDiarizerConfig.default
-        other.segmentation.speechOnsetThreshold += 0.1
+        other.embedding.excludeOverlap.toggle()
         let preparer = OfflineDiarizerManager(config: other)
         let clusterer = OfflineDiarizerManager()
         try await clusterer.prepareModels()

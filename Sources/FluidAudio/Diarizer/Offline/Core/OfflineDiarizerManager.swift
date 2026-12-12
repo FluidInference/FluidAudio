@@ -345,7 +345,10 @@ public final class OfflineDiarizerManager {
     ///
     /// Unlike `prepare(audio:)` on the same samples, it runs the segmentation model once
     /// rather than once per step, and a window shorter than the model's input keeps no
-    /// speech in the padding past its end. It also skips the zero-input warmup
+    /// speech in the padding past its end. Reconstruction still counts those padded
+    /// frames when it averages speakers over time, so once later audio covers a short
+    /// window's padding, prepare that window again with the longer audio. It also
+    /// skips the zero-input warmup
     /// predictions, which would otherwise run on every call; use `prepareModels()` to
     /// prewarm explicitly.
     public func prepareWindow(audio: [Float]) async throws -> DiarizationFeatures {

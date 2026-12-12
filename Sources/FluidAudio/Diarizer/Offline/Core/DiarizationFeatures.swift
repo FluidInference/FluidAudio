@@ -7,8 +7,9 @@ import Foundation
 /// Features are `Codable`, so a caller can keep them and cluster again later without
 /// re-running the models, and windows prepared at different times can be joined with
 /// ``concatenating(_:startTimes:)``. They only make sense with the models and feature
-/// settings that produced them: ``configurationKey`` records the settings, and keeping
-/// track of model versions is up to the caller.
+/// settings that produced them: ``configurationKey`` records the settings and the
+/// model files. Stored features keep only what clustering reads: segmentation
+/// log-probabilities and per-frame embedding weights are left out.
 @available(macOS 13.0, iOS 16.0, *)
 public struct DiarizationFeatures: Sendable, Codable {
     /// Bumped when the stored layout changes; older data fails to decode.
@@ -35,17 +36,22 @@ public struct DiarizationFeatures: Sendable, Codable {
         self.timedEmbeddings = timedEmbeddings
     }
 
+    private enum CodingKeys: String, CodingKey {
+        case formatVersion, configurationKey, segmentation, timedEmbeddings
+    }
+
     public init(from decoder: Decoder) throws {
         let container = try decoder.container(keyedBy: CodingKeys.self)
         formatVersion = try container.decode(Int.self, forKey: .formatVersion)
-        configurationKey = try container.decode(String.self, forKey: .configurationKey)
-        segmentation = try container.decode(SegmentationOutput.self, forKey: .segmentation)
-        timedEmbeddings = try container.decode([TimedEmbedding].self, forKey: .timedEmbeddings)
+        // Check the version before the payload, whose layout it defines.
         guard formatVersion == Self.currentFormatVersion else {
             throw DecodingError.dataCorruptedError(
                 forKey: .formatVersion, in: container,
                 debugDescription: "Unsupported diarization features format \(formatVersion)")
         }
+        configurationKey = try container.decode(String.self, forKey: .configurationKey)
+        segmentation = try container.decode(SegmentationOutput.self, forKey: .segmentation)
+        timedEmbeddings = try container.decode([TimedEmbedding].self, forKey: .timedEmbeddings)
         do {
             try validate()
         } catch {
@@ -54,17 +60,38 @@ public struct DiarizationFeatures: Sendable, Codable {
         }
     }
 
-    /// The settings that change what segmentation and embedding extraction produce.
-    /// Clustering and reconstruction settings, and the whole-file step, are left out:
-    /// they can differ between preparing and clustering.
+    public func encode(to encoder: Encoder) throws {
+        var container = encoder.container(keyedBy: CodingKeys.self)
+        try container.encode(formatVersion, forKey: .formatVersion)
+        try container.encode(configurationKey, forKey: .configurationKey)
+        // `cluster(_:)` never reads the log-probabilities (589 x 7 per window).
+        try container.encode(
+            SegmentationOutput(
+                logProbs: [],
+                speakerWeights: segmentation.speakerWeights,
+                numChunks: segmentation.numChunks,
+                numFrames: segmentation.numFrames,
+                numSpeakers: segmentation.numSpeakers,
+                chunkOffsets: segmentation.chunkOffsets,
+                frameDuration: segmentation.frameDuration
+            ),
+            forKey: .segmentation)
+        try container.encode(timedEmbeddings, forKey: .timedEmbeddings)
+    }
+
+    /// The settings that change what segmentation and embedding extraction produce,
+    /// and the model files that produce it (a fixed model ships under a new file name).
+    /// Clustering and reconstruction settings, the whole-file step and the speech
+    /// onset threshold (the powerset segmentation ignores it) are left out: they can
+    /// differ between preparing and clustering.
     static func configurationKey(for config: OfflineDiarizerConfig) -> String {
         [
             "window=\(config.segmentation.windowDurationSeconds)",
             "rate=\(config.segmentation.sampleRate)",
-            "onset=\(config.segmentation.speechOnsetThreshold)",
             "excludeOverlap=\(config.embedding.excludeOverlap)",
             "minSegment=\(config.embedding.minSegmentDurationSeconds)",
             "skip=\(String(describing: config.embedding.skipStrategy))",
+            "models=" + ModelNames.OfflineDiarizer.requiredModels.sorted().joined(separator: ","),
         ].joined(separator: ";")
     }
 
@@ -84,6 +111,7 @@ public struct DiarizationFeatures: Sendable, Codable {
                 "Diarization features need one increasing, non-negative start time per part")
         }
 
+        let keepsLogProbs = parts.allSatisfy { !$0.segmentation.logProbs.isEmpty }
         var logProbs: [[[Float]]] = []
         var weights: [[[Float]]] = []
         var offsets: [Double] = []
@@ -98,7 +126,8 @@ public struct DiarizationFeatures: Sendable, Codable {
                     "Diarization features were prepared with different settings")
             }
             let base = offsets.count
-            logProbs += part.segmentation.logProbs
+            // Stored parts carry no log-probabilities; keep them only if every part has them.
+            if keepsLogProbs { logProbs += part.segmentation.logProbs }
             weights += part.segmentation.speakerWeights
             offsets += part.segmentation.chunkOffsets.map { $0 + start }
             embeddings += part.timedEmbeddings.map { $0.shifted(chunks: base, seconds: start) }
