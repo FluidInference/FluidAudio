@@ -283,6 +283,33 @@ prefers and the 2.0 repos download by default; an older download falls back
 to the v2 / v3 files with a warning naming the issue. 03-2026 uses LayerNorm
 and is unaffected.
 
+### Cross-attention K/V once per window (#1237)
+
+The v4 decoder step projects all 438 encoder frames into each layer's
+cross-attention K and V on every token, although they are fixed for the
+window: about 7 GFLOP per step on Nano (4 layers) and 15 GFLOP on 2.0 (8
+layers). `cohere_cross_kv` computes them once per window, and
+`cohere_decoder_cache_external_v5` takes them as inputs (`cross_k_N`,
+`cross_v_N`) in place of `encoder_hidden_states`. The tokens are the same:
+Nano q8 26/28 and 2.0 28/28 token-identical to transformers, as with v4.
+`loadModels` uses v5 for the 2.0 repos and falls back to v4 when either file
+is missing.
+
+Decoder step on an M5 Pro, with the inputs built once as the pipeline does:
+
+| Model | Units | v4 step | v5 step | `cohere_cross_kv` per window |
+|---|---|---|---|---|
+| 2.0 Nano | ANE | 2.26 ms | 1.88 ms | 0.90 ms |
+| 2.0 Nano | GPU | 2.39 ms | 2.18 ms | 0.86 ms |
+| 2.0 Nano | CPU | 4.17 ms | 1.48 ms | 2.92 ms |
+| 2.0 | ANE | 4.13 ms | 3.50 ms | 1.65 ms |
+| 2.0 | GPU | 4.06 ms | 3.66 ms | 1.36 ms |
+| 2.0 | CPU | 8.04 ms | 2.73 ms | 5.79 ms |
+
+End to end, a warm `cohere-transcribe` call on a 147 s English file with the
+default units goes from 1.37 s to 1.20 s on Nano q8 (RTFx 107 → 122) and from
+4.98 s to 4.73 s on 2.0, where the encoder dominates.
+
 ### Word timestamps (2.0 and 2.0 Nano)
 
 Cohere Transcribe 2.0 carries two small heads for word times (#1237): a CTC
@@ -568,7 +595,9 @@ Takeaways:
 | `cohere_encoder.mlmodelc` | Encoder: 48-layer Conformer for 03-2026 and 2.0, 24 layers for 2.0 Nano (INT8 or FP16) |
 | `cohere_encoder_v2.mlmodelc` | 2.0 repos: the same encoder with the `word_timestamp_states` / `word_boundary_states` outputs the heads read (same `hidden_states`) |
 | `cohere_encoder_v3.mlmodelc` | 2.0 repos: `cohere_encoder_v2` re-exported with `x * x` squares and integer frame counts (#1242); the default download |
-| `cohere_decoder_cache_external_v4.mlmodelc` | 2.0 repos: the v3 decoder re-exported with `x * x` squares (#1242); the default for 2.0 |
+| `cohere_decoder_cache_external_v5.mlmodelc` | 2.0 repos: the v4 step with the cross-attention K/V as inputs (#1237); the default for 2.0 |
+| `cohere_cross_kv.mlmodelc` | 2.0 repos: each decoder layer's cross-attention K/V for one window, for v5 (16 MB Nano, 32 MB 2.0) |
+| `cohere_decoder_cache_external_v4.mlmodelc` | 2.0 repos: the v3 decoder re-exported with `x * x` squares (#1242); the fallback when v5 is missing |
 | `cohere_alignment_head.mlmodelc` | 2.0 repos: word timestamp (CTC, 14,965 classes, 80 ms) and word boundary (10 ms) heads, FP32 (51 MB Nano, 81 MB 2.0) |
 | `alignment_tokenizer.json` | 2.0 repos: the upstream alignment tokenizer (BPE over casefolded text, blank = `▁`) |
 | `cohere_decoder_cache_external_v3.mlmodelc` | Static 256-slot cache-external decoder, all checkpoints (8 layers for 03-2026 and 2.0, 4 for 2.0 Nano; the runtime reads the layout) |
