@@ -487,4 +487,190 @@ final class SeamGapRepairTests: XCTestCase {
         XCTAssertEqual(placements.map { $0.start }, [10 * rate - pad])
         XCTAssertEqual(placements.map { $0.length }, [rate / 2 + 2 * pad])
     }
+
+    func testLongGapEndsWithTheRetryWindows() {
+        let placements = ChunkProcessor.seamGapProbePlacements(
+            gapStartSample: 1_000_000, gapEndSample: 1_100_000, isLongGap: true,
+            windowSamples: 239_360, padSamples: 12_800, retryPadSamples: [3_840, 16_640])
+        XCTAssertEqual(placements.count, 5)
+        XCTAssertEqual(placements[3].start, 1_000_000 - 3_840)
+        XCTAssertEqual(placements[3].length, 100_000 + 2 * 3_840)
+        XCTAssertEqual(placements[4].start, 1_000_000 - 16_640)
+        XCTAssertEqual(placements[4].length, 100_000 + 2 * 16_640)
+    }
+
+    func testShortGapGetsNoRetryWindows() {
+        let placements = ChunkProcessor.seamGapProbePlacements(
+            gapStartSample: 1_000_000, gapEndSample: 1_010_000, isLongGap: false,
+            windowSamples: 239_360, padSamples: 12_800, retryPadSamples: [3_840, 16_640])
+        XCTAssertEqual(placements.count, 1)
+        XCTAssertEqual(placements[0].start, 1_000_000 - 12_800)
+    }
+
+    // MARK: - Span after the last word (issue #1250)
+
+    func testTrailingWindowsEndWithTheSpeech() {
+        let placements = ChunkProcessor.trailingGapProbePlacements(
+            gapStartSample: 1_000_000, speechEndSample: 1_080_000, isLongGap: true,
+            windowSamples: 239_360, padSamples: 12_800, retryPadSamples: [3_840, 16_640])
+        XCTAssertEqual(placements.map { $0.start }, [987_200, 996_160, 983_360])
+        for placement in placements {
+            XCTAssertEqual(placement.start + placement.length, 1_080_000)
+        }
+    }
+
+    func testTrailingWindowIsCappedAndStaysInsideTheFile() {
+        let placements = ChunkProcessor.trailingGapProbePlacements(
+            gapStartSample: 5_120, speechEndSample: 900_000, isLongGap: true,
+            windowSamples: 239_360, padSamples: 12_800, retryPadSamples: [3_840, 16_640])
+        XCTAssertEqual(placements[0].start, 0)
+        XCTAssertEqual(placements[0].length, 239_360)
+        for placement in placements {
+            XCTAssertGreaterThanOrEqual(placement.start, 0)
+            XCTAssertLessThanOrEqual(placement.length, 239_360)
+            XCTAssertLessThanOrEqual(placement.start + placement.length, 900_000)
+        }
+    }
+
+    func testTrailingSpanLongerThanTheWindowAlsoProbesItsEnd() {
+        // The last word ends at 60 s and the dropped phrase sits at 78–80 s:
+        // windows that start at the span end before reaching it.
+        let placements = ChunkProcessor.trailingGapProbePlacements(
+            gapStartSample: 960_000, speechEndSample: 1_280_500, isLongGap: true,
+            windowSamples: 239_360, padSamples: 12_800, retryPadSamples: [3_840, 16_640])
+        XCTAssertEqual(placements.count, 4)
+        let last = placements[3]
+        XCTAssertEqual(last.start % ASRConstants.samplesPerEncoderFrame, 0)
+        XCTAssertEqual(last.start + last.length, 1_280_500)
+        XCTAssertLessThan(last.start, 1_248_000)
+        XCTAssertLessThanOrEqual(last.length, 239_360)
+    }
+
+    private func trailingSplice(
+        tokens: [(Int, Int)], gap: (Int, Int), lead: (text: String, timestamp: Int)
+    ) -> [ChunkProcessor.TokenWindow] {
+        ChunkProcessor.spliceCandidate(
+            windowTokens: tokens.map { $0.0 },
+            windowTimestamps: tokens.map { $0.1 },
+            windowConfidences: tokens.map { _ in 0.9 },
+            windowDurations: tokens.map { _ in 1 },
+            gapStartFrame: gap.0,
+            gapEndFrame: gap.1,
+            leadWord: lead,
+            tailWord: nil,
+            spliceSafeTokenIds: safeIds,
+            vocabulary: vocabulary
+        )
+    }
+
+    func testTrailingGapKeepsWordsUpToTheLastFrame() {
+        // No word follows, so the final word and its mark are kept even on
+        // the frames an interior gap leaves to its tail word.
+        let result = trailingSplice(
+            tokens: [(5, 120), (7, 199), (4, 200)], gap: (100, 200), lead: word([10], 95))
+        XCTAssertEqual(result.map { $0.token }, [5, 7, 4])
+    }
+
+    func testTrailingGapStillDeduplicatesTheWordBeforeIt() {
+        let result = trailingSplice(
+            tokens: [(10, 101), (5, 120)], gap: (100, 200), lead: word([10], 98))
+        XCTAssertEqual(result.map { $0.token }, [5])
+    }
+
+    // MARK: - Gap before a punctuation mark (issue #1250)
+
+    private func canSplice(before index: Int, in ids: [Int], isLongGap: Bool) -> Bool {
+        ChunkProcessor.canSpliceBefore(
+            index, in: ids.enumerated().map { token($0.element, $0.offset * 50) }, isLongGap: isLongGap,
+            spliceSafeTokenIds: safeIds, vocabulary: vocabulary)
+    }
+
+    func testWordStartEndsAGapWhateverItsLength() {
+        XCTAssertTrue(canSplice(before: 1, in: [3, 5], isLongGap: false))
+        XCTAssertTrue(canSplice(before: 1, in: [3, 5], isLongGap: true))
+    }
+
+    func testContinuationPieceNeverEndsAGap() {
+        XCTAssertFalse(canSplice(before: 1, in: [11, 12], isLongGap: false))
+        XCTAssertFalse(canSplice(before: 1, in: [11, 12], isLongGap: true))
+    }
+
+    func testPunctuationEndsOnlyALongGap() {
+        // "else." … "." … "and": the second mark closed a dropped phrase.
+        XCTAssertTrue(canSplice(before: 2, in: [3, 4, 4, 5], isLongGap: true))
+        XCTAssertFalse(canSplice(before: 2, in: [3, 4, 4, 5], isLongGap: false))
+        XCTAssertTrue(canSplice(before: 2, in: [3, 4, 4], isLongGap: true), "the mark may end the file")
+    }
+
+    func testPunctuationInsideAWordNeverEndsAGap() {
+        XCTAssertFalse(canSplice(before: 1, in: [3, 4, 12], isLongGap: true), "a mark between two pieces")
+        XCTAssertFalse(canSplice(before: 1, in: [20, 15, 5], isLongGap: true), "the apostrophe of \"E'\"")
+    }
+
+    func testMarkAfterTheGapReplacesTheRecoveredOne() {
+        func recover(gapEndsAtPunctuation: Bool) -> [Int] {
+            ChunkProcessor.spliceCandidate(
+                windowTokens: [5, 7, 4],
+                windowTimestamps: [120, 150, 160],
+                windowConfidences: [0.9, 0.9, 0.9],
+                windowDurations: [1, 1, 1],
+                gapStartFrame: 100,
+                gapEndFrame: 200,
+                leadWord: word([10], 95),
+                tailWord: word([9], 205),
+                gapEndsAtPunctuation: gapEndsAtPunctuation,
+                spliceSafeTokenIds: safeIds,
+                vocabulary: vocabulary
+            ).map { $0.token }
+        }
+        XCTAssertEqual(recover(gapEndsAtPunctuation: true), [5, 7])
+        XCTAssertEqual(recover(gapEndsAtPunctuation: false), [5, 7, 4])
+    }
+
+    func testOnlyAClosingMarkClosesTheRun() {
+        var vocab = vocabulary
+        vocab[24] = "%"
+        vocab[25] = "¿"
+        XCTAssertTrue(ChunkProcessor.isClosingMarkPiece(4, vocabulary: vocab))
+        XCTAssertFalse(ChunkProcessor.isClosingMarkPiece(24, vocabulary: vocab), "a symbol")
+        XCTAssertFalse(ChunkProcessor.isClosingMarkPiece(25, vocabulary: vocab), "an opening mark")
+        XCTAssertFalse(ChunkProcessor.isClosingMarkPiece(5, vocabulary: vocab))
+        // "and science %" before the "." after the gap: the symbol belongs to the recovery.
+        let recovered = ChunkProcessor.spliceCandidate(
+            windowTokens: [5, 7, 24],
+            windowTimestamps: [120, 150, 160],
+            windowConfidences: [0.9, 0.9, 0.9],
+            windowDurations: [1, 1, 1],
+            gapStartFrame: 100,
+            gapEndFrame: 200,
+            leadWord: word([10], 95),
+            tailWord: word([9], 205),
+            gapEndsAtPunctuation: true,
+            spliceSafeTokenIds: ChunkProcessor.spliceSafeTokenIds(vocabulary: vocab),
+            vocabulary: vocab
+        ).map { $0.token }
+        XCTAssertEqual(recovered, [5, 7, 24])
+    }
+
+    func testTrailingWindowThatStopsShortLeavesItsLastWord() {
+        // A capped probe of a long span after the last word can stop inside
+        // "Dicev|ano"; the word is left for the next round's probe.
+        func recover(windowCutsSpeech: Bool) -> [Int] {
+            ChunkProcessor.spliceCandidate(
+                windowTokens: [5, 7, 11],
+                windowTimestamps: [120, 150, 199],
+                windowConfidences: [0.9, 0.9, 0.9],
+                windowDurations: [1, 1, 1],
+                gapStartFrame: 100,
+                gapEndFrame: 200,
+                leadWord: word([10], 95),
+                tailWord: nil,
+                windowCutsSpeech: windowCutsSpeech,
+                spliceSafeTokenIds: safeIds,
+                vocabulary: vocabulary
+            ).map { $0.token }
+        }
+        XCTAssertEqual(recover(windowCutsSpeech: true), [5, 7])
+        XCTAssertEqual(recover(windowCutsSpeech: false), [5, 7, 11])
+    }
 }
