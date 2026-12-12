@@ -24,8 +24,7 @@ public enum MLModelConfigurationUtils {
         // and REGRESSED RTFx 126.6 → 93.3 (-26%) on a 1h LS test-clean
         // bench. The hints trigger re-specialization that lands ops less
         // optimally for our static-shape graph. Don't re-enable without
-        // re-benching. See /Users/hanweng/Documents/voicelink/results/
-        // for the full investigation.
+        // re-benching.
         return config
     }
 
