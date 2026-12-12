@@ -138,7 +138,7 @@ internal struct TdtDecoderV3: Sendable {
             guard let language, let vocabulary else { return true }
             if Self.englishBlocklistApplies(to: language), Self.englishBlocklistIds.contains(id) { return false }
             guard let text = vocabulary[id] else { return true }
-            return TokenLanguageFilter.matches(text, script: language.script)
+            return TokenLanguageFilter.matches(text, language: language)
         }
 
         // Build a stride-aware view so we can access encoder frames without extra copies

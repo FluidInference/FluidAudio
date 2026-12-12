@@ -119,6 +119,12 @@ final class NemotronVocabularyBias {
     private let tailCap: Int
     private var cached: [Candidate]?
     private var cachedBoosts: [Int: Float]?
+    /// Every entry's `singleLetterStartIds`: frequent pieces (` I` of "IBM") that
+    /// `pick` only lets replace another single letter.
+    let singleLetterStartIdSet: Set<Int>
+    /// Every single-letter word-start piece of the vocabulary (` T`, ` g`), when
+    /// `singleLetterStarts` is on: the only labels a single-letter start may replace.
+    let singleLetterPieceIds: Set<Int>
 
     /// Builds the biasing state, or `nil` when no usable term remains.
     ///
@@ -155,6 +161,15 @@ final class NemotronVocabularyBias {
         guard !entries.isEmpty else { return nil }
         self.entries = entries
         self.tailCap = maxLen
+        self.singleLetterStartIdSet = Set(entries.flatMap(\.singleLetterStartIds))
+        self.singleLetterPieceIds =
+            singleLetterStarts
+            ? Set(
+                pieces.compactMap { id, piece in
+                    let scalars = Array(piece.unicodeScalars)
+                    return scalars.count == 2 && scalars[0] == Self.marker
+                        && scalars[1].properties.isAlphabetic ? id : nil
+                }) : []
 
         var idsByPiece: [String: [Int]] = [:]
         var pieceById: [Int: String] = [:]
@@ -281,6 +296,12 @@ final class NemotronVocabularyBias {
         tail.removeAll(keepingCapacity: true)
         cached = nil
         cachedBoosts = nil
+    }
+
+    /// Whether two pieces spell the same text up to case (` g` and ` G`).
+    func sameLetter(_ a: Int, _ b: Int) -> Bool {
+        guard let x = pieceById[a], let y = pieceById[b] else { return false }
+        return x == y
     }
 
     /// `candidates()` as token id → boost, cached like it.

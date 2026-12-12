@@ -1088,7 +1088,9 @@ struct ChunkProcessor {
         guard !samples.isEmpty else { return ([], [], [], []) }
         try Task.checkCancellation()
         // Keyed by the loaded encoder too: a context passed after a model reload never matches.
-        let encoder = reuse == nil ? nil : await manager.loadedEncoderIdentity
+        // Decode-time vocabulary biasing changes the tokens but not the key, so it bypasses reuse.
+        let biased = reuse == nil ? false : !(await manager.customVocabularyTerms.isEmpty)
+        let encoder = reuse == nil || biased ? nil : await manager.loadedEncoderIdentity
         let cache = encoder == nil ? nil : reuse
         let key = encoder.map { encoder in
             BatchWindowReuseCache.Key(
