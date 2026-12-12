@@ -278,7 +278,24 @@ A sentence that does not fit is cut, and each cut restarts prosody, so cuts go w
 
 ## EOS Detection
 
-`runFlowLMStep()` returns an `eos_logit`. When it exceeds `-4.0`, the code generates a few extra frames (3 for short text, 1 for long) then stops.
+`runFlowLMStep()` returns an `eos_logit`. When it exceeds `-4.0`, the code generates a few extra frames (3 for short text, 1 for long) then stops. As upstream Kyutai (`_MIN_FRAMES_BEFORE_EOS`), EOS is ignored on the first 6 frames (`PocketTtsConstants.minFramesBeforeEos`): with some voices the logit crosses the threshold before speech starts, and a short text then ended before its words were spoken.
+
+A caller can decide the end itself: `synthesizeStreaming(text:voiceData:endPolicy:)` takes a maker of `PocketTtsEndPolicy`, asked after each frame with the frame's audio and the step's EOS logit. The default, `PocketTtsEosEnd`, is the rule above. With some packs and cloned voices the logit also crosses the threshold while the voice still speaks; a policy can then end the chunk only once the audio has gone quiet:
+
+```swift
+struct EndOnQuiet: PocketTtsEndPolicy {
+    var quietFrames = 0
+    mutating func ended(afterFrame samples: [Float], step: Int, eosLogit: Float) -> Bool {
+        let rms = (samples.reduce(0) { $0 + $1 * $1 } / Float(max(samples.count, 1))).squareRoot()
+        let up = step >= PocketTtsConstants.minFramesBeforeEos && eosLogit > PocketTtsConstants.eosThreshold
+        quietFrames = up && rms < 0.0056 ? quietFrames + 1 : 0
+        return quietFrames >= 2
+    }
+}
+let stream = try await tts.synthesizeStreaming(text: text, voiceData: voice, endPolicy: { _, _ in EndOnQuiet() })
+```
+
+The `.aneState` placement, the opt-in cross-engine pipeline and `PocketTtsSession` keep the default rule.
 
 ## CoreML Details
 
