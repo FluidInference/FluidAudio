@@ -491,6 +491,21 @@ let vocabulary = CustomVocabularyContext(terms: [
 - When a match is found (via canonical or alias), the **canonical form** is used in the output
 - Aliases are useful for terms with accented characters, hyphens, or common ASR mishearings
 
+#### Vocabulary file fields
+
+`CustomVocabularyContext.load(from:)` (and the CLI's `--custom-vocab`) reads a JSON file. Not every field is read by every path (#1193):
+
+| Field | CTC rescoring (`VocabularyBoostingSession`, `configureVocabularyBoosting`, CLI) | Decode-time bias (`setCustomVocabulary`) |
+|---|---|---|
+| `terms[].text`, `terms[].aliases` | yes | yes |
+| `terms[].weight` | no | yes: the boost; 0 or less turns the term off, above 6.0 falls back to the default 4.5 |
+| `terms[].minSimilarity` | yes: replaces the vocabulary's value for that term | no |
+| `terms[].ctcTokenIds` | yes: used as given instead of tokenizing `text` | no |
+| `minSimilarity` | yes: a floor, so it raises a lower override or size default | no |
+| `minTermLength` (default 3) | yes: shorter terms are skipped | no |
+
+`alpha`, `minCtcScore` and `minCombinedConfidence` are decoded but no path reads them today.
+
 ## Frame-Level Scoring Details
 
 ### CTC Log-Probability Extraction
