@@ -74,6 +74,29 @@ final class TdtVocabularyBiasTests: XCTestCase {
         XCTAssertEqual(picked.token, 4)
     }
 
+    func testSingleLetterStartNeverReplacesBlank() throws {
+        // A standing boost on ' G' against blank would insert it through any speech.
+        XCTAssertNil(
+            try makeBias().pick(label: blankId, topKIds: [blankId, 3], topKLogits: [-10.0, -12.0], blankId: blankId))
+    }
+
+    func testSingleLetterStartReplacesOnlyAnotherLetter() throws {
+        let bias = try makeBias()
+        XCTAssertNil(
+            bias.pick(label: 2, topKIds: [2, 3], topKLogits: [-11.0, -12.0], blankId: blankId),
+            "a longer piece (' Tri') stands")
+        XCTAssertNil(
+            bias.pick(label: 7, topKIds: [7, 3], topKLogits: [-11.0, -12.0], blankId: blankId),
+            "' g' to ' G' would only change case")
+    }
+
+    func testMultiLetterStartMayReplaceBlank() throws {
+        let picked = try XCTUnwrap(
+            try makeBias("giano").pick(
+                label: blankId, topKIds: [blankId, 8], topKLogits: [-10.0, -12.0], blankId: blankId))
+        XCTAssertEqual(picked.token, 8)
+    }
+
     func testBlankIsNeverBoosted() throws {
         XCTAssertNil(
             try makeBias().pick(label: blankId, topKIds: [blankId, 1], topKLogits: [-1.0, -20.0], blankId: blankId))
