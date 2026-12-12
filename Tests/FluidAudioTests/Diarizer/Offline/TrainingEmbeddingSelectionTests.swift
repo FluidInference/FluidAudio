@@ -18,7 +18,8 @@ final class TrainingEmbeddingSelectionTests: XCTestCase {
     /// 589 frames: speaker 0 alone for 118 (20.03%), speaker 1 alone for 117
     /// (19.86%), both together for 354. Overlapped frames never count.
     private let segmentation: SegmentationOutput = {
-        let frames = Array(repeating: [Float(1), 0, 0], count: 118)
+        let frames =
+            Array(repeating: [Float(1), 0, 0], count: 118)
             + Array(repeating: [Float(0), 1, 0], count: 117)
             + Array(repeating: [Float(1), 1, 0], count: 354)
         return SegmentationOutput(
@@ -28,16 +29,18 @@ final class TrainingEmbeddingSelectionTests: XCTestCase {
 
     func testOnlySpeakersAloneForAFifthOfTheWindowTrain() {
         let selected = OfflineDiarizerManager.selectTrainingEmbeddings(
-            timedEmbeddings: [embedding(speaker: 0), embedding(speaker: 1), embedding(speaker: 2)],
+            timedEmbeddings: [
+                embedding(speaker: 0), embedding(speaker: 1), embedding(speaker: 2), embedding(speaker: 0),
+            ],
             segmentation: segmentation)
-        XCTAssertEqual(selected, [0])
+        XCTAssertEqual(selected, [0, 3])
     }
 
     func testNonFiniteEmbeddingsNeverTrain() {
         let selected = OfflineDiarizerManager.selectTrainingEmbeddings(
-            timedEmbeddings: [embedding(speaker: 0, value: .nan), embedding(speaker: 0)],
+            timedEmbeddings: [embedding(speaker: 0, value: .nan), embedding(speaker: 0), embedding(speaker: 0)],
             segmentation: segmentation)
-        XCTAssertEqual(selected, [1])
+        XCTAssertEqual(selected, [1, 2])
     }
 
     func testFallsBackToFiniteEmbeddingsWhenNoneQualify() {
@@ -45,5 +48,13 @@ final class TrainingEmbeddingSelectionTests: XCTestCase {
             timedEmbeddings: [embedding(speaker: 1), embedding(speaker: 2, value: .nan), embedding(speaker: 2)],
             segmentation: segmentation)
         XCTAssertEqual(selected, [0, 2])
+    }
+
+    func testFallsBackWhenOnlyOneQualifies() {
+        // One clean embedding would train a single cluster and merge every speaker.
+        let selected = OfflineDiarizerManager.selectTrainingEmbeddings(
+            timedEmbeddings: [embedding(speaker: 0), embedding(speaker: 1)],
+            segmentation: segmentation)
+        XCTAssertEqual(selected, [0, 1])
     }
 }

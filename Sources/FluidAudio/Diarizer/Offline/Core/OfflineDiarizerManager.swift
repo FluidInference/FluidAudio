@@ -365,7 +365,7 @@ public final class OfflineDiarizerManager {
         let trainingRho = trainingIndices.map { rhoFeatures[$0] }
 
         logger.debug(
-            "Clustering will use \(trainingEmbeddings.count)/\(timedEmbeddings.count) embeddings (finite, speaking alone for at least \(Int(Self.minimumCleanFrameRatio * 100))% of their window)"
+            "Clustering will train on \(trainingEmbeddings.count)/\(timedEmbeddings.count) embeddings (finite, clean speech)"
         )
 
         let initialClusters: [Int]
@@ -680,8 +680,9 @@ public final class OfflineDiarizerManager {
     /// Short or overlapped embeddings are still assigned to a cluster afterwards;
     /// they just don't shape the centroids.
     ///
-    /// If nothing passes, falls back to every finite embedding (then every
-    /// embedding), as before, rather than leaving clustering without input.
+    /// If fewer than two pass (a clip too short or overlapped for clean
+    /// windows), falls back to every finite embedding (then every embedding),
+    /// as before, rather than training on one embedding and forcing one speaker.
     static func selectTrainingEmbeddings(
         timedEmbeddings: [TimedEmbedding],
         segmentation: SegmentationOutput
@@ -709,7 +710,7 @@ public final class OfflineDiarizerManager {
             }
         }
 
-        if !selected.isEmpty { return selected }
+        if selected.count >= 2 { return selected }
         if !finite.isEmpty { return finite }
         return Array(timedEmbeddings.indices)
     }
