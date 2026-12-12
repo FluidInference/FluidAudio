@@ -87,6 +87,36 @@ final class HFTreeListerTests: XCTestCase {
             ])
     }
 
+    func testRefusesListedPathsOutsideTheModelFolder() async throws {
+        for unsafe in ["../outside.bin", "/tmp/absolute.bin", "models/../../outside.bin", "models//x.bin", "./x.bin"] {
+            for type in ["file", "directory"] {
+                let server = PageServer()
+                try server.addPage(
+                    url: treeURL(),
+                    items: [
+                        ["path": "config.json", "type": "file", "size": 2],
+                        ["path": unsafe, "type": type, "size": 5],
+                    ])
+                do {
+                    _ = try await HFTreeLister.listTree(
+                        repoRemotePath: Self.repo, include: { _, _ in true }, fetch: server.fetch)
+                    XCTFail("\(type) \(unsafe) should be refused")
+                } catch DownloadError.invalidArtifact(let path, _) {
+                    XCTAssertEqual(path, unsafe)
+                }
+            }
+        }
+    }
+
+    func testContainedRelativePaths() {
+        for safe in ["config.json", "Encoder.mlmodelc/weights/weight.bin", "a..b/c.bin", "v1.2/x"] {
+            XCTAssertTrue(HFTreeLister.isContainedRelativePath(safe), safe)
+        }
+        for unsafe in ["", "/x", "..", "../x", "a/../x", "a/..", "a//b", "a/./b", "a/"] {
+            XCTAssertFalse(HFTreeLister.isContainedRelativePath(unsafe), unsafe)
+        }
+    }
+
     func testRecursiveWalkWithPruningAndFileExclusion() async throws {
         let server = PageServer()
         try server.addPage(

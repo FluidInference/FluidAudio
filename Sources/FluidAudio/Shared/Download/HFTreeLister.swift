@@ -59,6 +59,15 @@ enum HFTreeLister {
     /// `include` is consulted for every item: for directories, returning
     /// false prunes the whole subtree without recursing; for files, false
     /// excludes the file.
+    /// Whether a listed path stays inside the folder it is saved under: relative,
+    /// with no empty, `.` or `..` component. Real model paths always are (#1255).
+    static func isContainedRelativePath(_ path: String) -> Bool {
+        guard !path.isEmpty, !path.hasPrefix("/") else { return false }
+        return path.split(separator: "/", omittingEmptySubsequences: false).allSatisfy {
+            !$0.isEmpty && $0 != "." && $0 != ".."
+        }
+    }
+
     static func listTree(
         repoRemotePath: String,
         revision: String = "main",
@@ -94,6 +103,12 @@ enum HFTreeLister {
                 guard let itemPath = item["path"] as? String,
                     let itemType = item["type"] as? String
                 else { continue }
+                // Listed paths become paths under the model folder; refuse the whole
+                // listing rather than write outside it (#1255).
+                guard Self.isContainedRelativePath(itemPath) else {
+                    throw DownloadError.invalidArtifact(
+                        path: itemPath, reason: "listed path is absolute or leaves the model folder")
+                }
 
                 if itemType == "directory" {
                     guard include(itemPath, true) else { continue }
