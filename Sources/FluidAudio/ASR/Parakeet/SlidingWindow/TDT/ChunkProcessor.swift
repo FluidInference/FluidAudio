@@ -1051,10 +1051,12 @@ struct ChunkProcessor {
         if count == 1 {
             return workers
         }
+        let vocabularyTerms = await manager.customVocabularyTerms
         for _ in 1..<count {
             guard let clone = await manager.makeWorkerClone() else {
                 return nil
             }
+            if !vocabularyTerms.isEmpty { await clone.adoptCustomVocabulary(vocabularyTerms) }
             workers.append(clone)
         }
         logger.debug("ChunkProcessor using worker pool of size \(workers.count)")
