@@ -222,7 +222,7 @@ struct TextNormalizer {
         normalized = bracketsPattern.stringByReplacingMatches(
             in: normalized,
             options: [],
-            range: NSRange(location: 0, length: normalized.count),
+            range: NSRange(location: 0, length: normalized.utf16.count),
             withTemplate: ""
         )
 
@@ -231,7 +231,7 @@ struct TextNormalizer {
         normalized = parenthesesPattern.stringByReplacingMatches(
             in: normalized,
             options: [],
-            range: NSRange(location: 0, length: normalized.count),
+            range: NSRange(location: 0, length: normalized.utf16.count),
             withTemplate: ""
         )
 
@@ -255,7 +255,7 @@ struct TextNormalizer {
         normalized = whitespacePattern.stringByReplacingMatches(
             in: normalized,
             options: [],
-            range: NSRange(location: 0, length: normalized.count),
+            range: NSRange(location: 0, length: normalized.utf16.count),
             withTemplate: " "
         )
 
@@ -426,7 +426,7 @@ struct TextNormalizer {
         normalized = bracketsPattern.stringByReplacingMatches(
             in: normalized,
             options: [],
-            range: NSRange(location: 0, length: normalized.count),
+            range: NSRange(location: 0, length: normalized.utf16.count),
             withTemplate: ""
         )
 
@@ -434,7 +434,7 @@ struct TextNormalizer {
         normalized = parenthesesPattern.stringByReplacingMatches(
             in: normalized,
             options: [],
-            range: NSRange(location: 0, length: normalized.count),
+            range: NSRange(location: 0, length: normalized.utf16.count),
             withTemplate: ""
         )
 
@@ -443,7 +443,7 @@ struct TextNormalizer {
         normalized = fillerPattern.stringByReplacingMatches(
             in: normalized,
             options: [],
-            range: NSRange(location: 0, length: normalized.count),
+            range: NSRange(location: 0, length: normalized.utf16.count),
             withTemplate: ""
         )
 
@@ -457,7 +457,7 @@ struct TextNormalizer {
         normalized = stutterPattern.stringByReplacingMatches(
             in: normalized,
             options: [],
-            range: NSRange(location: 0, length: normalized.count),
+            range: NSRange(location: 0, length: normalized.utf16.count),
             withTemplate: ""
         )
 
@@ -472,7 +472,7 @@ struct TextNormalizer {
         normalized = numberLetterPattern1.stringByReplacingMatches(
             in: normalized,
             options: [],
-            range: NSRange(location: 0, length: normalized.count),
+            range: NSRange(location: 0, length: normalized.utf16.count),
             withTemplate: "$1 $2"
         )
 
@@ -480,7 +480,7 @@ struct TextNormalizer {
         normalized = numberLetterPattern2.stringByReplacingMatches(
             in: normalized,
             options: [],
-            range: NSRange(location: 0, length: normalized.count),
+            range: NSRange(location: 0, length: normalized.utf16.count),
             withTemplate: "$1 $2"
         )
 
@@ -489,7 +489,7 @@ struct TextNormalizer {
         normalized = suffixPattern.stringByReplacingMatches(
             in: normalized,
             options: [],
-            range: NSRange(location: 0, length: normalized.count),
+            range: NSRange(location: 0, length: normalized.utf16.count),
             withTemplate: "$1$2"
         )
 
@@ -508,7 +508,7 @@ struct TextNormalizer {
         normalized = punctuationPattern.stringByReplacingMatches(
             in: normalized,
             options: [],
-            range: NSRange(location: 0, length: normalized.count),
+            range: NSRange(location: 0, length: normalized.utf16.count),
             withTemplate: " "
         )
 
@@ -533,7 +533,7 @@ struct TextNormalizer {
         normalized = commaPattern.stringByReplacingMatches(
             in: normalized,
             options: [],
-            range: NSRange(location: 0, length: normalized.count),
+            range: NSRange(location: 0, length: normalized.utf16.count),
             withTemplate: "$1$2"
         )
 
@@ -544,7 +544,7 @@ struct TextNormalizer {
         normalized = periodPattern.stringByReplacingMatches(
             in: normalized,
             options: [],
-            range: NSRange(location: 0, length: normalized.count),
+            range: NSRange(location: 0, length: normalized.utf16.count),
             withTemplate: " $1"
         )
 
@@ -556,7 +556,7 @@ struct TextNormalizer {
         normalized = timePattern.stringByReplacingMatches(
             in: normalized,
             options: [],
-            range: NSRange(location: 0, length: normalized.count),
+            range: NSRange(location: 0, length: normalized.utf16.count),
             withTemplate: "$1 $2 $3"
         )
 
@@ -572,7 +572,7 @@ struct TextNormalizer {
         normalized = symbolCleanup1.stringByReplacingMatches(
             in: normalized,
             options: [],
-            range: NSRange(location: 0, length: normalized.count),
+            range: NSRange(location: 0, length: normalized.utf16.count),
             withTemplate: " $1"
         )
 
@@ -580,7 +580,7 @@ struct TextNormalizer {
         normalized = symbolCleanup2.stringByReplacingMatches(
             in: normalized,
             options: [],
-            range: NSRange(location: 0, length: normalized.count),
+            range: NSRange(location: 0, length: normalized.utf16.count),
             withTemplate: "$1 "
         )
 
@@ -588,7 +588,7 @@ struct TextNormalizer {
         normalized = finalCleanPattern.stringByReplacingMatches(
             in: normalized,
             options: [],
-            range: NSRange(location: 0, length: normalized.count),
+            range: NSRange(location: 0, length: normalized.utf16.count),
             withTemplate: " "
         )
 
@@ -596,7 +596,7 @@ struct TextNormalizer {
         normalized = whitespacePattern.stringByReplacingMatches(
             in: normalized,
             options: [],
-            range: NSRange(location: 0, length: normalized.count),
+            range: NSRange(location: 0, length: normalized.utf16.count),
             withTemplate: " "
         )
 

@@ -14,6 +14,15 @@ import XCTest
 /// selects classes with an unanchored `--filter 'TextNormalizerTests|...'`.
 final class AsrScoringNormalizerTests: XCTestCase {
 
+    func testTrailingAnnotationsAfterUnicodeText() {
+        let spoken = "cafe\u{301} is open"
+        let annotated = spoken + " [music] (noise)"
+        XCTAssertEqual(TextNormalizer.basicNormalize(annotated), TextNormalizer.basicNormalize(spoken))
+        let metrics = WERCalculator.calculateWERAndCER(hypothesis: spoken, reference: annotated)
+        XCTAssertEqual(metrics.wer, 0)
+        XCTAssertEqual(metrics.cer, 0)
+    }
+
     /// The exact record from issue #911 that scored WER 0% or 10% depending
     /// on dictionary iteration order.
     func testIssue911RecordScoresZero() {
