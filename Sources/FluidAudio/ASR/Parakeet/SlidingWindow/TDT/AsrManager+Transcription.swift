@@ -4,7 +4,7 @@ extension AsrManager {
 
     internal func transcribeWithState(
         _ audioSamples: [Float], decoderState: inout TdtDecoderState, language: Language? = nil,
-        reuse: BatchWindowReuseCache? = nil
+        reuse: BatchWindowReuseCache? = nil, emitter: ProgressEmitter?
     ) async throws -> ASRResult {
         guard isAvailable else { throw ASRError.notInitialized }
         let minimumRequiredSamples = ASRConstants.minimumRequiredSamples(forSampleRate: config.sampleRate)
@@ -43,10 +43,7 @@ extension AsrManager {
         let result = try await processor.process(
             using: self,
             startTime: startTime,
-            progressHandler: { [weak self] progress in
-                guard let self else { return }
-                await self.progressEmitter.report(progress: progress)
-            },
+            progressHandler: { await emitter?.report(progress: $0) },
             language: language
         )
 
