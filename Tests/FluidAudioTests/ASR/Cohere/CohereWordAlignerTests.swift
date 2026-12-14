@@ -270,6 +270,17 @@ final class CohereWordAlignerTests: XCTestCase {
             CohereWordAligner.forcedAlign(logProbs: logProbs, frames: 3, vocabSize: 4, targets: [3], blankId: 3))
     }
 
+    func testLogSoftmaxPreservesSharedInputAndDropsPadding() {
+        let logits: [Float] = [1000, 999, 998, -1000, -1000, -1000, 7, 8, 9]
+        let normalized = CohereWordAligner.logSoftmaxRows(logits, frames: 2, vocabSize: 3)
+        XCTAssertEqual(logits, [1000, 999, 998, -1000, -1000, -1000, 7, 8, 9])
+        XCTAssertEqual(normalized.count, 6)
+        XCTAssertEqual(normalized[0] - normalized[2], 2, accuracy: 1e-6)
+        XCTAssertEqual(normalized[3], -log(Float(3)), accuracy: 1e-6)
+        XCTAssertEqual(normalized[3], normalized[5])
+        XCTAssertTrue(CohereWordAligner.logSoftmaxRows(logits, frames: 0, vocabSize: 3).isEmpty)
+    }
+
     func testLogSoftmaxRowsNormalisesEachRow() {
         let logits: [Float] = [1, 2, 3, 0, 0, 0]
         let out = CohereWordAligner.logSoftmaxRows(logits, frames: 2, vocabSize: 3)
