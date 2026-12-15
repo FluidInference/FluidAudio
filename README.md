@@ -92,7 +92,7 @@ Make a PR if you want to add your app, please keep it in chronological order.
 | **[Kesha Voice Kit](https://github.com/drakulavich/kesha-voice-kit)** | ✓ | Local-first voice toolkit for CLI and LLM-agent workflows. Speech-to-text in 25 languages, text-to-speech in 9, VAD, language detection, and MCP, OpenClaw and Hermes integrations. On Apple Silicon, FluidAudio powers ASR, Kokoro TTS and speaker diarization. |
 | **[Local Narrator](https://www.localnarrator.app/)** | — | Privacy-first iOS audiobook reader that reads EPUB and PDF books aloud with on-device text-to-speech. Uses FluidAudio Kokoro TTS for local English and Spanish narration. |
 | **[Hedy](https://hedy.ai)** | — | Privacy-first AI meeting coach for iOS, macOS, Android, and Windows. Real-time, fully on-device transcription with speaker diarization and AI-powered conversation insights. Uses Parakeet and Nemotron streaming ASR and speaker diarization on the Apple Neural Engine. |
-| **[Biscotti](https://biscottiapp.com)** | [✓](https://github.com/scosman/Biscotti) | Private, free meeting recorder for macOS. Records any meeting app (or an in-person conversation) with no bot in the call, and turns it into speaker-labeled transcripts and summaries, all on the Mac. Uses FluidAudio for Cohere Transcribe and Parakeet TDT ASR, with CTC custom-vocabulary boosting. |
+| **[Biscotti](https://biscottiapp.com)** | ✓ | Private, free meeting recorder for macOS. Records any meeting app (or an in-person conversation) with no bot in the call, and turns it into speaker-labeled transcripts and summaries, all on the Mac. Uses FluidAudio for Cohere Transcribe and Parakeet TDT ASR, with CTC custom-vocabulary boosting. |
 
 <details>
 <summary>More apps</summary>
