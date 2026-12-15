@@ -18,6 +18,7 @@ final class UnifiedRnntDecoder {
         let prob: Float
     }
 
+    private let beam: UnifiedRnntBeamSearch?
     private let decoderModel: MLModel
     private let jointDecisionModel: MLModel
     private let config: UnifiedConfig
@@ -44,7 +45,15 @@ final class UnifiedRnntDecoder {
     private let decoderOptions = MLPredictionOptions()
     private let jointOptions = MLPredictionOptions()
 
-    init(decoderModel: MLModel, jointDecisionModel: MLModel, config: UnifiedConfig) throws {
+    init(
+        decoderModel: MLModel, jointDecisionModel: MLModel, config: UnifiedConfig,
+        strategy: UnifiedStreamingDecoding = .greedy
+    ) throws {
+        switch strategy {
+        case .greedy: beam = nil
+        case .beamSearch:
+            beam = try UnifiedRnntBeamSearch(decoder: decoderModel, joint: jointDecisionModel, config: config)
+        }
         self.decoderModel = decoderModel
         self.jointDecisionModel = jointDecisionModel
         self.config = config
@@ -71,7 +80,7 @@ final class UnifiedRnntDecoder {
         return buffers
     }
 
-    private static func zeroState(config: UnifiedConfig) throws -> MLMultiArray {
+    static func zeroState(config: UnifiedConfig) throws -> MLMultiArray {
         let state = try MLMultiArray(
             shape: [NSNumber(value: config.decoderLayers), 1, NSNumber(value: config.decoderHidden)],
             dataType: .float32
@@ -80,7 +89,10 @@ final class UnifiedRnntDecoder {
         return state
     }
 
+    func finish() -> [Emission] { beam?.finish() ?? [] }
+
     func reset() throws {
+        beam?.reset()
         hState = try Self.zeroState(config: config)
         cState = try Self.zeroState(config: config)
         lastToken = Int32(config.blankIdx)
@@ -93,6 +105,11 @@ final class UnifiedRnntDecoder {
         frameRange: Range<Int>,
         globalFrameOffset: Int = 0
     ) throws -> [Emission] {
+        if let beam {
+            return try beam.decode(frames: frameRange, base: globalFrameOffset) { t in
+                try extractEncoderStep(from: encoded, timeIndex: t)
+            }
+        }
         var currentToken = lastToken
         // Work on copies so the stored state changes only when the pass completes.
         try Self.copy(hState, into: workH)
