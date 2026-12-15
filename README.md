@@ -68,7 +68,6 @@ Want to convert your own model? Check [möbius](https://github.com/FluidInferenc
 | **[talat - VAD, ASR, Speaker ID](https://www.youtube.com/watch?v=OjP4Adrv9_E)** | A video demo showcasing FluidAudio's VAD, two different ASR models, and speaker diarization during a talat.app meeting recording |
 | **[Kyutai PocketTTS on ANE](https://x.com/sach1n/status/2051375097408360596)** | Kyutai labs PocketTTS in iOS running fast on the ANE & background-capable |
 | **[Supertonic-3 on iPhone 17 Pro ANE](https://x.com/sach1n/status/2056476851825250685)** | Supertonic-3 running on iPhone 17 Pro via ANE/CoreML with 2 minutes of audio generated in 3 seconds with low RAM & background support |
-| **[Biscotti Private Meeting Transcripts](https://www.youtube.com/watch?v=DcpUPmwr_mM)** | Demo of Biscotti, a private meeting recorder for macOS that transcribes on-device with FluidAudio |
 
 ## Showcase
 
