@@ -12,7 +12,7 @@ character) + a single-pass parallel decoder.
 
 | File | Precision | Compute unit | Role |
 |------|-----------|--------------|------|
-| `ParaformerPreprocessor.mlmodelc` | FP32 | CPU | waveform → 560-d LFR features |
+| `ParaformerPreprocessor.mlmodelc` | FP32 | GPU (configurable, see below) | waveform → 560-d LFR features |
 | `ParaformerEncoder.mlmodelc` / `_int8` | FP16 / INT8 | **ANE** | SANM encoder (enumerated buckets) |
 | `ParaformerCifAlphas.mlmodelc` | FP16 | **ANE** | enc_out → per-frame alphas |
 | `ParaformerDecoder.mlmodelc` / `_int8` | FP16 / INT8 | **ANE** | parallel decoder → token logits |
@@ -25,7 +25,7 @@ does only the integrate-and-fire loop (`ParaformerCif`, ported bit-exact from Fu
 ## Architecture
 
 ```
-waveform → [Preprocessor fp32/CPU] → features [1,T,560]
+waveform → [Preprocessor fp32/GPU] → features [1,T,560]
         → [Encoder fp16/ANE] → enc_out [1,T,512]
         → [CifAlphas fp16/ANE] → alphas → [host integrate-and-fire] → acoustic_embeds, L
         → [Decoder fp16/ANE] → logits [1,L,8404]
@@ -60,6 +60,16 @@ swift run -c release fluidaudiocli paraformer-transcribe audio.wav --int8
 ```swift
 let manager = try await ParaformerManager.load()            // .fp16 default; .int8 for half size
 let text = try await manager.transcribe(audioURL: url)
+```
+
+The fp32 preprocessor runs on the GPU by default. On `.cpuOnly` it returned different
+features for the same audio on consecutive calls on an M4 Pro (macOS 15.8.1), see
+[#1273](https://github.com/FluidInference/FluidAudio/issues/1273). To choose the compute
+units yourself:
+
+```swift
+let models = try await ParaformerModels.downloadAndLoad(preprocessorComputeUnits: .cpuOnly)
+let manager = ParaformerManager(models: models)
 ```
 
 ## Benchmarks

@@ -23,7 +23,7 @@ public struct TimestampedSegment: Sendable {
 
 /// Manager for Paraformer-large (zh) transcription.
 ///
-/// Pipeline: waveform -> [Preprocessor fp32/CPU] -> features
+/// Pipeline: waveform -> [Preprocessor fp32/GPU] -> features
 ///   -> [Encoder fp16/ANE] -> enc_out
 ///   -> [CifAlphas fp16/ANE] -> alphas -> [host integrate-and-fire] -> acoustic_embeds, L
 ///   -> [Decoder fp16/ANE] -> logits -> argmax -> drop sos/eos/blank -> CharTokenizer.
