@@ -35,6 +35,7 @@ Below are some featured local AI apps using Fluid Audio models on macOS and iOS:
   <a href="https://github.com/yazinsai/OpenOats"><img src="Documentation/assets/openoats.png" height="40" alt="OpenOats"></a>
   <a href="https://talat.app"><img src="Documentation/assets/talat.png" height="40" alt="Talat"></a>
   <a href="https://slipbox.ai/"><img src="Documentation/assets/slipbox.png" height="40" alt="Slipbox"></a>
+  <a href="https://github.com/scosman/Biscotti"><img src="Documentation/assets/biscotti.png" height="40" alt="Biscotti"></a>
 <!-- Add your app: submit logo via PR. The Fluid Inference team works to curate this and add new apps to the showcase section, please do not add to this section if you're adding the app to the showcase section, but including a logo in your PR will help us when we update this section! We appreciate your patience. -->
 </p>
 
@@ -67,6 +68,7 @@ Want to convert your own model? Check [möbius](https://github.com/FluidInferenc
 | **[talat - VAD, ASR, Speaker ID](https://www.youtube.com/watch?v=OjP4Adrv9_E)** | A video demo showcasing FluidAudio's VAD, two different ASR models, and speaker diarization during a talat.app meeting recording |
 | **[Kyutai PocketTTS on ANE](https://x.com/sach1n/status/2051375097408360596)** | Kyutai labs PocketTTS in iOS running fast on the ANE & background-capable |
 | **[Supertonic-3 on iPhone 17 Pro ANE](https://x.com/sach1n/status/2056476851825250685)** | Supertonic-3 running on iPhone 17 Pro via ANE/CoreML with 2 minutes of audio generated in 3 seconds with low RAM & background support |
+| **[Biscotti Private Meeting Transcripts](https://www.youtube.com/watch?v=DcpUPmwr_mM)** | Demo of Biscotti, a private meeting recorder for macOS that transcribes on-device with FluidAudio |
 
 ## Showcase
 
@@ -91,6 +93,7 @@ Make a PR if you want to add your app, please keep it in chronological order.
 | **[Kesha Voice Kit](https://github.com/drakulavich/kesha-voice-kit)** | ✓ | Local-first voice toolkit for CLI and LLM-agent workflows. Speech-to-text in 25 languages, text-to-speech in 9, VAD, language detection, and MCP, OpenClaw and Hermes integrations. On Apple Silicon, FluidAudio powers ASR, Kokoro TTS and speaker diarization. |
 | **[Local Narrator](https://www.localnarrator.app/)** | — | Privacy-first iOS audiobook reader that reads EPUB and PDF books aloud with on-device text-to-speech. Uses FluidAudio Kokoro TTS for local English and Spanish narration. |
 | **[Hedy](https://hedy.ai)** | — | Privacy-first AI meeting coach for iOS, macOS, Android, and Windows. Real-time, fully on-device transcription with speaker diarization and AI-powered conversation insights. Uses Parakeet and Nemotron streaming ASR and speaker diarization on the Apple Neural Engine. |
+| **[Biscotti](https://github.com/scosman/Biscotti)** | ✓ | Private, free meeting recorder for macOS. Records any meeting app (or an in-person conversation) with no bot in the call, and turns it into speaker-labeled transcripts and summaries, all on the Mac. Uses FluidAudio for Cohere Transcribe and Parakeet TDT ASR, with CTC custom-vocabulary boosting. |
 
 <details>
 <summary>More apps</summary>
