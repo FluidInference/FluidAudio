@@ -18,7 +18,7 @@ public enum ParaformerPrecision: String, Sendable {
 /// Loaded Paraformer-large (zh) CoreML models + vocabulary.
 ///
 /// 4 stages from `FluidInference/paraformer-large-zh-coreml`:
-///   - `preprocessor` (fp32, CPU): waveform -> [1,T,560] LFR features
+///   - `preprocessor` (fp32, GPU by default): waveform -> [1,T,560] LFR features
 ///   - `encoder` (fp16, ANE): SANM encoder
 ///   - `cifAlphas` (fp16, ANE): enc_out -> per-frame alphas (host integrate-and-fire)
 ///   - `decoder` (fp16, ANE): parallel decoder -> token logits
@@ -45,6 +45,7 @@ public struct ParaformerModels: Sendable {
 
     public static func downloadAndLoad(
         precision: ParaformerPrecision = .fp16,
+        preprocessorComputeUnits: MLComputeUnits = .cpuAndGPU,
         progressHandler: ProgressHandler? = nil
     ) async throws -> ParaformerModels {
         let modelsRoot = modelsRootDirectory()
@@ -56,7 +57,7 @@ public struct ParaformerModels: Sendable {
             requiredFiles: requiredFiles(precision: precision),
             progressHandler: progressHandler
         ) {
-            try load(from: targetDir, precision: precision)
+            try load(from: targetDir, precision: precision, preprocessorComputeUnits: preprocessorComputeUnits)
         }
     }
 
@@ -96,19 +97,30 @@ public struct ParaformerModels: Sendable {
         ]
     }
 
-    public static func load(from directory: URL, precision: ParaformerPrecision = .fp16) throws -> ParaformerModels {
-        let cpu = MLModelConfiguration()
-        cpu.computeUnits = .cpuOnly
+    /// Loads the four Paraformer stages from `directory`.
+    ///
+    /// - Parameter preprocessorComputeUnits: Where the fp32 preprocessor runs. Defaults to `.cpuAndGPU`:
+    ///   on `.cpuOnly` the preprocessor returned different features for the same waveform on
+    ///   consecutive calls on an M4 Pro (macOS 15.8.1), which made transcripts vary between runs
+    ///   (issue #1273).
+    public static func load(
+        from directory: URL, precision: ParaformerPrecision = .fp16,
+        preprocessorComputeUnits: MLComputeUnits = .cpuAndGPU
+    ) throws -> ParaformerModels {
+        let pre = MLModelConfiguration()
+        pre.computeUnits = preprocessorComputeUnits
         let ane = MLModelConfiguration()
         ane.computeUnits = .cpuAndNeuralEngine
 
-        let pre = try loadModel(named: ModelNames.ParaformerZh.preprocessor, from: directory, configuration: cpu)
+        let preprocessor = try loadModel(
+            named: ModelNames.ParaformerZh.preprocessor, from: directory, configuration: pre)
         let enc = try loadModel(named: precision.encoderName, from: directory, configuration: ane)
         let cif = try loadModel(named: ModelNames.ParaformerZh.cifAlphas, from: directory, configuration: ane)
         let dec = try loadModel(named: precision.decoderName, from: directory, configuration: ane)
         let vocab = try loadVocabulary(from: directory)
         logger.info("Loaded Paraformer (encoder/decoder: \(precision.rawValue), vocab: \(vocab.count))")
-        return ParaformerModels(preprocessor: pre, encoder: enc, cifAlphas: cif, decoder: dec, vocabulary: vocab)
+        return ParaformerModels(
+            preprocessor: preprocessor, encoder: enc, cifAlphas: cif, decoder: dec, vocabulary: vocab)
     }
 
     // MARK: - Private
