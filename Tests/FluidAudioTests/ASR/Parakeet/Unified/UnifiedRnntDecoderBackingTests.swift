@@ -193,8 +193,34 @@ final class UnifiedRnntDecoderBackingTests: XCTestCase {
                 XCTAssertGreaterThan(compared, 20, "too few tokens emitted to compare")
             }
             XCTAssertTrue(try cpu.decode(encoded: encoded, frameRange: 5..<5).isEmpty, "no frames, no tokens")
+
+            // Core ML may leave gaps between values, which must not change the result.
+            try cpu.reset()
+            let expected = try cpu.decode(encoded: encoded, frameRange: 0..<frames)
+            try cpu.reset()
+            let spaced = try cpu.decode(encoded: spacedCopy(of: encoded), frameRange: 0..<frames)
+            XCTAssertEqual(spaced.map(\.token), expected.map(\.token))
         }
     }
+
+    /// The same encoder output with a gap after every value.
+    private func spacedCopy(of encoded: MLMultiArray) throws -> MLMultiArray {
+        let (dim, frames) = (encoded.shape[1].intValue, encoded.shape[2].intValue)
+        let storage = UnsafeMutablePointer<Float>.allocate(capacity: dim * frames * 2)
+        storage.initialize(repeating: .nan, count: dim * frames * 2)
+        let source = encoded.dataPointer.assumingMemoryBound(to: Float.self)
+        for d in 0..<dim {
+            for t in 0..<frames {
+                storage[(d * frames + t) * 2] =
+                    source[d * encoded.strides[1].intValue + t * encoded.strides[2].intValue]
+            }
+        }
+        return try MLMultiArray(
+            dataPointer: storage, shape: encoded.shape, dataType: .float32,
+            strides: [dim * frames * 2, frames * 2, 2].map { NSNumber(value: $0) },
+            deallocator: { $0.deallocate() })
+    }
+
     /// Weights that don't fit the config must be rejected when loading, not give wrong tokens later.
     func testCpuJointRejectsMismatchedVocabulary() throws {
         _ = try loadModel(config.family.jointDecisionFile, .cpuOnly)  // skips when not downloaded
@@ -202,5 +228,26 @@ final class UnifiedRnntDecoderBackingTests: XCTestCase {
         XCTAssertNoThrow(try UnifiedCpuJoint(jointModelURL: url, config: config))
         XCTAssertThrowsError(
             try UnifiedCpuJoint(jointModelURL: url, config: UnifiedConfig(blankIdx: config.blankIdx - 1)))
+    }
+
+    /// A joint model the reader doesn't understand must throw, so the manager can use the Core ML joint.
+    func testCpuJointRejectsUnreadableWeights() throws {
+        _ = try loadModel(config.family.jointDecisionFile, .cpuOnly)  // skips when not downloaded
+        let original = modelDirectory.appendingPathComponent(config.family.jointDecisionFile)
+        let copy = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: copy) }
+        try FileManager.default.copyItem(at: original.resolvingSymlinksInPath(), to: copy)
+        let graph = try String(contentsOf: copy.appendingPathComponent("model.mil"), encoding: .utf8)
+
+        for (find, replace) in [
+            ("(64)", "(4096)"),  // points into the middle of the weights
+            ("(64)", "(\(Int.max))"),  // points past the end of the file
+            ("weights/weight.bin", "weights/0-weight.bin"),  // weights kept in another file
+        ] {
+            let changed = graph.replacingOccurrences(of: find, with: replace)
+            XCTAssertNotEqual(changed, graph)
+            try changed.write(to: copy.appendingPathComponent("model.mil"), atomically: true, encoding: .utf8)
+            XCTAssertThrowsError(try UnifiedCpuJoint(jointModelURL: copy, config: config), replace)
+        }
     }
 }
