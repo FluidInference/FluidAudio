@@ -10,6 +10,23 @@ final class OfflineConfigTests: XCTestCase {
         try OfflineDiarizerConfig.default.validate()
     }
 
+    func testEmbeddingMinActiveRatioDefaultsTo02() throws {
+        XCTAssertEqual(OfflineDiarizerConfig.Embedding.community.minActiveRatio, 0.2)
+        XCTAssertEqual(OfflineDiarizerConfig.default.embeddingMinActiveRatio, 0.2)
+    }
+
+    func testEmbeddingMinActiveRatioValidation() throws {
+        var config = OfflineDiarizerConfig.default
+        for valid: Float in [0, 0.05, 0.2, 1] {
+            config.embedding.minActiveRatio = valid
+            XCTAssertNoThrow(try config.validate(), "minActiveRatio \(valid)")
+        }
+        for invalid: Float in [-0.1, 1.1, .nan] {
+            config.embedding.minActiveRatio = invalid
+            XCTAssertThrowsError(try config.validate(), "minActiveRatio \(invalid)")
+        }
+    }
+
     func testSegmentationBatchSizeValidation() throws {
         var config = OfflineDiarizerConfig.default
         for valid in [1, 8, 32] {

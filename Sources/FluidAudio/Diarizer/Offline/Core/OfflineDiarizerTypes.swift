@@ -108,24 +108,33 @@ public struct OfflineDiarizerConfig: Sendable {
         public var excludeOverlap: Bool
         public var minSegmentDurationSeconds: Double
         public var skipStrategy: EmbeddingSkipStrategy
+        /// Minimum fraction of a window's frames a local speaker must be active (after
+        /// overlap exclusion) to receive an embedding. Speakers below it get no embedding,
+        /// so their frames receive no cluster votes and are absorbed into another speaker.
+        /// Lower values keep short interjections (e.g. a 1-2 s backchannel in a 10 s
+        /// window) as separate speakers. Must be within [0, 1].
+        public var minActiveRatio: Float
 
         public static let community = Embedding(
             batchSize: 32,
             excludeOverlap: true,
             minSegmentDurationSeconds: 1.0,
-            skipStrategy: .none
+            skipStrategy: .none,
+            minActiveRatio: 0.2
         )
 
         public init(
             batchSize: Int,
             excludeOverlap: Bool,
             minSegmentDurationSeconds: Double,
-            skipStrategy: EmbeddingSkipStrategy = .none
+            skipStrategy: EmbeddingSkipStrategy = .none,
+            minActiveRatio: Float = 0.2
         ) {
             self.batchSize = batchSize
             self.excludeOverlap = excludeOverlap
             self.minSegmentDurationSeconds = minSegmentDurationSeconds
             self.skipStrategy = skipStrategy
+            self.minActiveRatio = minActiveRatio
         }
     }
 
@@ -395,6 +404,12 @@ public struct OfflineDiarizerConfig: Sendable {
             )
         }
 
+        guard embedding.minActiveRatio >= 0, embedding.minActiveRatio <= 1 else {
+            throw OfflineDiarizationError.invalidConfiguration(
+                "embedding.minActiveRatio must be within [0, 1], got \(embedding.minActiveRatio)"
+            )
+        }
+
         guard segmentation.sampleRate > 0 else {
             throw OfflineDiarizationError.invalidConfiguration("sampleRate must be positive")
         }
@@ -522,6 +537,11 @@ public struct OfflineDiarizerConfig: Sendable {
     public var embeddingExcludeOverlap: Bool {
         get { embedding.excludeOverlap }
         set { embedding.excludeOverlap = newValue }
+    }
+
+    public var embeddingMinActiveRatio: Float {
+        get { embedding.minActiveRatio }
+        set { embedding.minActiveRatio = newValue }
     }
 
     public var embeddingSkipStrategy: EmbeddingSkipStrategy {
