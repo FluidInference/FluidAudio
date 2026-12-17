@@ -157,4 +157,50 @@ final class UnifiedRnntDecoderBackingTests: XCTestCase {
             XCTAssertGreaterThan(compared, 20, "too few tokens emitted to compare")
         }
     }
+
+    /// The CPU joint must pick the same tokens at the same frames as the Core ML joint, however the frames
+    /// are split into passes. Probabilities may differ slightly: it multiplies in 32-bit, Core ML in 16-bit.
+    func testCpuJointMatchesCoreMLJoint() throws {
+        let decoderModel = try loadModel(config.family.decoderFile, .cpuOnly)
+        let jointModel = try loadModel(config.family.jointDecisionFile, .cpuOnly)
+        let (encoded, frames) = try encoderOutput()
+
+        // maxSymbolsPerFrame 1 makes the per-frame limit end the inner loop instead of a blank.
+        for maxSymbols in [10, 1] {
+            let config = UnifiedConfig(maxSymbolsPerFrame: maxSymbols)
+            let cpuJoint = try UnifiedCpuJoint(
+                jointModelURL: modelDirectory.appendingPathComponent(config.family.jointDecisionFile), config: config)
+            let cpu = try UnifiedRnntDecoder(
+                decoderModel: decoderModel, jointDecisionModel: jointModel, config: config, cpuJoint: cpuJoint)
+            let coreML = try UnifiedRnntDecoder(
+                decoderModel: decoderModel, jointDecisionModel: jointModel, config: config)
+
+            // The whole window at once, then in pieces, so decoder state carries from one pass to the next.
+            for chunk in [frames, 13] {
+                try cpu.reset()
+                try coreML.reset()
+                var compared = 0
+                for start in stride(from: 0, to: frames, by: chunk) {
+                    let range = start..<min(start + chunk, frames)
+                    let expected = try coreML.decode(encoded: encoded, frameRange: range, globalFrameOffset: 100)
+                    let actual = try cpu.decode(encoded: encoded, frameRange: range, globalFrameOffset: 100)
+                    let label = "limit \(maxSymbols), chunk \(chunk), frames \(range)"
+                    XCTAssertEqual(actual.map(\.token), expected.map(\.token), label)
+                    XCTAssertEqual(actual.map(\.frame), expected.map(\.frame), label)
+                    for (a, e) in zip(actual, expected) { XCTAssertEqual(a.prob, e.prob, accuracy: 0.02, label) }
+                    compared += expected.count
+                }
+                XCTAssertGreaterThan(compared, 20, "too few tokens emitted to compare")
+            }
+            XCTAssertTrue(try cpu.decode(encoded: encoded, frameRange: 5..<5).isEmpty, "no frames, no tokens")
+        }
+    }
+    /// Weights that don't fit the config must be rejected when loading, not give wrong tokens later.
+    func testCpuJointRejectsMismatchedVocabulary() throws {
+        _ = try loadModel(config.family.jointDecisionFile, .cpuOnly)  // skips when not downloaded
+        let url = modelDirectory.appendingPathComponent(config.family.jointDecisionFile)
+        XCTAssertNoThrow(try UnifiedCpuJoint(jointModelURL: url, config: config))
+        XCTAssertThrowsError(
+            try UnifiedCpuJoint(jointModelURL: url, config: UnifiedConfig(blankIdx: config.blankIdx - 1)))
+    }
 }

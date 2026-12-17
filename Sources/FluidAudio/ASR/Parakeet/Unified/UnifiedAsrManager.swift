@@ -142,8 +142,18 @@ public actor UnifiedAsrManager {
             array[0] = NSNumber(value: Int32(id))
             return array
         }
+        // Parakeet Unified only: Nemotron Unified scores four times as many tokens, and Core ML is faster there.
+        var cpuJoint: UnifiedCpuJoint?
+        if config.family == .parakeetEnglish {
+            do {
+                cpuJoint = try UnifiedCpuJoint(
+                    jointModelURL: directory.appendingPathComponent(names.jointDecisionFile), config: config)
+            } catch {
+                logger.warning("CPU joint unavailable, using the slower Core ML joint: \(error.localizedDescription)")
+            }
+        }
         self.rnntDecoder = try UnifiedRnntDecoder(
-            decoderModel: decoder!, jointDecisionModel: jointDecision!, config: config
+            decoderModel: decoder!, jointDecisionModel: jointDecision!, config: config, cpuJoint: cpuJoint
         )
         self.swiftMel = UnifiedMelExtractor(windowSamples: layout.windowSamples, nMels: config.melFeatures)
 
