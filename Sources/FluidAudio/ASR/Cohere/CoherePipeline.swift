@@ -443,6 +443,10 @@ public actor CoherePipeline {
         /// once per window instead of every step projecting all encoder
         /// frames (#1237). Same tokens as v4. Default for 2.0.
         case v5
+        /// `cohere_decoder_cache_external_v5_int8.mlmodelc` — v5 with
+        /// per-channel INT8 weights (half the size; same inputs and outputs).
+        /// Default for 2.0 Nano, whose `q8` folder ships it (#1237).
+        case v5Int8
         /// `cohere_decoder_cache_external_v4.mlmodelc` — the v3 graph of the
         /// 2.0 repos re-exported with `x * x` squares, which the fp16 `pow`
         /// of v3 got wrong on some Neural Engines (#1242).
@@ -460,6 +464,7 @@ public actor CoherePipeline {
         public var compiledFileName: String {
             switch self {
             case .v5: return ModelNames.CohereTranscribe.decoderCacheExternalV5CompiledFile
+            case .v5Int8: return ModelNames.CohereTranscribe.decoderCacheExternalV5Int8CompiledFile
             case .v4: return ModelNames.CohereTranscribe.decoderCacheExternalV4CompiledFile
             case .v3: return ModelNames.CohereTranscribe.decoderCacheExternalV3CompiledFile
             case .v2: return ModelNames.CohereTranscribe.decoderCacheExternalV2CompiledFile
@@ -472,14 +477,14 @@ public actor CoherePipeline {
         /// takes a `[1, 1, 1, step+1]` zero-filled mask.
         public var usesStaticSelfMask: Bool {
             switch self {
-            case .v5, .v4, .v3, .v2: return true
+            case .v5Int8, .v5, .v4, .v3, .v2: return true
             case .v1: return false
             }
         }
 
         /// Whether the decoder takes the cross-attention K/V (`cross_k_N`,
         /// `cross_v_N`) from `cohere_cross_kv` instead of `encoder_hidden_states`.
-        public var takesCrossKV: Bool { self == .v5 }
+        public var takesCrossKV: Bool { self == .v5 || self == .v5Int8 }
     }
 
     /// Compute units the encoder loads with unless the caller picks some.
@@ -509,10 +514,12 @@ public actor CoherePipeline {
     /// the same URL to both for a single-precision setup.
     ///
     /// `decoderVariant` selects which cache-external decoder file to load
-    /// from `decoderDir`. The default (`.v3`) is the ANE-friendly
-    /// static-shape build with a 256-slot cache; `.v2` is the 108-slot
-    /// static build and `.v1` the legacy FP16 dynamic-shape decoder. The
-    /// runtime reads the cache length from the loaded model and adapts the
+    /// from `decoderDir`. The default is the checkpoint's
+    /// (`CohereAsrConfig.Model.defaultDecoderVariant`): `.v5Int8` for 2.0
+    /// Nano, `.v5` for 2.0, `.v3` for 03-2026, each falling back to the
+    /// older files an earlier download has. `.v2` is the 108-slot static
+    /// build and `.v1` the legacy FP16 dynamic-shape decoder. The runtime
+    /// reads the cache length from the loaded model and adapts the
     /// `attention_mask` build to whichever variant is loaded.
     ///
     /// Compute units are resolved per model: `encoderComputeUnits` /
@@ -582,11 +589,18 @@ public actor CoherePipeline {
         }
 
         // The decoder: the caller's variant, else the checkpoint's default. An older
-        // download of a 2.0 repo lacks the newer files: v5 (or its cross-attention K/V
-        // model) falls back to v4, and v4 to v3 with a warning.
+        // download of a 2.0 repo lacks the newer files: the INT8 v5 falls back to the
+        // FP16 v5, v5 (or its cross-attention K/V model) to v4, and v4 to v3 with a warning.
         var decoderVariant = requestedDecoderVariant ?? model.defaultDecoderVariant
         var decoderURL = decoderDir.appendingPathComponent(decoderVariant.compiledFileName)
         let crossKVURL = decoderDir.appendingPathComponent(ModelNames.CohereTranscribe.crossKVCompiledFile)
+        if requestedDecoderVariant == nil, decoderVariant == .v5Int8, !fm.fileExists(atPath: decoderURL.path) {
+            pipelineLogger.info(
+                "\(DecoderVariant.v5Int8.compiledFileName) missing; using \(DecoderVariant.v5.compiledFileName) "
+                    + "(FP16 weights, #1237).")
+            decoderVariant = .v5
+            decoderURL = decoderDir.appendingPathComponent(DecoderVariant.v5.compiledFileName)
+        }
         if requestedDecoderVariant == nil, decoderVariant == .v5,
             !fm.fileExists(atPath: decoderURL.path) || !fm.fileExists(atPath: crossKVURL.path)
         {
