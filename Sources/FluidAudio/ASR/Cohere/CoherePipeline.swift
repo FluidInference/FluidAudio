@@ -1826,10 +1826,10 @@ public actor CoherePipeline {
 
         let noSpace = language?.writesWithoutSpaces ?? CohereWordAligner.isNoSpaceText(text, language: nil)
         let units = alignmentUnits(tokenIds: tokenIds, vocabulary: vocabulary, noSpace: noSpace)
-        let result = CohereWordAligner.alignWindow(
+        let result = CohereWordAligner.alignOwnedWindow(
             text: text,
             units: units.map(\.text),
-            wordTimestampLogits: ctcLogits,
+            wordTimestampLogits: consume ctcLogits,
             vocabSize: alignment.vocabSize,
             validMelFrames: melFrames,
             wordBoundaryLogits: boundaryLogits,
