@@ -149,7 +149,10 @@ public struct OfflineDiarizerConfig: Sendable {
         /// merge more aggressively and yield fewer speakers**.
         public var threshold: Double
 
-        /// VBx warm-start parameters (Fa controls precision, Fb controls recall)
+        /// VBx warm-start parameters (Fa controls precision, Fb controls recall).
+        /// `community` uses Fa 0.1 rather than pyannote's 0.07: with the PLDA scale
+        /// applied once (#1251), 0.07 merged quiet speakers on real calls, while AMI
+        /// DER is the same at both (#1277).
         public var warmStartFa: Double
         public var warmStartFb: Double
 
@@ -178,7 +181,7 @@ public struct OfflineDiarizerConfig: Sendable {
 
         public static let community = Clustering(
             threshold: 0.6,
-            warmStartFa: 0.07,
+            warmStartFa: 0.1,
             warmStartFb: 0.8,
             minSpeakers: nil,
             maxSpeakers: nil,
