@@ -111,8 +111,11 @@ public struct OfflineDiarizerConfig: Sendable {
         /// Minimum fraction of a window's frames a local speaker must be active (after
         /// overlap exclusion) to receive an embedding. Speakers below it get no embedding,
         /// so their frames receive no cluster votes and are absorbed into another speaker.
-        /// Lower values keep short interjections (e.g. a 1-2 s backchannel in a 10 s
-        /// window) as separate speakers. Must be within [0, 1].
+        /// Lower values give short interjections (e.g. a 1-2 s backchannel in a 10 s
+        /// window) an embedding, which is then assigned to the closest speaker cluster.
+        /// Clusters train only on embeddings with at least 20% clean speech (unless fewer
+        /// than two have it), so a speaker heard only in short interjections usually gets
+        /// no cluster of their own. Must be within [0, 1].
         public var minActiveRatio: Float
 
         public static let community = Embedding(

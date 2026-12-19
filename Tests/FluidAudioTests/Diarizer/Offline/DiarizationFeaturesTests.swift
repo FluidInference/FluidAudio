@@ -124,6 +124,8 @@ final class DiarizationFeaturesTests: XCTestCase {
         onset.segmentation.speechOnsetThreshold += 0.1
         var overlap = base
         overlap.embedding.excludeOverlap.toggle()
+        var ratio = base
+        ratio.embedding.minActiveRatio = 0.05
 
         XCTAssertEqual(
             DiarizationFeatures.configurationKey(for: base), DiarizationFeatures.configurationKey(for: clustering))
@@ -132,6 +134,12 @@ final class DiarizationFeaturesTests: XCTestCase {
             "the powerset segmentation ignores the onset threshold")
         XCTAssertNotEqual(
             DiarizationFeatures.configurationKey(for: base), DiarizationFeatures.configurationKey(for: overlap))
+        XCTAssertNotEqual(
+            DiarizationFeatures.configurationKey(for: base), DiarizationFeatures.configurationKey(for: ratio),
+            "the ratio decides which embeddings exist")
+        XCTAssertFalse(
+            DiarizationFeatures.configurationKey(for: base).contains("minActiveRatio"),
+            "left out at 0.2, so keys stored before it was configurable still match")
         XCTAssertTrue(
             DiarizationFeatures.configurationKey(for: base).contains(ModelNames.OfflineDiarizer.embeddingPath))
     }
