@@ -524,6 +524,26 @@ public enum CohereWordAligner {
         timeOffsetSeconds: TimeInterval = 0,
         config: Config = Config()
     ) -> AlignmentResult {
+        alignOwnedWindow(
+            text: text, units: units, wordTimestampLogits: wordTimestampLogits, vocabSize: vocabSize,
+            validMelFrames: validMelFrames, wordBoundaryLogits: wordBoundaryLogits, tokenizer: tokenizer,
+            language: language, timeOffsetSeconds: timeOffsetSeconds, config: config)
+    }
+
+    // The pipeline owns its copy of the head output. Transfer that buffer to the
+    // normalizer. The public entry point above keeps normal Array value semantics.
+    static func alignOwnedWindow(
+        text: String,
+        units: [String]? = nil,
+        wordTimestampLogits: consuming [Float],
+        vocabSize: Int,
+        validMelFrames: Int,
+        wordBoundaryLogits: [Float]? = nil,
+        tokenizer: CohereAlignmentTokenizer,
+        language: CohereAsrConfig.Language? = nil,
+        timeOffsetSeconds: TimeInterval = 0,
+        config: Config = Config()
+    ) -> AlignmentResult {
         guard validMelFrames > 0, vocabSize > 0 else {
             return AlignmentResult(wordTimings: [], tokenTimings: [])
         }
@@ -573,7 +593,7 @@ public enum CohereWordAligner {
             )
         }
 
-        let logProbs = logSoftmaxRows(wordTimestampLogits, frames: numFrames, vocabSize: vocabSize)
+        let logProbs = logSoftmaxRows(consume wordTimestampLogits, frames: numFrames, vocabSize: vocabSize)
         guard
             let aligned = forcedAlign(
                 logProbs: logProbs, frames: numFrames * split, vocabSize: vocabSize, targets: labels,
@@ -697,36 +717,35 @@ public enum CohereWordAligner {
     // MARK: - CTC forced alignment
 
     /// Per-row `log_softmax` over `[frames, vocabSize]` Float32 logits.
-    static func logSoftmaxRows(_ logits: [Float], frames: Int, vocabSize: Int) -> [Float] {
-        var out = [Float](repeating: 0, count: frames * vocabSize)
+    /// The head may include padding rows. Only normalize the live prefix.
+    /// Keep the full-vocabulary denominator, including for confidence scores.
+    static func logSoftmaxRows(_ logits: consuming [Float], frames: Int, vocabSize: Int) -> [Float] {
+        let count = frames * vocabSize
+        precondition(count <= logits.count)
+        guard count > 0 else { return [] }
+        if count < logits.count { logits.removeLast(logits.count - count) }
+
         var scratch = [Float](repeating: 0, count: vocabSize)
         var n = Int32(vocabSize)
-        logits.withUnsafeBufferPointer { srcBuf in
-            out.withUnsafeMutableBufferPointer { dstBuf in
-                scratch.withUnsafeMutableBufferPointer { scratchBuf in
-                    guard let srcBase = srcBuf.baseAddress, let dstBase = dstBuf.baseAddress,
-                        let scratchBase = scratchBuf.baseAddress
-                    else { return }
-                    for t in 0..<frames {
-                        let rowOffset = t * vocabSize
-                        let srcRow = srcBase.advanced(by: rowOffset)
-                        let dstRow = dstBase.advanced(by: rowOffset)
-
-                        var rowMax: Float = -.infinity
-                        vDSP_maxv(srcRow, 1, &rowMax, vDSP_Length(vocabSize))
-                        var negMax = -rowMax
-                        vDSP_vsadd(srcRow, 1, &negMax, dstRow, 1, vDSP_Length(vocabSize))
-
-                        vvexpf(scratchBase, dstRow, &n)
-                        var sumExp: Float = 0
-                        vDSP_sve(scratchBase, 1, &sumExp, vDSP_Length(vocabSize))
-                        var negLogSumExp = -log(sumExp)
-                        vDSP_vsadd(dstRow, 1, &negLogSumExp, dstRow, 1, vDSP_Length(vocabSize))
-                    }
+        let length = vDSP_Length(vocabSize)
+        logits.withUnsafeMutableBufferPointer { buffer in
+            scratch.withUnsafeMutableBufferPointer { scratchBuf in
+                guard let base = buffer.baseAddress, let scratchBase = scratchBuf.baseAddress else { return }
+                for t in 0..<frames {
+                    let row = base.advanced(by: t * vocabSize)
+                    var rowMax: Float = -.infinity
+                    vDSP_maxv(row, 1, &rowMax, length)
+                    var negMax = -rowMax
+                    vDSP_vsadd(row, 1, &negMax, row, 1, length)
+                    vvexpf(scratchBase, row, &n)
+                    var sumExp: Float = 0
+                    vDSP_sve(scratchBase, 1, &sumExp, length)
+                    var negLogSumExp = -log(sumExp)
+                    vDSP_vsadd(row, 1, &negLogSumExp, row, 1, length)
                 }
             }
         }
-        return out
+        return logits
     }
 
     /// `torchaudio.functional.forced_align` (its CPU kernel, in Float32):

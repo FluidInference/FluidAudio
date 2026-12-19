@@ -68,6 +68,10 @@ public enum AssetDownloader {
             return descriptor.destinationURL
         }
 
+        guard !ModelHub.offlineMode else {
+            throw DownloadError.networkDisabled(operation: "ensure(\(descriptor.description))")
+        }
+
         try FileManager.default.createDirectory(
             at: descriptor.destinationURL.deletingLastPathComponent(),
             withIntermediateDirectories: true
@@ -102,6 +106,10 @@ public enum AssetDownloader {
         session: URLSession = ModelHub.session,
         logger: AppLogger = AppLogger(category: "AssetDownloader")
     ) async throws -> Data {
+        guard !ModelHub.offlineMode else {
+            throw DownloadError.networkDisabled(operation: "fetchData(\(description))")
+        }
+
         logger.debug("Fetching \(description) from \(remoteURL.absoluteString)")
 
         let (data, response) = try await session.data(from: remoteURL)
