@@ -38,13 +38,30 @@ final class ParaformerPreprocessorComputeUnitsTests: XCTestCase {
         return (0..<out.count).map { out[$0].floatValue }
     }
 
-    func testPreprocessorDoesNotDefaultToCpuOnly() throws {
+    func testDefaultPreprocessorComputeUnitsFollowThePlatform() {
+        // The GPU only on macOS: an iOS app in the background may not use it.
+        #if os(macOS)
+        XCTAssertEqual(ParaformerModels.defaultPreprocessorComputeUnits, .cpuAndGPU)
+        #else
+        XCTAssertEqual(ParaformerModels.defaultPreprocessorComputeUnits, .cpuOnly)
+        #endif
+    }
+
+    func testLoadUsesTheDefaultPreprocessorComputeUnits() throws {
         let models = try ParaformerModels.load(from: try cachedModelsDirectory())
-        XCTAssertEqual(models.preprocessor.configuration.computeUnits, .cpuAndGPU)
+        XCTAssertEqual(
+            models.preprocessor.configuration.computeUnits, ParaformerModels.defaultPreprocessorComputeUnits)
     }
 
     func testPreprocessorComputeUnitsCanBeOverridden() throws {
         let models = try ParaformerModels.load(from: try cachedModelsDirectory(), preprocessorComputeUnits: .cpuOnly)
+        XCTAssertEqual(models.preprocessor.configuration.computeUnits, .cpuOnly)
+    }
+
+    func testManagerLoadPassesPreprocessorComputeUnitsThrough() async throws {
+        _ = try cachedModelsDirectory()
+        let manager = try await ParaformerManager.load(preprocessorComputeUnits: .cpuOnly)
+        let models = await manager.models
         XCTAssertEqual(models.preprocessor.configuration.computeUnits, .cpuOnly)
     }
 

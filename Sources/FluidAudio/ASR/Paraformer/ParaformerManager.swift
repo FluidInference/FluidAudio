@@ -23,24 +23,32 @@ public struct TimestampedSegment: Sendable {
 
 /// Manager for Paraformer-large (zh) transcription.
 ///
-/// Pipeline: waveform -> [Preprocessor fp32/GPU] -> features
+/// Pipeline: waveform -> [Preprocessor fp32, GPU on macOS / CPU elsewhere] -> features
 ///   -> [Encoder fp16/ANE] -> enc_out
 ///   -> [CifAlphas fp16/ANE] -> alphas -> [host integrate-and-fire] -> acoustic_embeds, L
 ///   -> [Decoder fp16/ANE] -> logits -> argmax -> drop sos/eos/blank -> CharTokenizer.
 public actor ParaformerManager {
 
-    private let models: ParaformerModels
+    let models: ParaformerModels
     private static let logger = AppLogger(category: "ParaformerManager")
 
     public init(models: ParaformerModels) {
         self.models = models
     }
 
+    /// Downloads the models if needed and loads them.
+    ///
+    /// - Parameter preprocessorComputeUnits: Where the fp32 preprocessor runs; see
+    ///   ``ParaformerModels/defaultPreprocessorComputeUnits``.
     public static func load(
-        precision: ParaformerPrecision = .fp16, progressHandler: ProgressHandler? = nil
+        precision: ParaformerPrecision = .fp16,
+        preprocessorComputeUnits: MLComputeUnits = ParaformerModels.defaultPreprocessorComputeUnits,
+        progressHandler: ProgressHandler? = nil
     ) async throws -> ParaformerManager {
         ParaformerManager(
-            models: try await ParaformerModels.downloadAndLoad(precision: precision, progressHandler: progressHandler))
+            models: try await ParaformerModels.downloadAndLoad(
+                precision: precision, preprocessorComputeUnits: preprocessorComputeUnits,
+                progressHandler: progressHandler))
     }
 
     public func transcribe(audioURL: URL) throws -> String {

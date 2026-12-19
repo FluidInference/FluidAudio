@@ -910,7 +910,7 @@ public enum ModelNames {
     }
 
     /// Paraformer-large (zh) model names. 4 CoreML stages + host CIF:
-    ///   Preprocessor (fp32/GPU): waveform -> 560-d LFR features
+    ///   Preprocessor (fp32; GPU on macOS, CPU elsewhere): waveform -> 560-d LFR features
     ///   Encoder (fp16/ANE): SANM encoder (enumerated buckets)
     ///   CifAlphas (fp16/ANE): enc_out -> per-frame alphas (host does integrate-and-fire)
     ///   Decoder (fp16/ANE): parallel decoder -> token logits

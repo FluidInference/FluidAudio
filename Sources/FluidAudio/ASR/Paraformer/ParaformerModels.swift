@@ -18,7 +18,7 @@ public enum ParaformerPrecision: String, Sendable {
 /// Loaded Paraformer-large (zh) CoreML models + vocabulary.
 ///
 /// 4 stages from `FluidInference/paraformer-large-zh-coreml`:
-///   - `preprocessor` (fp32, GPU by default): waveform -> [1,T,560] LFR features
+///   - `preprocessor` (fp32, GPU on macOS and CPU elsewhere by default): waveform -> [1,T,560] LFR features
 ///   - `encoder` (fp16, ANE): SANM encoder
 ///   - `cifAlphas` (fp16, ANE): enc_out -> per-frame alphas (host integrate-and-fire)
 ///   - `decoder` (fp16, ANE): parallel decoder -> token logits
@@ -33,6 +33,21 @@ public struct ParaformerModels: Sendable {
 
     private static let logger = AppLogger(category: "ParaformerModels")
 
+    /// Where the fp32 preprocessor runs unless the caller chooses: `.cpuAndGPU` on macOS, `.cpuOnly`
+    /// elsewhere.
+    ///
+    /// On `.cpuOnly` the preprocessor returned different features for the same waveform on consecutive
+    /// calls on an M4 Pro (macOS 15.8.1), which made transcripts vary between runs (#1273). Other
+    /// platforms keep the CPU, because an iOS app in the background may not use the GPU. On the GPU,
+    /// each new waveform length builds a new graph (51-156 ms on an M5 Pro); a repeated length does not.
+    public static var defaultPreprocessorComputeUnits: MLComputeUnits {
+        #if os(macOS)
+        return .cpuAndGPU
+        #else
+        return .cpuOnly
+        #endif
+    }
+
     public init(
         preprocessor: MLModel, encoder: MLModel, cifAlphas: MLModel, decoder: MLModel, vocabulary: [Int: String]
     ) {
@@ -45,7 +60,7 @@ public struct ParaformerModels: Sendable {
 
     public static func downloadAndLoad(
         precision: ParaformerPrecision = .fp16,
-        preprocessorComputeUnits: MLComputeUnits = .cpuAndGPU,
+        preprocessorComputeUnits: MLComputeUnits = ParaformerModels.defaultPreprocessorComputeUnits,
         progressHandler: ProgressHandler? = nil
     ) async throws -> ParaformerModels {
         let modelsRoot = modelsRootDirectory()
@@ -99,13 +114,11 @@ public struct ParaformerModels: Sendable {
 
     /// Loads the four Paraformer stages from `directory`.
     ///
-    /// - Parameter preprocessorComputeUnits: Where the fp32 preprocessor runs. Defaults to `.cpuAndGPU`:
-    ///   on `.cpuOnly` the preprocessor returned different features for the same waveform on
-    ///   consecutive calls on an M4 Pro (macOS 15.8.1), which made transcripts vary between runs
-    ///   (issue #1273).
+    /// - Parameter preprocessorComputeUnits: Where the fp32 preprocessor runs. Defaults to
+    ///   ``defaultPreprocessorComputeUnits``: the GPU on macOS (#1273), the CPU elsewhere.
     public static func load(
         from directory: URL, precision: ParaformerPrecision = .fp16,
-        preprocessorComputeUnits: MLComputeUnits = .cpuAndGPU
+        preprocessorComputeUnits: MLComputeUnits = ParaformerModels.defaultPreprocessorComputeUnits
     ) throws -> ParaformerModels {
         let pre = MLModelConfiguration()
         pre.computeUnits = preprocessorComputeUnits
