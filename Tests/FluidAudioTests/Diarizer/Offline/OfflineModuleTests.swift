@@ -11,7 +11,7 @@ final class OfflineDiarizerConfigTests: XCTestCase {
         let config = OfflineDiarizerConfig.default
 
         XCTAssertEqual(config.clusteringThreshold, 0.6, accuracy: 1e-12)
-        XCTAssertEqual(config.Fa, 0.07)
+        XCTAssertEqual(config.Fa, 0.1, "above pyannote's 0.07, see #1277")
         XCTAssertEqual(config.Fb, 0.8)
         XCTAssertEqual(config.maxVBxIterations, 20)
         XCTAssertTrue(config.embeddingExcludeOverlap)
