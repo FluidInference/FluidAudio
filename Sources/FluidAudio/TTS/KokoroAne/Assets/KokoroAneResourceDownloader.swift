@@ -479,6 +479,11 @@ public enum KokoroAneResourceDownloader {
             return localURL
         }
 
+        // The `try?` fetches below would turn this into `voiceNotFound`.
+        guard !ModelHub.offlineMode else {
+            throw DownloadError.networkDisabled(operation: "ensureVoicePack(\(sanitized))")
+        }
+
         // Ensure the parent dir (`voices/`) exists for Mandarin voices that
         // are downloaded individually rather than via the bulk repo grab.
         let parentDir = localURL.deletingLastPathComponent()

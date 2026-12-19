@@ -146,6 +146,7 @@ enum CohereTranscribeCommand {
             case "--decoder-variant":
                 if i + 1 < arguments.count {
                     switch arguments[i + 1].lowercased() {
+                    case "v5-int8", "v5int8": decoderVariant = .v5Int8
                     case "v5": decoderVariant = .v5
                     case "v4": decoderVariant = .v4
                     case "v3": decoderVariant = .v3
@@ -153,7 +154,7 @@ enum CohereTranscribeCommand {
                     case "v1": decoderVariant = .v1
                     default:
                         logger.error(
-                            "Unknown decoder variant '\(arguments[i + 1])' (expected v1, v2, v3, v4 or v5)")
+                            "Unknown decoder variant '\(arguments[i + 1])' (expected v1, v2, v3, v4, v5 or v5-int8)")
                         exit(1)
                     }
                     i += 1
@@ -428,7 +429,9 @@ enum CohereTranscribeCommand {
                                                 (default: 1.1 for 03-2026, off for 2.0)
                 --no-repeat-ngram <n>           Forbid repeating n-grams, 0 disables
                                                 (default: 3 for 03-2026, off for 2.0)
-                --decoder-variant <v1..v5>      Decoder to load (default: v5 for 2.0, v3 for 03-2026)
+                --decoder-variant <v1..v5|v5-int8>
+                                                Decoder to load (default: v5-int8 for 2.0 Nano,
+                                                v5 for 2.0, v3 for 03-2026)
                 --repeat <n>                    Transcribe the file n times in one process and
                                                 log per-run timings + footprint (default: 1)
 
