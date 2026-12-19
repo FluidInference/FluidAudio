@@ -562,6 +562,8 @@ public enum Repo: String, CaseIterable, Sendable {
 
 /// Encoder precision for the v3 Parakeet TDT 0.6B encoder.
 public enum ParakeetEncoderPrecision: String, Sendable, CaseIterable {
+    /// Historical name: loads the original 6-bit-LUT palettized `Encoder.mlmodelc`,
+    /// not int8 weights. For the per-channel int8 encoder use `.int8V2`.
     case int8
     /// Opt-in int8 per-channel linear re-quantization of the v3 encoder
     /// (`Encoder_v2.mlmodelc`, 568M vs 425M). Avoids token corruption the
@@ -1908,6 +1910,16 @@ public enum ModelNames {
         public static let decoderCacheExternalV3 = "cohere_decoder_cache_external_v3"
         /// 2.0 repos only: the v3 decoder re-exported with `x * x` squares (#1242).
         public static let decoderCacheExternalV4 = "cohere_decoder_cache_external_v4"
+        /// 2.0 repos only: the v4 decoder step with the cross-attention K/V as
+        /// inputs (`cross_k_N` / `cross_v_N`) instead of projected from
+        /// `encoder_hidden_states` on every step (#1237).
+        public static let decoderCacheExternalV5 = "cohere_decoder_cache_external_v5"
+        /// 2.0 Nano `q8` only: the v5 decoder with per-channel INT8 weights in
+        /// every matrix (half the download; same interface and inputs, #1237).
+        public static let decoderCacheExternalV5Int8 = "cohere_decoder_cache_external_v5_int8"
+        /// 2.0 repos only: each decoder layer's cross-attention K/V for one
+        /// window's encoder states, computed once per window for the v5 decoder (#1237).
+        public static let crossKV = "cohere_cross_kv"
         /// 2.0 repos only: the FP32 word timestamp (CTC, 80 ms) and word
         /// boundary (10 ms) heads. See Documentation/ASR/Cohere.md, "Word timestamps".
         public static let alignmentHead = "cohere_alignment_head"
@@ -1923,6 +1935,9 @@ public enum ModelNames {
         public static let decoderCacheExternalV2CompiledFile = decoderCacheExternalV2 + ".mlmodelc"
         public static let decoderCacheExternalV3CompiledFile = decoderCacheExternalV3 + ".mlmodelc"
         public static let decoderCacheExternalV4CompiledFile = decoderCacheExternalV4 + ".mlmodelc"
+        public static let decoderCacheExternalV5CompiledFile = decoderCacheExternalV5 + ".mlmodelc"
+        public static let decoderCacheExternalV5Int8CompiledFile = decoderCacheExternalV5Int8 + ".mlmodelc"
+        public static let crossKVCompiledFile = crossKV + ".mlmodelc"
         public static let alignmentHeadCompiledFile = alignmentHead + ".mlmodelc"
 
         /// Default required set — ships the 256-slot static v3 decoder.
@@ -1933,17 +1948,25 @@ public enum ModelNames {
         ]
 
         /// Cohere Transcribe 2.0 and 2.0 Nano: the `x * x` encoder that also
-        /// returns the alignment states, the `x * x` decoder, and the word
-        /// timestamp heads with their tokenizer (#1237, #1242).
-        /// `CoherePipeline.loadModels` falls back to the earlier files when
-        /// these are absent.
+        /// returns the alignment states, the v5 decoder with its cross-attention
+        /// K/V model, and the word timestamp heads with their tokenizer
+        /// (#1237, #1242). `CoherePipeline.loadModels` falls back to the
+        /// earlier files when these are absent.
         public static let requiredModelsWithWordTimestamps: Set<String> = [
             encoderV3CompiledFile,
-            decoderCacheExternalV4CompiledFile,
+            decoderCacheExternalV5CompiledFile,
+            crossKVCompiledFile,
             vocab,
             alignmentHeadCompiledFile,
             alignmentTokenizer,
         ]
+
+        /// Cohere Transcribe 2.0 Nano `q8`: `requiredModelsWithWordTimestamps`
+        /// with the INT8 v5 decoder in place of the FP16 one (#1237).
+        public static let requiredModelsNanoWithWordTimestamps: Set<String> =
+            requiredModelsWithWordTimestamps
+            .subtracting([decoderCacheExternalV5CompiledFile])
+            .union([decoderCacheExternalV5Int8CompiledFile])
 
         /// 108-slot static v2 decoder set (pre-v3).
         public static let requiredModelsV2: Set<String> = [
@@ -2244,12 +2267,20 @@ public enum ModelNames {
         case .multilingualG2p:
             return ModelNames.MultilingualG2P.requiredModels
         case .cohereTranscribe2NanoCoreml, .cohereTranscribe2Coreml:
-            // The 2.0 repos publish the static v3 decoder only; there is no
-            // v1/v2 variant to select. "base" skips the word timestamp files.
-            switch variant {
-            case "base": return ModelNames.CohereTranscribe.requiredModels
-            default: return ModelNames.CohereTranscribe.requiredModelsWithWordTimestamps
-            }
+            // The 2.0 repos publish the static decoders only; there is no
+            // v1/v2 variant to select. Nano's q8 folder also has the INT8 v5
+            // decoder (#1237).
+            let withWordTimestamps =
+                repo == .cohereTranscribe2NanoCoreml
+                ? ModelNames.CohereTranscribe.requiredModelsNanoWithWordTimestamps
+                : ModelNames.CohereTranscribe.requiredModelsWithWordTimestamps
+            // "base" skips only the word timestamp head and its tokenizer, so it
+            // gets the same encoder and decoder as the default set (#1272).
+            guard variant == "base" else { return withWordTimestamps }
+            return withWordTimestamps.subtracting([
+                ModelNames.CohereTranscribe.alignmentHeadCompiledFile,
+                ModelNames.CohereTranscribe.alignmentTokenizer,
+            ])
         case .cohereTranscribeCoreml:
             switch variant {
             case "v2": return ModelNames.CohereTranscribe.requiredModelsV2

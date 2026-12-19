@@ -232,35 +232,69 @@ final class CoherePipelineMaskTests: XCTestCase {
         XCTAssertEqual(
             timestamps,
             [
-                "cohere_encoder_v3.mlmodelc", "cohere_decoder_cache_external_v4.mlmodelc", "vocab.json",
-                "cohere_alignment_head.mlmodelc", "alignment_tokenizer.json",
+                "cohere_encoder_v3.mlmodelc", "cohere_decoder_cache_external_v5.mlmodelc",
+                "cohere_cross_kv.mlmodelc", "vocab.json", "cohere_alignment_head.mlmodelc", "alignment_tokenizer.json",
+            ])
+        // Nano's q8 folder downloads the INT8 v5 decoder in place of the FP16 one (#1237).
+        let nano = ModelNames.CohereTranscribe.requiredModelsNanoWithWordTimestamps
+        XCTAssertEqual(
+            nano,
+            [
+                "cohere_encoder_v3.mlmodelc", "cohere_decoder_cache_external_v5_int8.mlmodelc",
+                "cohere_cross_kv.mlmodelc", "vocab.json", "cohere_alignment_head.mlmodelc", "alignment_tokenizer.json",
             ])
         for variant in [nil, "v1", "v2", "v3"] {
             XCTAssertEqual(
                 ModelNames.getRequiredModelNames(for: .cohereTranscribe2NanoCoreml, variant: variant),
-                timestamps, "variant \(variant ?? "nil")")
+                nano, "variant \(variant ?? "nil")")
             XCTAssertEqual(
                 ModelNames.getRequiredModelNames(for: .cohereTranscribe2Coreml, variant: variant),
                 timestamps, "variant \(variant ?? "nil")")
         }
-        XCTAssertEqual(
-            ModelNames.getRequiredModelNames(for: .cohereTranscribe2NanoCoreml, variant: "base"),
-            ModelNames.CohereTranscribe.requiredModels)
-        XCTAssertFalse(ModelNames.CohereTranscribe.requiredModels.contains("cohere_alignment_head.mlmodelc"))
+        // "base" drops only the head and its tokenizer, so it keeps the #1242 encoder and the
+        // default decoder rather than the `pow` exports (#1272).
+        let wordTimestampFiles: Set<String> = ["cohere_alignment_head.mlmodelc", "alignment_tokenizer.json"]
+        for (repo, full) in [(Repo.cohereTranscribe2NanoCoreml, nano), (.cohereTranscribe2Coreml, timestamps)] {
+            let base = ModelNames.getRequiredModelNames(for: repo, variant: "base")
+            XCTAssertEqual(base, full.subtracting(wordTimestampFiles), "\(repo)")
+            XCTAssertFalse(base.contains("cohere_encoder.mlmodelc"), "\(repo)")
+            XCTAssertFalse(base.contains("cohere_decoder_cache_external_v3.mlmodelc"), "\(repo)")
+        }
         // The 03-2026 repo has no heads and keeps its decoder variants.
         XCTAssertEqual(
             ModelNames.getRequiredModelNames(for: .cohereTranscribeCoreml, variant: nil),
             ModelNames.CohereTranscribe.requiredModels)
     }
 
-    func testDecoderVariantDefaultsPerCheckpointAndV4IsStatic() {
-        // 2.0 repos ship the `x * x` re-export as v4 (#1242); 03-2026 keeps v3.
-        XCTAssertEqual(CohereAsrConfig.Model.transcribe2Nano.defaultDecoderVariant, .v4)
-        XCTAssertEqual(CohereAsrConfig.Model.transcribe2.defaultDecoderVariant, .v4)
+    func testDecoderVariantDefaultsPerCheckpointAndStaticVariants() {
+        // 2.0 repos default to v5, which takes the cross-attention K/V from cohere_cross_kv (#1237),
+        // Nano to its INT8-weight copy (#1237); v4 is their `x * x` predecessor (#1242); 03-2026 keeps v3.
+        XCTAssertEqual(CohereAsrConfig.Model.transcribe2Nano.defaultDecoderVariant, .v5Int8)
+        XCTAssertEqual(CohereAsrConfig.Model.transcribe2.defaultDecoderVariant, .v5)
         XCTAssertEqual(CohereAsrConfig.Model.transcribeMarch2026.defaultDecoderVariant, .v3)
+        XCTAssertEqual(CoherePipeline.DecoderVariant.v5.compiledFileName, "cohere_decoder_cache_external_v5.mlmodelc")
+        XCTAssertEqual(
+            CoherePipeline.DecoderVariant.v5Int8.compiledFileName, "cohere_decoder_cache_external_v5_int8.mlmodelc")
+        XCTAssertTrue(CoherePipeline.DecoderVariant.v5Int8.usesStaticSelfMask)
         XCTAssertEqual(CoherePipeline.DecoderVariant.v4.compiledFileName, "cohere_decoder_cache_external_v4.mlmodelc")
+        XCTAssertTrue(CoherePipeline.DecoderVariant.v5.usesStaticSelfMask)
         XCTAssertTrue(CoherePipeline.DecoderVariant.v4.usesStaticSelfMask)
         XCTAssertEqual(ModelNames.CohereTranscribe.encoderV3CompiledFile, "cohere_encoder_v3.mlmodelc")
+        XCTAssertEqual(ModelNames.CohereTranscribe.crossKVCompiledFile, "cohere_cross_kv.mlmodelc")
+    }
+
+    func testOnlyV5TakesTheCrossAttentionKV() {
+        let variants: [CoherePipeline.DecoderVariant] = [.v1, .v2, .v3, .v4, .v5, .v5Int8]
+        XCTAssertEqual(variants.filter(\.takesCrossKV), [.v5, .v5Int8])
+        XCTAssertEqual(
+            CoherePipeline.crossKVNames(layers: 2), ["cross_k_0", "cross_v_0", "cross_k_1", "cross_v_1"])
+    }
+
+    func testWindowInputsWithoutCrossKVPassTheEncoderStates() throws {
+        let hidden = try MLMultiArray(shape: [1, 438, 1024], dataType: .float16)
+        let inputs = try CoherePipeline.windowInputs(encoderHidden: hidden, crossKV: nil, numLayers: 4)
+        XCTAssertEqual(Array(inputs.keys), ["encoder_hidden_states"])
+        XCTAssertTrue(inputs["encoder_hidden_states"]?.multiArrayValue === hidden)
     }
 
     // MARK: - Mask fill, logits copy and argmax helpers behind the decode loop

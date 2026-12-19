@@ -85,15 +85,24 @@ public struct DiarizationFeatures: Sendable, Codable {
     /// onset threshold (the powerset segmentation ignores it) are left out: they can
     /// differ between preparing and clustering.
     static func configurationKey(for config: OfflineDiarizerConfig) -> String {
-        [
+        var parts = [
             "window=\(config.segmentation.windowDurationSeconds)",
             "rate=\(config.segmentation.sampleRate)",
             "excludeOverlap=\(config.embedding.excludeOverlap)",
             "minSegment=\(config.embedding.minSegmentDurationSeconds)",
             "skip=\(String(describing: config.embedding.skipStrategy))",
-            "models=" + ModelNames.OfflineDiarizer.requiredModels.sorted().joined(separator: ","),
-        ].joined(separator: ";")
+        ]
+        // The ratio decides which embeddings exist. It is left out at the value it had
+        // before it was configurable, so keys stored by earlier versions still match.
+        if config.embedding.minActiveRatio != legacyMinActiveRatio {
+            parts.append("minActiveRatio=\(config.embedding.minActiveRatio)")
+        }
+        parts.append("models=" + ModelNames.OfflineDiarizer.requiredModels.sorted().joined(separator: ","))
+        return parts.joined(separator: ";")
     }
+
+    /// `OfflineDiarizerConfig.Embedding.minActiveRatio` before it became configurable.
+    private static let legacyMinActiveRatio: Float = 0.2
 
     /// Joins windows prepared separately into one timeline. Each part's chunk offsets
     /// and embedding times are shifted by its start time (seconds), and chunk indices

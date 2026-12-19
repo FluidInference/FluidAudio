@@ -157,4 +157,97 @@ final class UnifiedRnntDecoderBackingTests: XCTestCase {
             XCTAssertGreaterThan(compared, 20, "too few tokens emitted to compare")
         }
     }
+
+    /// The CPU joint must pick the same tokens at the same frames as the Core ML joint, however the frames
+    /// are split into passes. Probabilities may differ slightly: it multiplies in 32-bit, Core ML in 16-bit.
+    func testCpuJointMatchesCoreMLJoint() throws {
+        let decoderModel = try loadModel(config.family.decoderFile, .cpuOnly)
+        let jointModel = try loadModel(config.family.jointDecisionFile, .cpuOnly)
+        let (encoded, frames) = try encoderOutput()
+
+        // maxSymbolsPerFrame 1 makes the per-frame limit end the inner loop instead of a blank.
+        for maxSymbols in [10, 1] {
+            let config = UnifiedConfig(maxSymbolsPerFrame: maxSymbols)
+            let cpuJoint = try UnifiedCpuJoint(
+                jointModelURL: modelDirectory.appendingPathComponent(config.family.jointDecisionFile), config: config)
+            let cpu = try UnifiedRnntDecoder(
+                decoderModel: decoderModel, jointDecisionModel: jointModel, config: config, cpuJoint: cpuJoint)
+            let coreML = try UnifiedRnntDecoder(
+                decoderModel: decoderModel, jointDecisionModel: jointModel, config: config)
+
+            // The whole window at once, then in pieces, so decoder state carries from one pass to the next.
+            for chunk in [frames, 13] {
+                try cpu.reset()
+                try coreML.reset()
+                var compared = 0
+                for start in stride(from: 0, to: frames, by: chunk) {
+                    let range = start..<min(start + chunk, frames)
+                    let expected = try coreML.decode(encoded: encoded, frameRange: range, globalFrameOffset: 100)
+                    let actual = try cpu.decode(encoded: encoded, frameRange: range, globalFrameOffset: 100)
+                    let label = "limit \(maxSymbols), chunk \(chunk), frames \(range)"
+                    XCTAssertEqual(actual.map(\.token), expected.map(\.token), label)
+                    XCTAssertEqual(actual.map(\.frame), expected.map(\.frame), label)
+                    for (a, e) in zip(actual, expected) { XCTAssertEqual(a.prob, e.prob, accuracy: 0.02, label) }
+                    compared += expected.count
+                }
+                XCTAssertGreaterThan(compared, 20, "too few tokens emitted to compare")
+            }
+            XCTAssertTrue(try cpu.decode(encoded: encoded, frameRange: 5..<5).isEmpty, "no frames, no tokens")
+
+            // Core ML may leave gaps between values, which must not change the result.
+            try cpu.reset()
+            let expected = try cpu.decode(encoded: encoded, frameRange: 0..<frames)
+            try cpu.reset()
+            let spaced = try cpu.decode(encoded: spacedCopy(of: encoded), frameRange: 0..<frames)
+            XCTAssertEqual(spaced.map(\.token), expected.map(\.token))
+        }
+    }
+
+    /// The same encoder output with a gap after every value.
+    private func spacedCopy(of encoded: MLMultiArray) throws -> MLMultiArray {
+        let (dim, frames) = (encoded.shape[1].intValue, encoded.shape[2].intValue)
+        let storage = UnsafeMutablePointer<Float>.allocate(capacity: dim * frames * 2)
+        storage.initialize(repeating: .nan, count: dim * frames * 2)
+        let source = encoded.dataPointer.assumingMemoryBound(to: Float.self)
+        for d in 0..<dim {
+            for t in 0..<frames {
+                storage[(d * frames + t) * 2] =
+                    source[d * encoded.strides[1].intValue + t * encoded.strides[2].intValue]
+            }
+        }
+        return try MLMultiArray(
+            dataPointer: storage, shape: encoded.shape, dataType: .float32,
+            strides: [dim * frames * 2, frames * 2, 2].map { NSNumber(value: $0) },
+            deallocator: { $0.deallocate() })
+    }
+
+    /// Weights that don't fit the config must be rejected when loading, not give wrong tokens later.
+    func testCpuJointRejectsMismatchedVocabulary() throws {
+        _ = try loadModel(config.family.jointDecisionFile, .cpuOnly)  // skips when not downloaded
+        let url = modelDirectory.appendingPathComponent(config.family.jointDecisionFile)
+        XCTAssertNoThrow(try UnifiedCpuJoint(jointModelURL: url, config: config))
+        XCTAssertThrowsError(
+            try UnifiedCpuJoint(jointModelURL: url, config: UnifiedConfig(blankIdx: config.blankIdx - 1)))
+    }
+
+    /// A joint model the reader doesn't understand must throw, so the manager can use the Core ML joint.
+    func testCpuJointRejectsUnreadableWeights() throws {
+        _ = try loadModel(config.family.jointDecisionFile, .cpuOnly)  // skips when not downloaded
+        let original = modelDirectory.appendingPathComponent(config.family.jointDecisionFile)
+        let copy = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: copy) }
+        try FileManager.default.copyItem(at: original.resolvingSymlinksInPath(), to: copy)
+        let graph = try String(contentsOf: copy.appendingPathComponent("model.mil"), encoding: .utf8)
+
+        for (find, replace) in [
+            ("(64)", "(4096)"),  // points into the middle of the weights
+            ("(64)", "(\(Int.max))"),  // points past the end of the file
+            ("weights/weight.bin", "weights/0-weight.bin"),  // weights kept in another file
+        ] {
+            let changed = graph.replacingOccurrences(of: find, with: replace)
+            XCTAssertNotEqual(changed, graph)
+            try changed.write(to: copy.appendingPathComponent("model.mil"), atomically: true, encoding: .utf8)
+            XCTAssertThrowsError(try UnifiedCpuJoint(jointModelURL: copy, config: config), replace)
+        }
+    }
 }

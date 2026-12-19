@@ -383,12 +383,16 @@ public actor CoherePipeline {
         /// found `cohere_encoder_v2` and `cohere_alignment_head` (2.0 repos);
         /// `nil` means results carry no word timings.
         public let alignment: AlignmentModels?
+        /// `cohere_cross_kv`, which computes each layer's cross-attention K/V
+        /// once per window for the v5 decoder (#1237); `nil` for the other
+        /// variants, which project them inside every decoder step.
+        public let crossKV: MLModel?
 
         public init(
             encoder: MLModel, decoder: MLModel, vocabulary: [Int: String], decoderVariant: DecoderVariant,
             cacheLength: Int, cacheDataType: MLMultiArrayDataType, encoderComputeUnits: MLComputeUnits,
             decoderComputeUnits: MLComputeUnits, model: CohereAsrConfig.Model, numDecoderLayers: Int,
-            numKVHeads: Int, headDim: Int, alignment: AlignmentModels? = nil
+            numKVHeads: Int, headDim: Int, alignment: AlignmentModels? = nil, crossKV: MLModel? = nil
         ) {
             self.encoder = encoder
             self.decoder = decoder
@@ -403,6 +407,7 @@ public actor CoherePipeline {
             self.numKVHeads = numKVHeads
             self.headDim = headDim
             self.alignment = alignment
+            self.crossKV = crossKV
         }
     }
 
@@ -433,9 +438,18 @@ public actor CoherePipeline {
     /// `attention_mask` shape, the KV-cache length and how position is
     /// sourced.
     public enum DecoderVariant: Sendable {
+        /// `cohere_decoder_cache_external_v5.mlmodelc` — the v4 step with the
+        /// cross-attention K/V as inputs, which `cohere_cross_kv` computes
+        /// once per window instead of every step projecting all encoder
+        /// frames (#1237). Same tokens as v4. Default for 2.0.
+        case v5
+        /// `cohere_decoder_cache_external_v5_int8.mlmodelc` — v5 with
+        /// per-channel INT8 weights (half the size; same inputs and outputs).
+        /// Default for 2.0 Nano, whose `q8` folder ships it (#1237).
+        case v5Int8
         /// `cohere_decoder_cache_external_v4.mlmodelc` — the v3 graph of the
         /// 2.0 repos re-exported with `x * x` squares, which the fp16 `pow`
-        /// of v3 got wrong on some Neural Engines (#1242). Default for 2.0.
+        /// of v3 got wrong on some Neural Engines (#1242).
         case v4
         /// `cohere_decoder_cache_external_v3.mlmodelc` — static shapes like
         /// v2 with a 256-slot KV cache. Default for 03-2026.
@@ -449,6 +463,8 @@ public actor CoherePipeline {
 
         public var compiledFileName: String {
             switch self {
+            case .v5: return ModelNames.CohereTranscribe.decoderCacheExternalV5CompiledFile
+            case .v5Int8: return ModelNames.CohereTranscribe.decoderCacheExternalV5Int8CompiledFile
             case .v4: return ModelNames.CohereTranscribe.decoderCacheExternalV4CompiledFile
             case .v3: return ModelNames.CohereTranscribe.decoderCacheExternalV3CompiledFile
             case .v2: return ModelNames.CohereTranscribe.decoderCacheExternalV2CompiledFile
@@ -461,10 +477,14 @@ public actor CoherePipeline {
         /// takes a `[1, 1, 1, step+1]` zero-filled mask.
         public var usesStaticSelfMask: Bool {
             switch self {
-            case .v4, .v3, .v2: return true
+            case .v5Int8, .v5, .v4, .v3, .v2: return true
             case .v1: return false
             }
         }
+
+        /// Whether the decoder takes the cross-attention K/V (`cross_k_N`,
+        /// `cross_v_N`) from `cohere_cross_kv` instead of `encoder_hidden_states`.
+        public var takesCrossKV: Bool { self == .v5 || self == .v5Int8 }
     }
 
     /// Compute units the encoder loads with unless the caller picks some.
@@ -494,10 +514,12 @@ public actor CoherePipeline {
     /// the same URL to both for a single-precision setup.
     ///
     /// `decoderVariant` selects which cache-external decoder file to load
-    /// from `decoderDir`. The default (`.v3`) is the ANE-friendly
-    /// static-shape build with a 256-slot cache; `.v2` is the 108-slot
-    /// static build and `.v1` the legacy FP16 dynamic-shape decoder. The
-    /// runtime reads the cache length from the loaded model and adapts the
+    /// from `decoderDir`. The default is the checkpoint's
+    /// (`CohereAsrConfig.Model.defaultDecoderVariant`): `.v5Int8` for 2.0
+    /// Nano, `.v5` for 2.0, `.v3` for 03-2026, each falling back to the
+    /// older files an earlier download has. `.v2` is the 108-slot static
+    /// build and `.v1` the legacy FP16 dynamic-shape decoder. The runtime
+    /// reads the cache length from the loaded model and adapts the
     /// `attention_mask` build to whichever variant is loaded.
     ///
     /// Compute units are resolved per model: `encoderComputeUnits` /
@@ -566,10 +588,29 @@ public actor CoherePipeline {
                     + "\(ModelNames.CohereTranscribe.encoderV3CompiledFile).")
         }
 
-        // The decoder: the caller's variant, else the checkpoint's default; a missing
-        // v4 (an older download of a 2.0 repo) falls back to v3 with a warning.
+        // The decoder: the caller's variant, else the checkpoint's default. An older
+        // download of a 2.0 repo lacks the newer files: the INT8 v5 falls back to the
+        // FP16 v5, v5 (or its cross-attention K/V model) to v4, and v4 to v3 with a warning.
         var decoderVariant = requestedDecoderVariant ?? model.defaultDecoderVariant
         var decoderURL = decoderDir.appendingPathComponent(decoderVariant.compiledFileName)
+        let crossKVURL = decoderDir.appendingPathComponent(ModelNames.CohereTranscribe.crossKVCompiledFile)
+        if requestedDecoderVariant == nil, decoderVariant == .v5Int8, !fm.fileExists(atPath: decoderURL.path) {
+            pipelineLogger.info(
+                "\(DecoderVariant.v5Int8.compiledFileName) missing; using \(DecoderVariant.v5.compiledFileName) "
+                    + "(FP16 weights, #1237).")
+            decoderVariant = .v5
+            decoderURL = decoderDir.appendingPathComponent(DecoderVariant.v5.compiledFileName)
+        }
+        if requestedDecoderVariant == nil, decoderVariant == .v5,
+            !fm.fileExists(atPath: decoderURL.path) || !fm.fileExists(atPath: crossKVURL.path)
+        {
+            pipelineLogger.info(
+                "\(DecoderVariant.v5.compiledFileName) or \(ModelNames.CohereTranscribe.crossKVCompiledFile) missing; "
+                    + "using \(DecoderVariant.v4.compiledFileName), which projects the cross-attention K/V on "
+                    + "every step (#1237). Re-download the 2.0 model files for the faster decoder.")
+            decoderVariant = .v4
+            decoderURL = decoderDir.appendingPathComponent(DecoderVariant.v4.compiledFileName)
+        }
         if requestedDecoderVariant == nil, decoderVariant == .v4, !fm.fileExists(atPath: decoderURL.path) {
             let v3URL = decoderDir.appendingPathComponent(DecoderVariant.v3.compiledFileName)
             if fm.fileExists(atPath: v3URL.path) {
@@ -585,6 +626,11 @@ public actor CoherePipeline {
         guard fm.fileExists(atPath: decoderURL.path) else {
             throw CohereAsrError.modelNotFound(
                 "Decoder not found at \(decoderURL.path) (variant: \(decoderVariant)).")
+        }
+        if decoderVariant.takesCrossKV, !fm.fileExists(atPath: crossKVURL.path) {
+            throw CohereAsrError.modelNotFound(
+                "The v5 decoder needs \(ModelNames.CohereTranscribe.crossKVCompiledFile) next to it "
+                    + "(\(crossKVURL.path)).")
         }
 
         pipelineLogger.info(
@@ -612,6 +658,21 @@ public actor CoherePipeline {
         pipelineLogger.info(
             "Decoder \(decoderVariant) (\(model.rawValue)): \(layout.layers) layers, "
                 + "\(layout.kvHeads) KV heads x \(layout.headDim), \(cacheLength)-slot KV cache")
+
+        var crossKV: MLModel?
+        if decoderVariant.takesCrossKV {
+            pipelineLogger.info(
+                "Loading cross-attention K/V model from \(crossKVURL.path) (\(describe(units.decoder)))")
+            let loaded = try await MLModel.load(contentsOf: crossKVURL, configuration: decoderConfig)
+            let outputs = loaded.modelDescription.outputDescriptionsByName
+            let inputs = decoder.modelDescription.inputDescriptionsByName
+            for name in Self.crossKVNames(layers: layout.layers) where outputs[name] == nil || inputs[name] == nil {
+                throw CohereAsrError.modelNotFound(
+                    "\(crossKVURL.lastPathComponent) and \(decoderURL.lastPathComponent) don't both carry "
+                        + "\(name) for a \(layout.layers)-layer decoder; re-download the 2.0 model files.")
+            }
+            crossKV = loaded
+        }
 
         let vocab = try loadVocabulary(vocabDir: vocabDir)
 
@@ -659,7 +720,14 @@ public actor CoherePipeline {
             numDecoderLayers: layout.layers,
             numKVHeads: layout.kvHeads,
             headDim: layout.headDim,
-            alignment: alignment)
+            alignment: alignment,
+            crossKV: crossKV)
+    }
+
+    /// The v5 decoder's per-layer cross-attention inputs, `cohere_cross_kv`'s outputs:
+    /// `cross_k_0`, `cross_v_0`, `cross_k_1`, … (#1237).
+    static func crossKVNames(layers: Int) -> [String] {
+        (0..<layers).flatMap { ["cross_k_\($0)", "cross_v_\($0)"] }
     }
 
     /// Layer count, KV heads and head dimension of a cache-external decoder:
@@ -1006,7 +1074,8 @@ public actor CoherePipeline {
             headDim: models.headDim,
             cacheLength: models.cacheLength,
             cacheDType: models.cacheDataType,
-            useStaticSelfMask: models.decoderVariant.usesStaticSelfMask)
+            useStaticSelfMask: models.decoderVariant.usesStaticSelfMask,
+            crossKV: models.crossKV)
         let decoderSecs = CFAbsoluteTimeGetCurrent() - dec0
         let prefix = label.map { "\($0): " } ?? ""
         if decoded.hitCap {
@@ -1771,10 +1840,10 @@ public actor CoherePipeline {
 
         let noSpace = language?.writesWithoutSpaces ?? CohereWordAligner.isNoSpaceText(text, language: nil)
         let units = alignmentUnits(tokenIds: tokenIds, vocabulary: vocabulary, noSpace: noSpace)
-        let result = CohereWordAligner.alignWindow(
+        let result = CohereWordAligner.alignOwnedWindow(
             text: text,
             units: units.map(\.text),
-            wordTimestampLogits: ctcLogits,
+            wordTimestampLogits: consume ctcLogits,
             vocabSize: alignment.vocabSize,
             validMelFrames: melFrames,
             wordBoundaryLogits: boundaryLogits,
@@ -1869,7 +1938,8 @@ public actor CoherePipeline {
         headDim: Int,
         cacheLength: Int,
         cacheDType: MLMultiArrayDataType,
-        useStaticSelfMask: Bool
+        useStaticSelfMask: Bool,
+        crossKV: MLModel? = nil
     ) async throws -> DecodeOutput {
         // One pool per window around the caches, masks and feature wrappers
         // the loop sets up once; each step drains its own pool inside (#1245).
@@ -1887,8 +1957,30 @@ public actor CoherePipeline {
                 headDim: headDim,
                 cacheLength: cacheLength,
                 cacheDType: cacheDType,
-                useStaticSelfMask: useStaticSelfMask)
+                useStaticSelfMask: useStaticSelfMask,
+                crossKV: crossKV)
         }
+    }
+
+    /// The decoder inputs fixed for a window: `encoder_hidden_states`, or for a v5
+    /// decoder each layer's cross-attention K/V, computed here once instead of in every
+    /// step (#1237). Called inside the window's autorelease pool, so the K/V arrays live
+    /// for the window and no longer (#1245).
+    static func windowInputs(
+        encoderHidden: MLMultiArray, crossKV: MLModel?, numLayers: Int
+    ) throws -> [String: MLFeatureValue] {
+        let hidden = MLFeatureValue(multiArray: encoderHidden)
+        guard let crossKV else { return ["encoder_hidden_states": hidden] }
+        let out = try crossKV.prediction(
+            from: MLDictionaryFeatureProvider(dictionary: ["encoder_hidden_states": hidden]))
+        var inputs: [String: MLFeatureValue] = [:]
+        for name in crossKVNames(layers: numLayers) {
+            guard let array = out.featureValue(for: name)?.multiArrayValue else {
+                throw CohereAsrError.decodingFailed("Cross-attention K/V model returned no \(name)")
+            }
+            inputs[name] = MLFeatureValue(multiArray: array)
+        }
+        return inputs
     }
 
     private static func decodeWindow(
@@ -1904,7 +1996,8 @@ public actor CoherePipeline {
         headDim: Int,
         cacheLength: Int,
         cacheDType: MLMultiArrayDataType,
-        useStaticSelfMask: Bool
+        useStaticSelfMask: Bool,
+        crossKV: MLModel?
     ) throws -> DecodeOutput {
         let cacheShape: [NSNumber] = [
             1,
@@ -1935,7 +2028,8 @@ public actor CoherePipeline {
         let posIdPtr = positionId.dataPointer.bindMemory(to: Int32.self, capacity: 1)
         let inputIdVal = MLFeatureValue(multiArray: inputId)
         let positionIdVal = MLFeatureValue(multiArray: positionId)
-        let encHiddenVal = MLFeatureValue(multiArray: encoderHidden)
+        let windowInputs = try Self.windowInputs(
+            encoderHidden: encoderHidden, crossKV: crossKV, numLayers: numLayers)
         let crossMaskVal = MLFeatureValue(multiArray: crossMask)
         let kInNames = (0..<numLayers).map { "k_cache_\($0)" }
         let vInNames = (0..<numLayers).map { "v_cache_\($0)" }
@@ -1982,10 +2076,10 @@ public actor CoherePipeline {
             var in0: [String: MLFeatureValue] = [
                 "input_id": inputIdVal,
                 "position_id": positionIdVal,
-                "encoder_hidden_states": encHiddenVal,
                 "cross_attention_mask": crossMaskVal,
                 "attention_mask": staticSelfMaskVal,
             ]
+            in0.merge(windowInputs) { _, window in window }
             var in1 = in0
             var back0: [String: Any] = [:]
             var back1: [String: Any] = [:]
@@ -2091,10 +2185,10 @@ public actor CoherePipeline {
                     var inputs: [String: MLFeatureValue] = [
                         "input_id": inputIdVal,
                         "position_id": positionIdVal,
-                        "encoder_hidden_states": encHiddenVal,
                         "cross_attention_mask": crossMaskVal,
                         "attention_mask": selfMaskVal,
                     ]
+                    inputs.merge(windowInputs) { _, window in window }
                     for i in 0..<numLayers {
                         inputs[kInNames[i]] = MLFeatureValue(multiArray: kCaches[i])
                         inputs[vInNames[i]] = MLFeatureValue(multiArray: vCaches[i])

@@ -108,24 +108,36 @@ public struct OfflineDiarizerConfig: Sendable {
         public var excludeOverlap: Bool
         public var minSegmentDurationSeconds: Double
         public var skipStrategy: EmbeddingSkipStrategy
+        /// Minimum fraction of a window's frames a local speaker must be active (after
+        /// overlap exclusion) to receive an embedding. Speakers below it get no embedding,
+        /// so their frames receive no cluster votes and are absorbed into another speaker.
+        /// Lower values give short interjections (e.g. a 1-2 s backchannel in a 10 s
+        /// window) an embedding, which is then assigned to the closest speaker cluster.
+        /// Clusters train only on embeddings with at least 20% clean speech (unless fewer
+        /// than two have it), so a speaker heard only in short interjections usually gets
+        /// no cluster of their own. Must be within [0, 1].
+        public var minActiveRatio: Float
 
         public static let community = Embedding(
             batchSize: 32,
             excludeOverlap: true,
             minSegmentDurationSeconds: 1.0,
-            skipStrategy: .none
+            skipStrategy: .none,
+            minActiveRatio: 0.2
         )
 
         public init(
             batchSize: Int,
             excludeOverlap: Bool,
             minSegmentDurationSeconds: Double,
-            skipStrategy: EmbeddingSkipStrategy = .none
+            skipStrategy: EmbeddingSkipStrategy = .none,
+            minActiveRatio: Float = 0.2
         ) {
             self.batchSize = batchSize
             self.excludeOverlap = excludeOverlap
             self.minSegmentDurationSeconds = minSegmentDurationSeconds
             self.skipStrategy = skipStrategy
+            self.minActiveRatio = minActiveRatio
         }
     }
 
@@ -137,7 +149,10 @@ public struct OfflineDiarizerConfig: Sendable {
         /// merge more aggressively and yield fewer speakers**.
         public var threshold: Double
 
-        /// VBx warm-start parameters (Fa controls precision, Fb controls recall)
+        /// VBx warm-start parameters (Fa controls precision, Fb controls recall).
+        /// `community` uses Fa 0.1 rather than pyannote's 0.07: with the PLDA scale
+        /// applied once (#1251), 0.07 merged quiet speakers on real calls, while AMI
+        /// DER is the same at both (#1277).
         public var warmStartFa: Double
         public var warmStartFb: Double
 
@@ -166,7 +181,7 @@ public struct OfflineDiarizerConfig: Sendable {
 
         public static let community = Clustering(
             threshold: 0.6,
-            warmStartFa: 0.07,
+            warmStartFa: 0.1,
             warmStartFb: 0.8,
             minSpeakers: nil,
             maxSpeakers: nil,
@@ -395,6 +410,12 @@ public struct OfflineDiarizerConfig: Sendable {
             )
         }
 
+        guard embedding.minActiveRatio >= 0, embedding.minActiveRatio <= 1 else {
+            throw OfflineDiarizationError.invalidConfiguration(
+                "embedding.minActiveRatio must be within [0, 1], got \(embedding.minActiveRatio)"
+            )
+        }
+
         guard segmentation.sampleRate > 0 else {
             throw OfflineDiarizationError.invalidConfiguration("sampleRate must be positive")
         }
@@ -522,6 +543,11 @@ public struct OfflineDiarizerConfig: Sendable {
     public var embeddingExcludeOverlap: Bool {
         get { embedding.excludeOverlap }
         set { embedding.excludeOverlap = newValue }
+    }
+
+    public var embeddingMinActiveRatio: Float {
+        get { embedding.minActiveRatio }
+        set { embedding.minActiveRatio = newValue }
     }
 
     public var embeddingSkipStrategy: EmbeddingSkipStrategy {

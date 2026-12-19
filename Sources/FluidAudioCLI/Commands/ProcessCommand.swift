@@ -262,7 +262,7 @@ enum ProcessCommand {
 
         // Offline-mode params
         var thresholdD: Double = 0.6
-        var fa: Double = 0.07
+        var fa: Double = 0.1
         var fb: Double = 0.8
         var windowDuration: Double = 10.0
         var sampleRate: Int = 16_000
@@ -360,7 +360,7 @@ enum ProcessCommand {
             // Offline
             case "--fa":
                 if i + 1 < args.count {
-                    parsed.fa = Double(args[i + 1]) ?? 0.07
+                    parsed.fa = Double(args[i + 1]) ?? 0.1
                     i += 1
                 }
             case "--fb":
@@ -507,7 +507,7 @@ enum ProcessCommand {
             OFFLINE MODE OPTIONS (VBx clustering, all optional):
                 --rttm <file>                   Compute DER/JER against RTTM annotations
                 --threshold <0-2>               AHC cut distance, higher = fewer speakers (default: 0.6)
-                --fa <float>                    VBx warm-start precision (default: 0.07)
+                --fa <float>                    VBx warm-start precision (default: 0.1)
                 --fb <float>                    VBx warm-start recall (default: 0.8)
                 --window-duration <sec>         Segmentation window size (default: 10.0)
                 --sample-rate <hz>              Target audio sample rate (default: 16000)
