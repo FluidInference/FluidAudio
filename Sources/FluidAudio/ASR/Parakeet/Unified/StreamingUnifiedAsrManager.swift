@@ -34,6 +34,8 @@ public actor StreamingUnifiedAsrManager {
     private var tokenizer: Tokenizer?
 
     public let config: UnifiedConfig
+    /// How the RNNT decoder picks tokens: `.greedy` (the default) or `.beamSearch`.
+    public let decoding: UnifiedStreamingDecoding
     public let encoderPrecision: UnifiedEncoderPrecision
 
     // Rolling audio storage. `samples[0]` corresponds to global sample index
@@ -97,10 +99,12 @@ public actor StreamingUnifiedAsrManager {
     public init(
         configuration: MLModelConfiguration? = nil,
         config: UnifiedConfig = UnifiedConfig(),
-        encoderPrecision: UnifiedEncoderPrecision = .int8
+        encoderPrecision: UnifiedEncoderPrecision = .int8,
+        decoding: UnifiedStreamingDecoding = .greedy
     ) {
         self.mlConfiguration = configuration ?? MLModelConfigurationUtils.defaultConfiguration()
         self.config = config
+        self.decoding = decoding
         self.encoderPrecision = encoderPrecision
         self.windower = UnifiedStreamingWindower(config: config)
     }
@@ -162,7 +166,7 @@ public actor StreamingUnifiedAsrManager {
             return array
         }
         self.rnntDecoder = try UnifiedRnntDecoder(
-            decoderModel: decoder!, jointDecisionModel: jointDecision!, config: config
+            decoderModel: decoder!, jointDecisionModel: jointDecision!, config: config, strategy: decoding
         )
         self.swiftMel = UnifiedMelExtractor(windowSamples: config.windowSamples, nMels: config.melFeatures)
 
@@ -275,6 +279,7 @@ public actor StreamingUnifiedAsrManager {
     public func finish() async throws -> String {
         guard tokenizer != nil else { throw ASRError.notInitialized }
         try await processAvailableWindows(isFinal: true)
+        appendEmissions(rnntDecoder?.finish() ?? [])
         await maybeRescoreSegment(force: true)
         return currentTranscript()
     }
@@ -417,6 +422,12 @@ public actor StreamingUnifiedAsrManager {
         let emissions = try rnntDecoder.decode(
             encoded: encoded, frameRange: range, globalFrameOffset: plan.bufferStartFrame
         )
+        processedChunks += 1
+        appendEmissions(emissions)
+    }
+
+    private func appendEmissions(_ emissions: [UnifiedRnntDecoder.Emission]) {
+        guard !emissions.isEmpty else { return }
         accumulatedTokenIds.append(contentsOf: emissions.map(\.token))
         if let tokenizer = tokenizer {
             let secondsPerFrame = Double(config.frameSamples) / Double(config.sampleRate)
@@ -460,9 +471,7 @@ public actor StreamingUnifiedAsrManager {
                 }
             }
         }
-        processedChunks += 1
-
-        if !emissions.isEmpty, let callback = partialCallback {
+        if let callback = partialCallback {
             callback(currentTranscript())
         }
     }
