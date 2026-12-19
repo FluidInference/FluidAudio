@@ -251,10 +251,15 @@ final class CoherePipelineMaskTests: XCTestCase {
                 ModelNames.getRequiredModelNames(for: .cohereTranscribe2Coreml, variant: variant),
                 timestamps, "variant \(variant ?? "nil")")
         }
-        XCTAssertEqual(
-            ModelNames.getRequiredModelNames(for: .cohereTranscribe2NanoCoreml, variant: "base"),
-            ModelNames.CohereTranscribe.requiredModels)
-        XCTAssertFalse(ModelNames.CohereTranscribe.requiredModels.contains("cohere_alignment_head.mlmodelc"))
+        // "base" drops only the head and its tokenizer, so it keeps the #1242 encoder and the
+        // default decoder rather than the `pow` exports (#1272).
+        let wordTimestampFiles: Set<String> = ["cohere_alignment_head.mlmodelc", "alignment_tokenizer.json"]
+        for (repo, full) in [(Repo.cohereTranscribe2NanoCoreml, nano), (.cohereTranscribe2Coreml, timestamps)] {
+            let base = ModelNames.getRequiredModelNames(for: repo, variant: "base")
+            XCTAssertEqual(base, full.subtracting(wordTimestampFiles), "\(repo)")
+            XCTAssertFalse(base.contains("cohere_encoder.mlmodelc"), "\(repo)")
+            XCTAssertFalse(base.contains("cohere_decoder_cache_external_v3.mlmodelc"), "\(repo)")
+        }
         // The 03-2026 repo has no heads and keeps its decoder variants.
         XCTAssertEqual(
             ModelNames.getRequiredModelNames(for: .cohereTranscribeCoreml, variant: nil),

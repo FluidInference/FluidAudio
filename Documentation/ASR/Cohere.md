@@ -353,7 +353,9 @@ encoder with two more outputs, the block states the heads read (its
 `hidden_states` are identical, so it is the encoder for decoding too), and `cohere_alignment_head.mlmodelc`
 holds both heads in FP32 (the CTC logits run past FP16); the upstream
 `alignment_tokenizer/tokenizer.json` ships as `alignment_tokenizer.json`. The
-2.0 repos download all three by default (`Repo` variant `base` skips them).
+2.0 repos download all three by default. `Repo` variant `base` skips the head
+and the tokenizer but keeps `cohere_encoder_v3.mlmodelc` and the default
+decoder, since they are the decoding models too (#1272).
 `loadModels` picks them up when present and otherwise loads `cohere_encoder`
 without timings; `wordTimestamps: false` opts out, `alignmentComputeUnits:`
 places the heads (default `.cpuAndGPU`). On an M5 Pro the heads and the host
