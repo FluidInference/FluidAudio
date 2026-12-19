@@ -40,6 +40,17 @@ struct UnifiedMelLengthTests {
     }
 
     @Test
+    func theLastEncoderFrameNeverGetsSevenOrEightMelFrames() {
+        // #1269: with 7 or 8 valid mel frames in the last encoder frame (a recording whose
+        // length mod 80 ms is 60 ms or more), the RNNT dropped the final token.
+        let counts = stride(from: 0, to: 1280, by: 160).map { extra in
+            UnifiedMelExtractor.validFrameCount(
+                validCount: 51 * 1280 + extra, hopLength: hop, totalFrames: totalFrames, endsAudio: true)
+        }
+        #expect(counts == [409, 410, 411, 412, 413, 414, 414, 414])
+    }
+
+    @Test
     func lengthIsCappedAtTheWindow() {
         let frames = UnifiedMelExtractor.validFrameCount(
             validCount: 15 * 16_000, hopLength: hop, totalFrames: totalFrames, endsAudio: true)
