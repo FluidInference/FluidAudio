@@ -12,7 +12,7 @@ character) + a single-pass parallel decoder.
 
 | File | Precision | Compute unit | Role |
 |------|-----------|--------------|------|
-| `ParaformerPreprocessor.mlmodelc` | FP32 | CPU | waveform → 560-d LFR features |
+| `ParaformerPreprocessor.mlmodelc` | FP32 | GPU on macOS, CPU elsewhere (configurable, see below) | waveform → 560-d LFR features |
 | `ParaformerEncoder.mlmodelc` / `_int8` | FP16 / INT8 | **ANE** | SANM encoder (enumerated buckets) |
 | `ParaformerCifAlphas.mlmodelc` | FP16 | **ANE** | enc_out → per-frame alphas |
 | `ParaformerDecoder.mlmodelc` / `_int8` | FP16 / INT8 | **ANE** | parallel decoder → token logits |
@@ -25,15 +25,16 @@ does only the integrate-and-fire loop (`ParaformerCif`, ported bit-exact from Fu
 ## Architecture
 
 ```
-waveform → [Preprocessor fp32/CPU] → features [1,T,560]
+waveform → [Preprocessor fp32/GPU on macOS, CPU elsewhere] → features [1,T,560]
         → [Encoder fp16/ANE] → enc_out [1,T,512]
         → [CifAlphas fp16/ANE] → alphas → [host integrate-and-fire] → acoustic_embeds, L
         → [Decoder fp16/ANE] → logits [1,L,8404]
         → argmax per token → drop sos(1)/eos(2)/blank(0) → CharTokenizer
 ```
 
-Run encoder/CifAlphas/decoder on `.cpuAndNeuralEngine`; the preprocessor is FP32/CPU
-(power-spectrum + log exceed the FP16 range).
+Run encoder/CifAlphas/decoder on `.cpuAndNeuralEngine`. The preprocessor stays FP32
+(power-spectrum + log exceed the FP16 range) and runs on the GPU on macOS and on the CPU
+elsewhere (see below).
 
 ## Audio length
 
@@ -60,6 +61,21 @@ swift run -c release fluidaudiocli paraformer-transcribe audio.wav --int8
 ```swift
 let manager = try await ParaformerManager.load()            // .fp16 default; .int8 for half size
 let text = try await manager.transcribe(audioURL: url)
+```
+
+On macOS the fp32 preprocessor runs on the GPU by default. On `.cpuOnly` it returned different
+features for the same audio on consecutive calls on an M4 Pro (macOS 15.8.1), see
+[#1273](https://github.com/FluidInference/FluidAudio/issues/1273). Other platforms keep the
+CPU, because an iOS app in the background may not use the GPU.
+
+On the GPU, each new audio length builds a new graph. On an M5 Pro the first call took 418 ms
+and each new length 51-156 ms, against about 3 ms for a repeated length and 0.7-3.6 ms on
+`.cpuOnly`. For many short clips of different lengths on a Mac where `.cpuOnly` gives the
+same features on every run (as on that M5 Pro with macOS 27), the CPU is faster. To choose
+the compute units yourself:
+
+```swift
+let manager = try await ParaformerManager.load(preprocessorComputeUnits: .cpuOnly)
 ```
 
 ## Benchmarks
