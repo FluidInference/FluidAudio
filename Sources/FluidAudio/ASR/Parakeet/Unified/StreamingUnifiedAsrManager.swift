@@ -34,6 +34,7 @@ public actor StreamingUnifiedAsrManager {
     private var tokenizer: Tokenizer?
 
     public let config: UnifiedConfig
+    /// How the RNNT decoder picks tokens: `.greedy` (the default) or `.beamSearch`.
     public let decoding: UnifiedStreamingDecoding
     public let encoderPrecision: UnifiedEncoderPrecision
 

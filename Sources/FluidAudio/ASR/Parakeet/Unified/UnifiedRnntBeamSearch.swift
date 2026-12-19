@@ -5,20 +5,23 @@ import Foundation
 /// sequences across encoder windows. It can delay a partial by up to 25 encoder
 /// frames while alternatives disagree, and performs more Core ML predictions.
 public enum UnifiedStreamingDecoding: Sendable {
+    /// Emits each token as soon as the decoder picks it. The default.
     case greedy
+    /// Keeps four token histories and emits a token once they agree on it, or 25 encoder
+    /// frames (2 s) after it.
     case beamSearch
 }
 
 final class UnifiedRnntBeamSearch {
     typealias Emission = UnifiedRnntDecoder.Emission
 
-    private struct Prediction {
+    struct Prediction {
         let output: MLMultiArray
         let h: MLMultiArray
         let c: MLMultiArray
     }
 
-    private struct Path {
+    struct Path {
         var tokens: [Int] = []
         var alignment: [Emission] = []
         var score = 0.0
@@ -113,23 +116,33 @@ final class UnifiedRnntBeamSearch {
                 for i in 0..<ids.count {
                     let token = ids[i].intValue
                     let blank = token == config.blankIdx
-                    if blank || (nonblanks < width && depth < config.maxSymbolsPerFrame) {
-                        let logProb = min(0, logits[i].doubleValue + offset)
-                        var branch = path
-                        branch.score += logProb
-                        branch.alignmentScore += logProb
-                        if blank {
-                            merge(branch, into: &advanced)
-                            sawBlank = true
-                        } else {
-                            branch.tokens.append(token)
-                            branch.alignment.append(Emission(token: token, frame: frame, prob: Float(exp(logProb))))
-                            branch.pendingToken = token
-                            merge(branch, into: &extensions)
-                            nonblanks += 1
-                        }
+                    guard blank || (nonblanks < width && depth < config.maxSymbolsPerFrame) else { continue }
+                    let logProb = min(0, logits[i].doubleValue + offset)
+                    var branch = path
+                    branch.score += logProb
+                    branch.alignmentScore += logProb
+                    if blank {
+                        merge(branch, into: &advanced)
+                        sawBlank = true
+                    } else {
+                        branch.tokens.append(token)
+                        branch.alignment.append(Emission(token: token, frame: frame, prob: Float(exp(logProb))))
+                        branch.pendingToken = token
+                        merge(branch, into: &extensions)
+                        nonblanks += 1
                     }
                     if sawBlank && (nonblanks == width || depth == config.maxSymbolsPerFrame) { break }
+                }
+                // At the last depth a path can only move on through blank. If blank is not in
+                // its top K, the smallest top-K logit bounds blank's from above. Use that bound,
+                // so every frame ends with a path, as greedy decoding always moves on.
+                if !sawBlank, depth == config.maxSymbolsPerFrame {
+                    let smallest = (0..<logits.count).map { logits[$0].doubleValue }.min() ?? logits[0].doubleValue
+                    let bound = min(0, smallest + offset)
+                    var branch = path
+                    branch.score += bound
+                    branch.alignmentScore += bound
+                    merge(branch, into: &advanced)
                 }
             }
             active = ranked(extensions)
@@ -154,7 +167,7 @@ final class UnifiedRnntBeamSearch {
         var emitted: [Emission] = []
         for t in frames {
             next = try advance(next, acoustic: acoustic(t), frame: base + t)
-            emitted += commit(&next, through: base + t - maximumLag)
+            emitted += Self.commit(&next, through: base + t - maximumLag)
         }
         paths = next
         return emitted
@@ -162,7 +175,11 @@ final class UnifiedRnntBeamSearch {
 
     /// Commit the common prefix immediately. When hypotheses disagree beyond
     /// the traceback horizon, commit the winner's old tokens and prune dissenters.
-    private func commit(_ paths: inout [Path], through frame: Int) -> [Emission] {
+    ///
+    /// A rival that shares the committed tokens stays while its next token is inside the
+    /// horizon, even when that token comes before the winner's timing of the last committed
+    /// one: its earlier frames move up to that timing, so emitted frames never go backwards.
+    static func commit(_ paths: inout [Path], through frame: Int) -> [Emission] {
         guard let best = paths.first else { return [] }
         let common = paths.dropFirst().reduce(best.tokens.count) { length, path in
             var i = 0
@@ -180,12 +197,13 @@ final class UnifiedRnntBeamSearch {
         let lastFrame = best.alignment[count - 1].frame
         paths = paths.compactMap { path in
             guard path.tokens.starts(with: ids),
-                path.alignment.count == count
-                    || (path.alignment[count].frame >= lastFrame && path.alignment[count].frame > frame)
+                path.alignment.count == count || path.alignment[count].frame > frame
             else { return nil }
             var remaining = path
             remaining.tokens.removeFirst(count)
-            remaining.alignment.removeFirst(count)
+            remaining.alignment = remaining.alignment.dropFirst(count).map {
+                $0.frame >= lastFrame ? $0 : Emission(token: $0.token, frame: lastFrame, prob: $0.prob)
+            }
             return remaining
         }
         return emitted
