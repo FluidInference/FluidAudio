@@ -105,6 +105,99 @@ final class ModelHubOfflineTests: XCTestCase {
         }
     }
 
+    func testAssetEnsureThrowsNetworkDisabledInOfflineMode() async {
+        ModelHub.offlineMode = true
+        let dir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("offline-\(UUID().uuidString)")
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        do {
+            _ = try await AssetDownloader.ensure(
+                .init(
+                    description: "test-asset",
+                    remoteURL: URL(string: "https://fluidaudio.invalid/asset.bin")!,
+                    destinationURL: dir.appendingPathComponent("asset.bin")))
+            XCTFail("expected DownloadError.networkDisabled")
+        } catch let DownloadError.networkDisabled(operation) {
+            XCTAssertEqual(operation, "ensure(test-asset)")
+        } catch {
+            XCTFail("expected DownloadError.networkDisabled, got: \(error)")
+        }
+        XCTAssertFalse(
+            FileManager.default.fileExists(atPath: dir.path),
+            "a blocked download must not create the destination directory")
+    }
+
+    func testAssetEnsureReturnsExistingFileInOfflineMode() async throws {
+        ModelHub.offlineMode = true
+        let dir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("offline-\(UUID().uuidString)")
+        defer { try? FileManager.default.removeItem(at: dir) }
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        let localURL = dir.appendingPathComponent("asset.bin")
+        try Data("cached".utf8).write(to: localURL)
+
+        let url = try await AssetDownloader.ensure(
+            .init(
+                description: "test-asset",
+                remoteURL: URL(string: "https://fluidaudio.invalid/asset.bin")!,
+                destinationURL: localURL))
+
+        XCTAssertEqual(url, localURL)
+        XCTAssertEqual(try Data(contentsOf: url), Data("cached".utf8))
+    }
+
+    func testAssetFetchDataThrowsNetworkDisabledInOfflineMode() async {
+        ModelHub.offlineMode = true
+
+        do {
+            _ = try await AssetDownloader.fetchData(
+                from: URL(string: "https://fluidaudio.invalid/asset.bin")!,
+                description: "test-asset")
+            XCTFail("expected DownloadError.networkDisabled")
+        } catch let DownloadError.networkDisabled(operation) {
+            XCTAssertEqual(operation, "fetchData(test-asset)")
+        } catch {
+            XCTFail("expected DownloadError.networkDisabled, got: \(error)")
+        }
+    }
+
+    func testKokoroVoicePackThrowsNetworkDisabledInOfflineMode() async {
+        ModelHub.offlineMode = true
+        let registry = ModelRegistry.baseURL
+        ModelRegistry.baseURL = "https://fluidaudio.invalid"
+        defer { ModelRegistry.baseURL = registry }
+        let dir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("offline-\(UUID().uuidString)")
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        do {
+            _ = try await KokoroAneResourceDownloader.ensureVoicePack("af_bella", repoDirectory: dir)
+            XCTFail("expected DownloadError.networkDisabled")
+        } catch let DownloadError.networkDisabled(operation) {
+            XCTAssertEqual(operation, "ensureVoicePack(af_bella)")
+        } catch {
+            XCTFail("expected DownloadError.networkDisabled, got: \(error)")
+        }
+    }
+
+    func testKokoroVoicePackReturnsLocalFileInOfflineMode() async throws {
+        ModelHub.offlineMode = true
+        let registry = ModelRegistry.baseURL
+        ModelRegistry.baseURL = "https://fluidaudio.invalid"
+        defer { ModelRegistry.baseURL = registry }
+        let dir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("offline-\(UUID().uuidString)")
+        defer { try? FileManager.default.removeItem(at: dir) }
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        let localURL = dir.appendingPathComponent("af_bella.bin")
+        try Data("cached".utf8).write(to: localURL)
+
+        let url = try await KokoroAneResourceDownloader.ensureVoicePack("af_bella", repoDirectory: dir)
+
+        XCTAssertEqual(url, localURL)
+    }
+
     func testDefaultBehaviourDoesNotShortCircuit() async {
         // Flag defaults to false. We do not exercise the real network here
         // (the unit-test environment has no offline guarantees about HF

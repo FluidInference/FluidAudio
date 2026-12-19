@@ -310,6 +310,33 @@ End to end, a warm `cohere-transcribe` call on a 147 s English file with the
 default units goes from 1.37 s to 1.20 s on Nano q8 (RTFx 107 → 122) and from
 4.98 s to 4.73 s on 2.0, where the encoder dominates.
 
+### INT8 decoder weights on 2.0 Nano (#1237)
+
+Nano's `q8` folder quantizes the encoder only; its v5 decoder step had FP16
+weights. `cohere_decoder_cache_external_v5_int8` is the same graph with
+per-channel symmetric INT8 weights in all 37 matrices (embedding / LM head,
+self- and cross-attention, feed-forward), 144 MB → 72 MB. Inputs and outputs
+are unchanged, so it needs `cohere_cross_kv` like v5. It is the default
+download and decoder for Nano q8; `loadModels` falls back to the FP16 v5
+when the file is missing (an older download, or the `f16` folder).
+
+Accuracy, FP16 → INT8 v5, verbatim mode with the language given:
+
+| Set | WER FP16 | WER INT8 | Transcripts changed |
+|---|---|---|---|
+| LibriSpeech test-clean (2,620) | 2.17% | 2.17% | 11 |
+| FLEURS en / fr / de / es (100 each) | 3.83 / 5.67 / 4.97 / 3.31% | 3.83 / 5.58 / 4.75 / 3.31% | 6 |
+| 15 min LibriSpeech composite, with word timestamps | 1.40% | 1.44% | 1 word |
+
+On the 28 upstream test clips, 24 are token-identical to transformers (26
+with FP16; the two changes are a Chinese comma and a Greek article).
+
+Each token reads every decoder weight once, so the INT8 file halves the bytes
+read per token. On an M5 Pro that is not the bottleneck: the step takes the
+same time on ANE, GPU and CPU, and the 15 min composite decodes in 7.72 s vs
+7.78 s (16 alternating processes). Chips with less memory bandwidth are where
+it can help.
+
 ### Word timestamps (2.0 and 2.0 Nano)
 
 Cohere Transcribe 2.0 carries two small heads for word times (#1237): a CTC
@@ -596,6 +623,7 @@ Takeaways:
 | `cohere_encoder_v2.mlmodelc` | 2.0 repos: the same encoder with the `word_timestamp_states` / `word_boundary_states` outputs the heads read (same `hidden_states`) |
 | `cohere_encoder_v3.mlmodelc` | 2.0 repos: `cohere_encoder_v2` re-exported with `x * x` squares and integer frame counts (#1242); the default download |
 | `cohere_decoder_cache_external_v5.mlmodelc` | 2.0 repos: the v4 step with the cross-attention K/V as inputs (#1237); the default for 2.0 |
+| `cohere_decoder_cache_external_v5_int8.mlmodelc` | 2.0 Nano `q8` only: v5 with per-channel INT8 weights, 72 MB (#1237); the default for Nano |
 | `cohere_cross_kv.mlmodelc` | 2.0 repos: each decoder layer's cross-attention K/V for one window, for v5 (16 MB Nano, 32 MB 2.0) |
 | `cohere_decoder_cache_external_v4.mlmodelc` | 2.0 repos: the v3 decoder re-exported with `x * x` squares (#1242); the fallback when v5 is missing |
 | `cohere_alignment_head.mlmodelc` | 2.0 repos: word timestamp (CTC, 14,965 classes, 80 ms) and word boundary (10 ms) heads, FP32 (51 MB Nano, 81 MB 2.0) |
