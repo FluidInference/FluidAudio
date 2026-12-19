@@ -562,6 +562,8 @@ public enum Repo: String, CaseIterable, Sendable {
 
 /// Encoder precision for the v3 Parakeet TDT 0.6B encoder.
 public enum ParakeetEncoderPrecision: String, Sendable, CaseIterable {
+    /// Historical name: loads the original 6-bit-LUT palettized `Encoder.mlmodelc`,
+    /// not int8 weights. For the per-channel int8 encoder use `.int8V2`.
     case int8
     /// Opt-in int8 per-channel linear re-quantization of the v3 encoder
     /// (`Encoder_v2.mlmodelc`, 568M vs 425M). Avoids token corruption the
