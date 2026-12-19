@@ -2268,15 +2268,19 @@ public enum ModelNames {
             return ModelNames.MultilingualG2P.requiredModels
         case .cohereTranscribe2NanoCoreml, .cohereTranscribe2Coreml:
             // The 2.0 repos publish the static decoders only; there is no
-            // v1/v2 variant to select. "base" skips the word timestamp files.
-            // Nano's q8 folder also has the INT8 v5 decoder (#1237).
-            switch variant {
-            case "base": return ModelNames.CohereTranscribe.requiredModels
-            default:
-                return repo == .cohereTranscribe2NanoCoreml
-                    ? ModelNames.CohereTranscribe.requiredModelsNanoWithWordTimestamps
-                    : ModelNames.CohereTranscribe.requiredModelsWithWordTimestamps
-            }
+            // v1/v2 variant to select. Nano's q8 folder also has the INT8 v5
+            // decoder (#1237).
+            let withWordTimestamps =
+                repo == .cohereTranscribe2NanoCoreml
+                ? ModelNames.CohereTranscribe.requiredModelsNanoWithWordTimestamps
+                : ModelNames.CohereTranscribe.requiredModelsWithWordTimestamps
+            // "base" skips only the word timestamp head and its tokenizer, so it
+            // gets the same encoder and decoder as the default set (#1272).
+            guard variant == "base" else { return withWordTimestamps }
+            return withWordTimestamps.subtracting([
+                ModelNames.CohereTranscribe.alignmentHeadCompiledFile,
+                ModelNames.CohereTranscribe.alignmentTokenizer,
+            ])
         case .cohereTranscribeCoreml:
             switch variant {
             case "v2": return ModelNames.CohereTranscribe.requiredModelsV2
