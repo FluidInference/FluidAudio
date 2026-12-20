@@ -1243,6 +1243,13 @@ extension VocabularyRescorer {
     /// borderline acoustic matches.
     private static let spotterRescueMinScore: Float = -10.0
 
+    /// Per-token score a detection needs to anchor a rescue: the floor at which the session lists a term as
+    /// detected (`VocabularyBoostingSession.Thresholds.defaultDetectionMinScore`). The spotter relaxes
+    /// `spotterRescueMinScore` for longer terms; this floor is flat. Weaker hits are partial matches on
+    /// other words: in the `solanki` fixture the spoken name also matched both neighbouring names at -7.0,
+    /// and all three became `Solanki`.
+    private static let spotterRescueAnchorMinScore = VocabularyBoostingSession.Thresholds.defaultDetectionMinScore
+
     /// Collect candidate replacements grounded in CTC-keyword-spotter
     /// detections rather than in TDT string similarity.
     ///
@@ -1273,7 +1280,9 @@ extension VocabularyRescorer {
         // Sort detections by score descending — the highest-confidence
         // acoustic detection for each (term, time-window) pair gets to
         // race for the span first.
-        let detections = result.detections.sorted { $0.score > $1.score }
+        let detections = result.detections
+            .filter { $0.score >= Self.spotterRescueAnchorMinScore }
+            .sorted { $0.score > $1.score }
         var seenSpans = Set<String>()  // dedupe by termLower:firstIdx:spanLength
 
         for detection in detections {
