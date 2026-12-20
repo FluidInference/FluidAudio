@@ -516,6 +516,9 @@ public enum ModelHub {
             }
         }
 
+        // A listing over the caller's size limits fails before anything is written (#1255).
+        try config.checkListing(filesToDownload, label: repo.folderName)
+
         let requestedPaths = Set(filesToDownload.map(\.path))
         // Validate all cached variants before stamping the shared marker,
         // but only fetch files selected for this caller's download.
@@ -643,6 +646,8 @@ public enum ModelHub {
             include: { itemPath, _ in shouldSkip?(itemPath) != true },
             fetch: HFTreeLister.fetch(using: listingSession)
         )
+        // A listing over the caller's size limits fails before anything is written (#1255).
+        try config.checkListing(filesToDownload, label: "\(repo.folderName)/\(subdirectory)")
         let revisionCache = repoDirectory.appendingPathComponent(subdirectory)
         let requestedPaths = Set(filesToDownload.map(\.path))
         filesToDownload = try await filesForLegacyAdoption(

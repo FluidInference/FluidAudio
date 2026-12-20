@@ -36,6 +36,12 @@ public enum DownloadError: LocalizedError {
     /// caller decide whether to ship a fix or fail loudly.
     case modelMissing(repo: String, missing: [String])
 
+    /// A download would break `DownloadConfig.maxFileBytes` or
+    /// `maxTotalBytes`: the listing is over a limit (nothing was written), or
+    /// a transfer passed its limit and was stopped, its partial file removed.
+    /// Not retried.
+    case sizeLimitExceeded(path: String, reason: String)
+
     public var errorDescription: String? {
         switch self {
         case .invalidResponse:
@@ -58,6 +64,8 @@ public enum DownloadError: LocalizedError {
         case .modelMissing(let repo, let missing):
             return
                 "FluidAudio offline mode: required models missing for \(repo): \(missing.joined(separator: ", "))"
+        case .sizeLimitExceeded(let path, let reason):
+            return "Refusing to download \(path): \(reason)."
         }
     }
 }
@@ -92,22 +100,69 @@ public struct DownloadConfig: Sendable {
     /// treated as 1. Defaults to 4.
     public let maxConcurrentFiles: Int
 
+    /// Largest file a download may write, in bytes (#1255). A listing that
+    /// names a larger file fails before anything is written, and a transfer
+    /// stops as soon as more bytes arrive than this or the file's listed size.
+    /// `nil` (the default) sets no limit.
+    public let maxFileBytes: Int64?
+
+    /// Most bytes the files of one download call may add up to, by their
+    /// listed sizes and counting files already on disk (#1255). A listing over
+    /// it, or one that lists a file without a size, fails before anything is
+    /// written, and a transfer stops as soon as more bytes arrive than the
+    /// file's listed size. `nil` (the default) sets no limit.
+    public let maxTotalBytes: Int64?
+
     public init(
         timeout: TimeInterval = 1800,  // 30 minutes for large models
         minStallBytes: Int64 = 1 << 20,  // 1 MiB
         stallWindow: TimeInterval = 120,
-        maxConcurrentFiles: Int = 4
+        maxConcurrentFiles: Int = 4,
+        maxFileBytes: Int64? = nil,
+        maxTotalBytes: Int64? = nil
     ) {
         self.timeout = timeout
         self.minStallBytes = minStallBytes
         self.stallWindow = stallWindow
         self.maxConcurrentFiles = maxConcurrentFiles
+        self.maxFileBytes = maxFileBytes
+        self.maxTotalBytes = maxTotalBytes
     }
 
     public static let `default` = DownloadConfig()
 
     /// `true` when the stall watchdog is active (positive threshold and window).
     var stallWatchdogEnabled: Bool { minStallBytes > 0 && stallWindow > 0 }
+
+    /// Refuse a listing that breaks `maxFileBytes` or `maxTotalBytes`, before
+    /// anything of it is written. `label` names the download in the error.
+    func checkListing(_ files: [RemoteFile], label: String) throws {
+        if let maxFileBytes, let file = files.first(where: { Int64($0.size) > maxFileBytes }) {
+            throw DownloadError.sizeLimitExceeded(
+                path: file.path, reason: "listed at \(file.size) bytes, over maxFileBytes (\(maxFileBytes))")
+        }
+        guard let maxTotalBytes else { return }
+        if let file = files.first(where: { $0.size < 0 }) {
+            throw DownloadError.sizeLimitExceeded(
+                path: file.path, reason: "listed without a size, so maxTotalBytes (\(maxTotalBytes)) can't be checked")
+        }
+        let total = files.reduce(Int64(0)) { $0 + Int64($1.size) }
+        if total > maxTotalBytes {
+            throw DownloadError.sizeLimitExceeded(
+                path: label, reason: "listed files add up to \(total) bytes, over maxTotalBytes (\(maxTotalBytes))")
+        }
+    }
+
+    /// The most bytes a transfer of a file listed at `listedSize` (`-1` when
+    /// not listed) may write while a limit is set: its listed size, and no
+    /// more than either limit. `nil` without limits, which keeps the size check
+    /// for the end of the transfer.
+    func transferLimit(listedSize: Int) -> Int64? {
+        guard maxFileBytes != nil || maxTotalBytes != nil else { return nil }
+        var limit = min(maxFileBytes ?? .max, maxTotalBytes ?? .max)
+        if listedSize >= 0 { limit = min(limit, Int64(listedSize)) }
+        return limit
+    }
 }
 
 /// Phase of a model download operation.

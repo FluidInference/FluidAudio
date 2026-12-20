@@ -15,6 +15,7 @@ final class TreeStubURLProtocol: URLProtocol {
     nonisolated(unsafe) private static var _trees: [String: [[String: Any]]] = [:]
     nonisolated(unsafe) private static var _fileBody = Data()
     nonisolated(unsafe) private static var _fileRequestCount = 0
+    nonisolated(unsafe) private static var _omitsContentLength = false
 
     nonisolated(unsafe) private static var _treeRequests: [String] = []
 
@@ -58,6 +59,21 @@ final class TreeStubURLProtocol: URLProtocol {
         }
     }
 
+    /// Serve file bodies without `Content-Length`, like a server that does not
+    /// announce a size (#1255).
+    static var omitsContentLength: Bool {
+        get {
+            lock.lock()
+            defer { lock.unlock() }
+            return _omitsContentLength
+        }
+        set {
+            lock.lock()
+            defer { lock.unlock() }
+            _omitsContentLength = newValue
+        }
+    }
+
     static var fileBody: Data {
         get {
             lock.lock()
@@ -76,6 +92,7 @@ final class TreeStubURLProtocol: URLProtocol {
         fileBody = Data()
         lock.lock()
         _fileRequestCount = 0
+        _omitsContentLength = false
         _treeRequests = []
         lock.unlock()
     }
@@ -109,7 +126,8 @@ final class TreeStubURLProtocol: URLProtocol {
             Self.lock.lock()
             Self._fileRequestCount += 1
             Self.lock.unlock()
-            payload = Self.fileBody
+            respond(status: 200, data: Self.fileBody, announcesLength: !Self.omitsContentLength)
+            return
         } else {
             respond(status: 404, data: Data())
             return
@@ -119,10 +137,10 @@ final class TreeStubURLProtocol: URLProtocol {
 
     override func stopLoading() {}
 
-    private func respond(status: Int, data: Data) {
+    private func respond(status: Int, data: Data, announcesLength: Bool = true) {
         let response = HTTPURLResponse(
             url: request.url!, statusCode: status, httpVersion: "HTTP/1.1",
-            headerFields: ["Content-Length": String(data.count)])!
+            headerFields: announcesLength ? ["Content-Length": String(data.count)] : [:])!
         client?.urlProtocol(self, didReceive: response, cacheStoragePolicy: .notAllowed)
         client?.urlProtocol(self, didLoad: data)
         client?.urlProtocolDidFinishLoading(self)
