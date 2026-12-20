@@ -19,6 +19,8 @@ public struct VocabularyRescorer: Sendable {
     let debugMode: Bool
     let normalizedTermForms: [TermFormKey: [NormalizedForm]]
     let vocabularyNormalizedSet: Set<String>
+    /// Each term's `neverReplace` entries, by lowercased term text (`prepareNeverReplaceForms`).
+    let neverReplaceForms: [String: [String]]
 
     struct TermFormKey: Hashable, Sendable {
         let text: String
@@ -207,6 +209,7 @@ public struct VocabularyRescorer: Sendable {
         let formsByText = Self.prepareNormalizedForms(for: vocabulary)
         self.normalizedTermForms = formsByText
         self.vocabularyNormalizedSet = Set(formsByText.values.flatMap { $0.map(\.normalized) })
+        self.neverReplaceForms = Self.prepareNeverReplaceForms(for: vocabulary)
         self.spotter = spotter
         self.vocabulary = vocabulary
         self.config = config

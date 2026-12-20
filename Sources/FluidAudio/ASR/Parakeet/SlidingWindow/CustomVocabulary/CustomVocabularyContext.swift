@@ -24,12 +24,20 @@ public struct CustomVocabularyTerm: Codable, Sendable {
     /// override can only loosen matching down to those guards.
     public let minSimilarity: Float?
 
+    /// Optional words and phrases this term never replaces (#1193).
+    ///
+    /// A candidate span that contains one of them as whole words, ignoring case and punctuation, keeps its
+    /// transcribed text whatever its similarity or CTC score. Use it for ordinary words the term is mistaken
+    /// for, such as `["мы могли", "мы можем"]` for `MyRemotely`. Only the Parakeet CTC rescorer
+    /// (`VocabularyRescorer`) reads it.
+    public let neverReplace: [String]?
+
     /// Pre-computed lowercased text for efficient comparison (not serialized).
     public let textLowercased: String
 
     // Only encode/decode the original properties, not the cached ones
     private enum CodingKeys: String, CodingKey {
-        case text, weight, aliases, tokenIds, ctcTokenIds, minSimilarity
+        case text, weight, aliases, tokenIds, ctcTokenIds, minSimilarity, neverReplace
     }
 
     /// Create a custom vocabulary term.
@@ -41,13 +49,15 @@ public struct CustomVocabularyTerm: Codable, Sendable {
     ///   - ctcTokenIds: Optional pre-tokenized CTC token IDs
     ///   - minSimilarity: Optional per-term minimum string similarity override
     ///     (falls back to the vocabulary-level threshold when `nil`)
+    ///   - neverReplace: Optional words and phrases this term never replaces
     public init(
         text: String,
         weight: Float? = nil,
         aliases: [String]? = nil,
         tokenIds: [Int]? = nil,
         ctcTokenIds: [Int]? = nil,
-        minSimilarity: Float? = nil
+        minSimilarity: Float? = nil,
+        neverReplace: [String]? = nil
     ) {
         self.text = text
         self.weight = weight
@@ -55,6 +65,7 @@ public struct CustomVocabularyTerm: Codable, Sendable {
         self.tokenIds = tokenIds
         self.ctcTokenIds = ctcTokenIds
         self.minSimilarity = minSimilarity.map { Self.clampSimilarity($0) }
+        self.neverReplace = neverReplace
         self.textLowercased = text.lowercased()
     }
 
@@ -67,6 +78,7 @@ public struct CustomVocabularyTerm: Codable, Sendable {
         ctcTokenIds = try container.decodeIfPresent([Int].self, forKey: .ctcTokenIds)
         minSimilarity = try container.decodeIfPresent(Float.self, forKey: .minSimilarity)
             .map { Self.clampSimilarity($0) }
+        neverReplace = try container.decodeIfPresent([String].self, forKey: .neverReplace)
         textLowercased = text.lowercased()
     }
 
@@ -164,7 +176,8 @@ public struct CustomVocabularyContext: Sendable {
                 aliases: term.aliases,
                 tokenIds: term.tokenIds,
                 ctcTokenIds: ids,
-                minSimilarity: term.minSimilarity
+                minSimilarity: term.minSimilarity,
+                neverReplace: term.neverReplace
             )
         }
         return (replacingTerms(newTerms), tokenized, dropped)
@@ -210,7 +223,8 @@ public struct CustomVocabularyContext: Sendable {
                 aliases: sanitizedAliases?.isEmpty == true ? nil : sanitizedAliases,
                 tokenIds: term.tokenIds,
                 ctcTokenIds: term.ctcTokenIds,
-                minSimilarity: term.minSimilarity
+                minSimilarity: term.minSimilarity,
+                neverReplace: term.neverReplace
             )
             validatedTerms.append(sanitizedTerm)
         }
@@ -348,7 +362,8 @@ public struct CustomVocabularyContext: Sendable {
                 weight: term.weight,
                 aliases: term.aliases,
                 ctcTokenIds: tokenIds,
-                minSimilarity: term.minSimilarity
+                minSimilarity: term.minSimilarity,
+                neverReplace: term.neverReplace
             )
         }
         return replacingTerms(tokenizedTerms)

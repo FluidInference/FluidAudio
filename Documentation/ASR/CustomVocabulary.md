@@ -417,7 +417,7 @@ path finally did after overlap arbitration:
 - `applied` — comparison passed and the candidate was written to the legacy transcript.
 - `rejectedByComparison` — the legacy floating-point comparison ran and rejected the candidate.
 - `unavailableEvidence` — the comparison could not run, for example because tokenizer evidence was
-  unavailable.
+  unavailable, or the span holds a word from the term's `neverReplace` list.
 - `supersededByOverlap` — comparison passed, but a selected candidate overlapped its word span, or it
   borrowed another occurrence's CTC alignment for the same term (see "Preserving recognized words").
 
@@ -501,10 +501,23 @@ let vocabulary = CustomVocabularyContext(terms: [
 | `terms[].weight` | no | yes: the boost; 0 or less turns the term off, above 6.0 falls back to the default 4.5 |
 | `terms[].minSimilarity` | yes: replaces the vocabulary's value for that term | no |
 | `terms[].ctcTokenIds` | yes: used as given instead of tokenizing `text` | no |
+| `terms[].neverReplace` | yes: a span holding one of these words or phrases is never replaced by the term | no |
 | `minSimilarity` | yes: a floor, so it raises a lower override or size default | no |
 | `minTermLength` (default 3) | yes: shorter terms are skipped | no |
 
 `alpha`, `minCtcScore` and `minCombinedConfidence` are decoded but no path reads them today.
+
+`neverReplace` lists ordinary words a term is mistaken for. A candidate span that contains one of them as whole
+words, ignoring case and punctuation, keeps its transcribed text, so `мы` blocks `Мы могли,` but not `мыло`:
+
+```json
+{"terms": [{"text": "MyRemotely", "aliases": ["My Remotely"], "neverReplace": ["мы могли", "мы можем"]}]}
+```
+
+To find what to list, run the batch CLI with `--vocab-report report.json`. It writes every candidate the rescorer
+weighed, as `ctcTokenEvaluateCandidates` returns it: the term and alias, similarity, raw CTC scores, boost,
+outcome and reason, next to the transcript before and after rescoring. With `--files-from` and more than one file,
+the path is a directory and each file gets its own report.
 
 ## Frame-Level Scoring Details
 

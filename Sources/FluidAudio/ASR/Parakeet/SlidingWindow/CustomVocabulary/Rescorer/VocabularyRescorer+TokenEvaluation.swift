@@ -39,6 +39,24 @@ extension VocabularyRescorer {
         cbw: Float,
         marginSeconds: Double
     ) -> CTCMatchResult {
+        // The caller listed a word of this span as one the term never replaces (#1193).
+        if let entries = neverReplaceForms[candidate.vocabTerm.lowercased()],
+            let entry = Self.neverReplaceEntry(in: candidate.originalPhrase, entries: entries)
+        {
+            debugLog("  [SKIP] '\(candidate.originalPhrase)': '\(candidate.vocabTerm)' never replaces '\(entry)'")
+            return CTCMatchResult(
+                shouldReplace: false,
+                comparisonWasPerformed: false,
+                originalScore: -Float.infinity,
+                boostedVocabScore: -Float.infinity,
+                rawVocabularyCTCScore: nil,
+                rawOriginalCTCScore: nil,
+                effectiveBoost: nil,
+                replacement: candidate.vocabTerm,
+                reason: "'\(entry)' is in the neverReplace list of '\(candidate.vocabTerm)'"
+            )
+        }
+
         let searchWindow = Self.protectedSearchWindow(
             for: candidate, wordTimings: wordTimings, recognizedSpans: recognizedSpans, frameDuration: frameDuration,
             frameCount: logProbs.count, marginSeconds: marginSeconds)
