@@ -202,4 +202,47 @@ final class WindowPlanTests: XCTestCase {
             plan(chunkStarts: [], chunkSamples: 187 * frameSamples, strideSamples: 161 * frameSamples, totalSamples: 0)
                 .isEmpty)
     }
+
+    // MARK: - Sub-floor tail after the speech (issue #1270)
+
+    func testFinalWindowEndingBeforeASubFloorTailIsStillTheLastWindow() {
+        // The backfill stops the final window's visible span at the speech
+        // end, ten frames short of EOF. It still decodes as the last window,
+        // the one that always flushes its pending tokens: its audio ends at
+        // the speech end, so there is no quiet tail for the interior-window
+        // flush (issue #1110) to find, and the final mark would be lost.
+        let chunkSamples = 187 * frameSamples
+        let speechEnd = 290 * frameSamples - frameSamples / 2
+        let plan = plan(
+            chunkStarts: [0, 161 * frameSamples],
+            chunkSamples: chunkSamples,
+            strideSamples: 161 * frameSamples,
+            totalSamples: 300 * frameSamples,
+            speechEnd: speechEnd
+        )
+        XCTAssertEqual(plan.count, 2)
+        XCTAssertEqual(plan[1].warmupSamples, 58 * frameSamples)
+        XCTAssertTrue(plan[1].isLastChunk)
+        // The span ends on the frame grid just past the speech end: the
+        // window stays full instead of ending on a partial frame.
+        XCTAssertEqual(plan[1].audioEnd, 290 * frameSamples)
+        XCTAssertEqual(plan[1].audioEnd - plan[1].contextStart, chunkSamples)
+    }
+
+    func testNoWindowDecodesTheTailOfTheEndAlignedFinalWindowAgain() {
+        // The speech runs past the next stride start. The end-aligned window
+        // already decodes up to the speech end, so the plan stops there.
+        let strideSamples = 161 * frameSamples
+        let speechEnd = 332 * frameSamples
+        let plan = plan(
+            chunkStarts: [0, strideSamples],
+            chunkSamples: 187 * frameSamples,
+            strideSamples: strideSamples,
+            totalSamples: 342 * frameSamples,
+            speechEnd: speechEnd
+        )
+        XCTAssertEqual(plan.map(\.start), [0, strideSamples])
+        XCTAssertTrue(plan[1].isLastChunk)
+        XCTAssertEqual(plan[1].audioEnd, speechEnd)
+    }
 }

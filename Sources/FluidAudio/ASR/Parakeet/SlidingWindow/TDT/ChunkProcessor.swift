@@ -120,8 +120,9 @@ struct ChunkProcessor {
         speechEndSamples: Int
     ) -> Int {
         let frameSamples = ASRConstants.samplesPerEncoderFrame
-        let defaultVisible = max(frameSamples, chunkSamples - defaultWarmupSamples)
-        let isLastChunk = chunkStart + defaultVisible >= totalSamples
+        let isLastChunk = isFinalWindow(
+            chunkStart: chunkStart, defaultWarmupSamples: defaultWarmupSamples,
+            chunkSamples: chunkSamples, totalSamples: totalSamples)
         let remaining = min(speechEndSamples, totalSamples) - chunkStart
         guard isLastChunk, remaining > 0, chunkStart > 0 else { return defaultWarmupSamples }
         // Frame-aligned so the suppression boundary maps to an exact frame.
@@ -129,6 +130,23 @@ struct ChunkProcessor {
         guard fill > 0 else { return defaultWarmupSamples }
         let available = chunkStart / frameSamples * frameSamples
         return max(defaultWarmupSamples, min(available, fill))
+    }
+
+    /// Whether the window at `chunkStart` is the last one: its visible span
+    /// under the default warmup reaches EOF. This is the window
+    /// `lastChunkWarmupSamples` end-aligns, and it stays the last one after
+    /// the backfill. When the recording ends in a sub-floor tail, the
+    /// backfilled span stops at the speech end, short of EOF; the window
+    /// still has to decode as the last one, with the pending-token flush
+    /// that emits the final sentence's mark (issue #1270).
+    static func isFinalWindow(
+        chunkStart: Int,
+        defaultWarmupSamples: Int,
+        chunkSamples: Int,
+        totalSamples: Int
+    ) -> Bool {
+        let defaultVisible = max(ASRConstants.samplesPerEncoderFrame, chunkSamples - defaultWarmupSamples)
+        return chunkStart + defaultVisible >= totalSamples
     }
 
     /// One window of the dispatch plan: everything `process()` needs to
@@ -206,16 +224,22 @@ struct ChunkProcessor {
                 chunkSamples - warmupSamples
             )
             let candidateEnd = chunkStart + visibleChunkSamples
-            let isLastChunk = candidateEnd >= totalSamples
-            let chunkEnd = isLastChunk ? totalSamples : candidateEnd
+            let reachesEOF = candidateEnd >= totalSamples
+            let chunkEnd = reachesEOF ? totalSamples : candidateEnd
+            // Also the last window when the backfill stops its span at the
+            // speech end, short of a sub-floor tail (issue #1270).
+            let isLastChunk = isFinalWindow(
+                chunkStart: chunkStart, defaultWarmupSamples: defaultWarmupSamples,
+                chunkSamples: chunkSamples, totalSamples: totalSamples)
 
             if chunkEnd <= chunkStart {
                 break
             }
             // The final window's audio stops at the last speech-bearing
             // frame — a window ending inside a dead-silence run decodes
-            // degenerately. A pure-silence tail has nothing to decode.
-            var audioEnd = isLastChunk && endAligned ? min(chunkEnd, speechEnd) : chunkEnd
+            // degenerately. A backfilled span already ends there, on the
+            // frame grid. A pure-silence tail has nothing to decode.
+            var audioEnd = reachesEOF && endAligned ? min(chunkEnd, speechEnd) : chunkEnd
             if pauseCutWindows, !isLastChunk, chunkIndex + 1 < chunkStarts.count,
                 chunkStarts[chunkIndex + 1].pauseCut
             {

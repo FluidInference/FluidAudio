@@ -440,11 +440,17 @@ extension ChunkProcessor {
             chunkSamples - warmupSamples
         )
         let candidateEnd = chunkStart + visibleChunkSamples
-        let isLastChunk = candidateEnd >= totalSamples
-        let chunkEnd = isLastChunk ? totalSamples : candidateEnd
+        let reachesEOF = candidateEnd >= totalSamples
+        let chunkEnd = reachesEOF ? totalSamples : candidateEnd
+        // Also the last window when the backfill stops its span at the
+        // speech end, short of a sub-floor tail (issue #1270).
+        let isLastChunk = Self.isFinalWindow(
+            chunkStart: chunkStart, defaultWarmupSamples: requestedWarmupSamples,
+            chunkSamples: chunkSamples, totalSamples: totalSamples)
         // The final window's audio stops at the last speech-bearing frame —
-        // a window ending inside a dead-silence run decodes degenerately.
-        let audioEnd = isLastChunk ? min(chunkEnd, speechEndSamples) : chunkEnd
+        // a window ending inside a dead-silence run decodes degenerately. A
+        // backfilled span already ends there, on the frame grid.
+        let audioEnd = reachesEOF ? min(chunkEnd, speechEndSamples) : chunkEnd
         return DualWindowLayout(
             chunkStart: chunkStart, warmupSamples: warmupSamples, isLastChunk: isLastChunk,
             chunkEnd: chunkEnd, audioEnd: audioEnd)

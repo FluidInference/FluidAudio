@@ -531,6 +531,20 @@ Nothing transcribable is excluded: the trim threshold is the same
 below-any-real-speech floor the repair gate uses. A final chunk whose
 remaining audio is entirely sub-floor is skipped outright.
 
+Ending short of EOF does not make it an interior window: the window whose
+default span reaches EOF is the last one (`isFinalWindow`), decodes with
+the last-window pending-token flush, and ends the plan. Until issue #1270
+the planner tested the backfilled span against EOF instead, so audio ending
+in digital zeros (system audio between turns) planned the window that ends
+the speech as an interior one, with no quiet tail for the interior flush
+(next section) to find, and the final sentence lost its mark. Measured on
+75 multi-window clips with 0.1–3 s of zeros appended, texts ending with no
+mark went from 13–18 to 2–5 per tail length on v3 and from 22–31 to 3–4 on
+Ultra, the level of the same clips without a tail. The window keeps its
+audio: its span ends on the frame grid just past the speech end, a full
+window. Cutting it at the speech end itself, a partial frame shorter,
+flipped one window into an all-caps decode.
+
 Files shorter than one window are unaffected: they are the whole-file
 single-chunk decode, where padding is unavoidable (and harmless — the
 window is the file).
