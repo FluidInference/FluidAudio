@@ -43,7 +43,7 @@ public enum CohereAsrError: Error, LocalizedError {
 @available(macOS 14, iOS 17, *)
 public final class CohereMelSpectrogram {
 
-    public struct Config: Sendable {
+    public struct Config: Sendable, Hashable {
         public let sampleRate: Int
         public let winLength: Int
         public let hopLength: Int
@@ -960,7 +960,7 @@ public actor CoherePipeline {
 
     /// Everything a window decode needs besides its audio, resolved once per call
     /// so serial and concurrent windows run with identical settings.
-    struct WindowSettings: Sendable {
+    struct WindowSettings: Sendable, Hashable {
         let prompt: [Int]
         let budget: Int
         let repetitionPenalty: Float
@@ -1024,6 +1024,24 @@ public actor CoherePipeline {
         /// Token index ranges (into `result.tokenIds`) of the words that
         /// have timings, in order; empty without heads.
         let timedWordTokenRanges: [Range<Int>]
+
+        /// This window answered from a `CohereWindowReuseContext`: the same
+        /// text, tokens, word times and `cappedWindows`, with no model time.
+        func reused(totalSeconds: Double) -> WindowOutput {
+            WindowOutput(
+                result: TranscriptionResult(
+                    text: result.text,
+                    tokenIds: result.tokenIds,
+                    encoderSeconds: 0,
+                    decoderSeconds: 0,
+                    totalSeconds: totalSeconds,
+                    cappedWindows: result.cappedWindows,
+                    wordTimings: result.wordTimings,
+                    tokenTimings: result.tokenTimings,
+                    alignmentError: result.alignmentError,
+                    alignmentSeconds: 0),
+                timedWordTokenRanges: timedWordTokenRanges)
+        }
     }
 
     /// Mel → encoder → cache-external decode → detokenize for one window of at
@@ -1130,6 +1148,39 @@ public actor CoherePipeline {
             alignmentError: alignmentError,
             alignmentSeconds: alignmentSecs)
         return WindowOutput(result: result, timedWordTokenRanges: timedRanges)
+    }
+
+    /// `transcribeWindow` for the window of `audio` that starts `start`
+    /// samples into the recording, through the caller's reuse cache: a window
+    /// decoded earlier with the same audio, start, models and settings comes
+    /// back without inference (`WindowOutput.reused`).
+    private static func reusableWindow(
+        audio: [Float],
+        start: Int,
+        models: LoadedModels,
+        settings: WindowSettings,
+        melConfig: CohereMelSpectrogram.Config,
+        label: String?,
+        timeOffset: Double,
+        reuse: CohereWindowReuseCache?
+    ) async throws -> WindowOutput {
+        guard let reuse else {
+            return try await transcribeWindow(
+                audio: audio, models: models, settings: settings, melConfig: melConfig, label: label,
+                timeOffset: timeOffset)
+        }
+        let lookup0 = CFAbsoluteTimeGetCurrent()
+        let key = CohereWindowReuseCache.Key(
+            models: models, samples: audio, start: start, settings: settings, mel: melConfig)
+        if let output = await reuse.output(for: key) {
+            try Task.checkCancellation()
+            return output.reused(totalSeconds: CFAbsoluteTimeGetCurrent() - lookup0)
+        }
+        let output = try await transcribeWindow(
+            audio: audio, models: models, settings: settings, melConfig: melConfig, label: label,
+            timeOffset: timeOffset)
+        await reuse.store(output, for: key)
+        return output
     }
 
     // MARK: Long-form (sliding-window over the 35 s single-chunk encoder)
@@ -1335,6 +1386,11 @@ public actor CoherePipeline {
     /// Text: pause chunks of a language written without spaces (named, or
     /// detected when every chunk reads as Han or kana) are joined directly;
     /// otherwise the stitched tokens are detokenized.
+    ///
+    /// `reuse` is for repeated calls on one growing recording: windows decoded
+    /// earlier through the same context, with byte-identical audio at the same
+    /// start and the same models and settings, are not decoded again (see
+    /// ``CohereWindowReuseContext``). `nil`, the default, decodes every window.
     public func transcribeLong(
         audio: [Float],
         models: LoadedModels,
@@ -1345,7 +1401,8 @@ public actor CoherePipeline {
         noRepeatNgram: Int? = nil,
         chunking: ChunkingMode = .automatic,
         skipSilentWindows: Bool = false,
-        maxConcurrency: Int = 1
+        maxConcurrency: Int = 1,
+        reuse: CohereWindowReuseContext? = nil
     ) async throws -> TranscriptionResult {
         let total0 = CFAbsoluteTimeGetCurrent()
         let settings = try WindowSettings(
@@ -1356,13 +1413,15 @@ public actor CoherePipeline {
         let windowSamples = Int(CohereAsrConfig.maxAudioSeconds) * sr
         let hopSamples = Int(CohereAsrConfig.chunkHopSeconds) * sr
 
-        // One window is one window, whatever the mode.
+        // One window is one window, whatever the mode. Through `reuse` it is
+        // also the first window of the recording's later, longer calls.
         if audio.count <= windowSamples {
             if skipSilentWindows, Self.isEffectivelySilent(audio[...]) {
                 return Self.emptyResult(since: total0)
             }
-            return try await Self.transcribeWindow(
-                audio: audio, models: models, settings: settings, melConfig: melExtractor.config, label: nil
+            return try await Self.reusableWindow(
+                audio: audio, start: 0, models: models, settings: settings, melConfig: melExtractor.config,
+                label: nil, timeOffset: 0, reuse: reuse?.cache
             ).result
         }
 
@@ -1397,7 +1456,7 @@ public actor CoherePipeline {
 
         let windows = try await Self.decodeWindows(
             ranges, of: audio, models: models, settings: settings,
-            melConfig: melExtractor.config, maxConcurrency: maxConcurrency)
+            melConfig: melExtractor.config, maxConcurrency: maxConcurrency, reuse: reuse?.cache)
 
         var encoderSecs: Double = 0
         var decoderSecs: Double = 0
@@ -1450,14 +1509,15 @@ public actor CoherePipeline {
     /// `maxConcurrency` at a time, returning the results in range order. Mel
     /// runs inside each task alongside the other windows' encoder and decoder
     /// work. An error in one window cancels the rest; so does cancelling the
-    /// calling task.
+    /// calling task. Windows found in `reuse` are not decoded again.
     private static func decodeWindows(
         _ ranges: [Range<Int>],
         of audio: [Float],
         models: LoadedModels,
         settings: WindowSettings,
         melConfig: CohereMelSpectrogram.Config,
-        maxConcurrency: Int
+        maxConcurrency: Int,
+        reuse: CohereWindowReuseCache?
     ) async throws -> [(range: Range<Int>, output: WindowOutput)] {
         let width = max(1, min(maxConcurrency, ranges.count))
         let sr = Double(CohereAsrConfig.sampleRate)
@@ -1482,9 +1542,9 @@ public actor CoherePipeline {
                 let timeOffset = Double(offsetFrames) * Double(CohereAsrConfig.MelSpec.hopLength) / sr
                 _ = group.addTaskUnlessCancelled {
                     try Task.checkCancellation()
-                    let result = try await transcribeWindow(
-                        audio: chunk, models: models, settings: settings, melConfig: melConfig, label: label,
-                        timeOffset: timeOffset)
+                    let result = try await reusableWindow(
+                        audio: chunk, start: range.lowerBound, models: models, settings: settings,
+                        melConfig: melConfig, label: label, timeOffset: timeOffset, reuse: reuse)
                     return (index, result)
                 }
             }

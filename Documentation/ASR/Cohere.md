@@ -224,7 +224,7 @@ The seam is cut after the matched run on both sides, so neither window's copy
 of the overlap audio is emitted twice. Audio that fits one window is decoded
 as one window, byte-identical to `transcribe`, whatever the options below.
 
-Three opt-in options cover long recordings (all defaults keep the behaviour
+Four opt-in options cover long recordings (all defaults keep the behaviour
 above):
 
 - `chunking:` — `.automatic` (default: pause chunks for a named Japanese or
@@ -244,6 +244,15 @@ above):
   decoder, each with its own mel pass; results keep their order. With values
   above 1 the `encoderSeconds` / `decoderSeconds` sums cover overlapping time
   and can exceed `totalSeconds`. The bound is per call.
+- `reuse:` — a `CohereWindowReuseContext`, one per recording, for an app that
+  re-transcribes a recording while it grows (#1268). Calls made while the user
+  is still talking (at 35 s, 65 s, 95 s…) decode the full windows, and the
+  call at Stop decodes only the windows none of them saw. A window is reused
+  only when its audio is byte-identical at the same start, with the same
+  models and settings; stitching still runs over the whole recording, so the
+  result matches a call without the context. Reused windows add nothing to
+  `encoderSeconds`, `decoderSeconds` or `alignmentSeconds`. The context keeps
+  up to 16 windows, with the audio of each (2.24 MB for a full window).
 
 ```bash
 swift run -c release fluidaudiocli cohere-transcribe meeting.wav \
