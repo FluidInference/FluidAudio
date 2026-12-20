@@ -346,6 +346,33 @@ same time on ANE, GPU and CPU, and the 15 min composite decodes in 7.72 s vs
 7.78 s (16 alternating processes). Chips with less memory bandwidth are where
 it can help.
 
+### v4 on A14 devices (#1265)
+
+On an iPhone 12 mini (A14, iOS 27.2.1) v5 is slower than v4. Over 8 FLEURS
+clips with word timestamps on, Nano q8 took 6.43 s with v5 and 4.02 s with
+v4, slower in 8 of 8 paired runs, with the same tokens, text and word times.
+The INT8 v5 took about 5% off that, and v4 stayed the fastest. An iPhone 15
+(A16, iOS 27.0) showed no consistent difference, but the two phones ran
+different iOS builds, so the chip and the OS are not yet told apart.
+
+An app on A14 devices can load v4 instead. Nano's `q8` folder has it, but the
+default download leaves it out:
+
+```swift
+let repo = Repo.cohereTranscribe2NanoCoreml
+try await ModelHub.download(
+    repo, to: MLModelConfigurationUtils.defaultModelsDirectory(),
+    additionalModelNames: [ModelNames.CohereTranscribe.decoderCacheExternalV4CompiledFile])
+let dir = MLModelConfigurationUtils.defaultModelsDirectory(for: repo)
+let models = try await CoherePipeline.loadModels(
+    encoderDir: dir, decoderDir: dir, vocabDir: dir,
+    model: .transcribe2Nano, decoderVariant: .v4)
+```
+
+A `decoderVariant` you pass has no fallback: `loadModels` throws
+`modelNotFound` when its file is missing. The CLI takes
+`--decoder-variant v4`.
+
 ### Word timestamps (2.0 and 2.0 Nano)
 
 Cohere Transcribe 2.0 carries two small heads for word times (#1237): a CTC
@@ -636,7 +663,7 @@ Takeaways:
 | `cohere_decoder_cache_external_v5.mlmodelc` | 2.0 repos: the v4 step with the cross-attention K/V as inputs (#1237); the default for 2.0 |
 | `cohere_decoder_cache_external_v5_int8.mlmodelc` | 2.0 Nano `q8` only: v5 with per-channel INT8 weights, 72 MB (#1237); the default for Nano |
 | `cohere_cross_kv.mlmodelc` | 2.0 repos: each decoder layer's cross-attention K/V for one window, for v5 (16 MB Nano, 32 MB 2.0) |
-| `cohere_decoder_cache_external_v4.mlmodelc` | 2.0 repos: the v3 decoder re-exported with `x * x` squares (#1242); the fallback when v5 is missing |
+| `cohere_decoder_cache_external_v4.mlmodelc` | 2.0 repos: the v3 decoder re-exported with `x * x` squares (#1242); the fallback when v5 is missing, and faster than v5 on an A14 (#1265) |
 | `cohere_alignment_head.mlmodelc` | 2.0 repos: word timestamp (CTC, 14,965 classes, 80 ms) and word boundary (10 ms) heads, FP32 (51 MB Nano, 81 MB 2.0) |
 | `alignment_tokenizer.json` | 2.0 repos: the upstream alignment tokenizer (BPE over casefolded text, blank = `▁`) |
 | `cohere_decoder_cache_external_v3.mlmodelc` | Static 256-slot cache-external decoder, all checkpoints (8 layers for 03-2026 and 2.0, 4 for 2.0 Nano; the runtime reads the layout) |
