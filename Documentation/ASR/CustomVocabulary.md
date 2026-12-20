@@ -879,6 +879,26 @@ try await manager.configureVocabularyBoosting(
 The same `config:` applies to `VocabularyBoostingSession` in batch mode, which showed the same keyword-count
 trade-off before #1100 (Earnings-22 TP/FP/FN 1211/4/63 floors off, 1100/2/174 floors on).
 
+#### Spotter score floor
+
+A rescue also needs a spotter hit of at least −6.5 per token, the score at which a session lists a term in
+`detectedTerms`. This floor is fixed; `Thresholds.detectionMinScore` still changes only what is reported.
+Weaker hits are partial matches on other words. In "Police superintendent Chandra Shekhar Solanki said…",
+TDT heard "Shanra Shankhar Solansky". With `Solanki` listed, the spotter also matched both other names at
+−7.0, and the transcript read "Solanki Solanki Solanki". The spotter still searches down to −10 (relaxed
+for longer terms), and only the hits that anchor a rescue need −6.5. Same benchmark and alignment as above,
+on main e05cb637:
+
+| Rescue floor | −10, relaxed (before) | −8.5 | −7.5 | −6.5 (default) |
+|---|---|---|---|---|
+| Listed terms at the reference position | 936 | 935 | 933 | 930 |
+| Listed terms written anywhere else | 66 | 61 | 55 | 38 |
+| WER (benchmark average) | 13.70% | 13.70% | 13.69% | 13.65% |
+
+On LibriSpeech test-clean (2,620 utterances, TDT v3), every utterance listed the same 8 terms that none of
+them says (`Tuist`, `Sora`, `Codex`, `Qualtrics`, `Matterport`, `Shelby`, `Solanki`, `NVIDIA`). False insertions
+fell from 353 to 162 and WER (benchmark average) from 3.30% to 2.86%; no utterance got worse.
+
 ## BK-Tree Approximate String Matching (Experimental)
 
 The rescorer supports an optional **BK-tree** (Burkhard-Keller tree) for efficient approximate string matching. When enabled, the rescorer switches from the default term-centric algorithm to a **word-centric** algorithm.

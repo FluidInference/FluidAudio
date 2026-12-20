@@ -175,6 +175,18 @@ final class VocabularySpanPreservationTests: XCTestCase {
             })
     }
 
+    /// "…Chandra Shekhar Solanki said…": TDT heard "Shanra Shankhar Solansky". Besides its hit on `Solansky`
+    /// (-5.4 per token), the spotter matched `Solanki` weakly on both neighbouring names (-7.0), and the rescue
+    /// put `Solanki` on all three words. Only hits at the session's detection floor anchor a rescue now.
+    func testTheRescuePlacesASpokenNameOnce() async throws {
+        let (output, evidence, transcript) = try await rescore("solanki", listing: "Solanki")
+        XCTAssertEqual(output.text, transcript.replacingOccurrences(of: "Solansky", with: "Solanki"))
+        XCTAssertFalse(
+            evidence.candidates.contains {
+                $0.origin == .spotterRescue && ["Shanra", "Shankhar"].contains($0.basePhrase)
+            })
+    }
+
     func testMisspelledAndSplitNamesAreCorrectedWithoutBorrowingTheirEvidenceTwice() async throws {
         let directory = CtcModels.defaultCacheDirectory()
         let models = try await installedCtcModels()
