@@ -76,6 +76,28 @@ extension VocabularyRescorer {
         return formsByText
     }
 
+    /// Each term's `neverReplace` entries in `normalizedLexical` form, empty ones dropped, keyed by lowercased
+    /// term text. Terms that share a text share their lists, as they share aliases (#1193).
+    static func prepareNeverReplaceForms(for vocabulary: CustomVocabularyContext) -> [String: [String]] {
+        var forms: [String: [String]] = [:]
+        for term in vocabulary.terms {
+            for entry in term.neverReplace ?? [] {
+                let normalized = normalizedLexical(entry)
+                guard !normalized.isEmpty, forms[term.textLowercased]?.contains(normalized) != true else { continue }
+                forms[term.textLowercased, default: []].append(normalized)
+            }
+        }
+        return forms
+    }
+
+    /// The first of `entries` (in `normalizedLexical` form) that `phrase` holds as whole words, ignoring case
+    /// and punctuation, or `nil`. `мы` matches `Мы могли,` but not `мыло` (#1193).
+    static func neverReplaceEntry(in phrase: String, entries: [String]) -> String? {
+        guard !entries.isEmpty else { return nil }
+        let words = " \(normalizedLexical(phrase)) "
+        return entries.first { words.contains(" \($0) ") }
+    }
+
     /// Build all normalized forms (canonical + aliases) for a vocabulary term
     func buildNormalizedForms(for term: CustomVocabularyTerm) -> [NormalizedForm] {
         if let prepared = normalizedTermForms[TermFormKey(term)] { return prepared }

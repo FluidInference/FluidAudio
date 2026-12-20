@@ -118,6 +118,64 @@ struct TranscriptionJSONOutput: Codable {
     let timingsConfirmed: Bool?
 }
 
+/// `--vocab-report`: every candidate the batch vocabulary rescorer weighed for one file, as
+/// `VocabularyRescorer.ctcTokenEvaluateCandidates` returns it, to see why a word was or was not replaced (#1193).
+struct VocabularyReport: Encodable {
+    /// One `VocabularyRescorer.CandidateEvidence`, under its own field names.
+    struct Candidate: Encodable {
+        let candidateID: Int
+        let origin: String
+        let basePhrase: String
+        let canonicalTerm: String
+        let matchedAlias: String?
+        let similarity: Float
+        let rawVocabularyCTCScore: Float?
+        let rawOriginalCTCScore: Float?
+        let effectiveBoost: Float?
+        let wordRange: Range<Int>
+        let tokenRange: Range<Int>?
+        let baseTextUTF8Range: Range<Int>?
+        let startTime: TimeInterval?
+        let endTime: TimeInterval?
+        let comparisonPassed: Bool
+        let legacyOutcome: String
+        let reason: String
+    }
+
+    let audioFile: String
+    /// The transcript before rescoring.
+    let baseText: String
+    /// The words every `wordRange` indexes.
+    let baseWords: [String]
+    let rescoredText: String
+    let cbw: Float
+    let minSimilarity: Float
+    let marginSeconds: Double
+    let candidates: [Candidate]
+
+    init(
+        audioFile: String, evidence: VocabularyRescorer.CandidateEvidenceOutput, rescoredText: String,
+        cbw: Float, minSimilarity: Float, marginSeconds: Double
+    ) {
+        self.audioFile = audioFile
+        baseText = evidence.baseText
+        baseWords = evidence.baseWords
+        self.rescoredText = rescoredText
+        self.cbw = cbw
+        self.minSimilarity = minSimilarity
+        self.marginSeconds = marginSeconds
+        candidates = evidence.candidates.map {
+            Candidate(
+                candidateID: $0.candidateID, origin: $0.origin.rawValue, basePhrase: $0.basePhrase,
+                canonicalTerm: $0.canonicalTerm, matchedAlias: $0.matchedAlias, similarity: $0.similarity,
+                rawVocabularyCTCScore: $0.rawVocabularyCTCScore, rawOriginalCTCScore: $0.rawOriginalCTCScore,
+                effectiveBoost: $0.effectiveBoost, wordRange: $0.wordRange, tokenRange: $0.tokenRange,
+                baseTextUTF8Range: $0.baseTextUTF8Range, startTime: $0.startTime, endTime: $0.endTime,
+                comparisonPassed: $0.comparisonPassed, legacyOutcome: $0.legacyOutcome.rawValue, reason: $0.reason)
+        }
+    }
+}
+
 /// Helper to merge tokens into word-level timings
 ///
 /// This merger assumes that the ASR tokenizer produces subword tokens where:
@@ -253,6 +311,8 @@ enum TranscribeCommand {
         var vocabSpotterMinSimMulti: Float?
         // #724: disable the acoustic spotter-rescue pass (pre-#634 behavior).
         var vocabDisableSpotterRescue: Bool = false
+        /// `--vocab-report <path>`: write each file's rescoring candidates as a `VocabularyReport` (#1193).
+        var vocabReportPath: String?
 
         func batchRescoreParameters(
             for vocabulary: CustomVocabularyContext
@@ -511,6 +571,11 @@ enum TranscribeCommand {
                 }
             case "--vocab-disable-spotter-rescue":
                 parsed.vocabDisableSpotterRescue = true
+            case "--vocab-report":
+                if i + 1 < args.count {
+                    parsed.vocabReportPath = args[i + 1]
+                    i += 1
+                }
 
             default:
                 fputs("WARNING: Unknown option: \(args[i])\n", stderr)
@@ -557,6 +622,12 @@ enum TranscribeCommand {
                 "ERROR: cannot read --files-from \(parsed.filesFromPath ?? ""): \(error.localizedDescription)\n", stderr
             )
             exit(1)
+        }
+
+        if parsed.vocabReportPath != nil,
+            parsed.customVocabPath == nil || parsed.unified || parsed.parakeetVariant != nil || parsed.streamingMode
+        {
+            logger.warning("--vocab-report needs --custom-vocab in batch mode; no report will be written")
         }
 
         if parsed.unified {
@@ -769,6 +840,12 @@ enum TranscribeCommand {
                     at: URL(fileURLWithPath: base, isDirectory: true), withIntermediateDirectories: true)
                 for target in targets { logger.info("→ \(target)") }
             }
+            let reportTargets = try outputTargets(
+                for: audioFiles, base: args.vocabReportPath, count: audioFiles.count)
+            if reportTargets != nil, let base = args.vocabReportPath {
+                try? FileManager.default.createDirectory(
+                    at: URL(fileURLWithPath: base, isDirectory: true), withIntermediateDirectories: true)
+            }
 
             if workers == 1 {
                 for (offset, audioFile) in audioFiles.enumerated() {
@@ -777,7 +854,7 @@ enum TranscribeCommand {
                     }
                     await transcribeOne(
                         audioFile: audioFile, box: box, asrManager: managers[0], args: args,
-                        of: audioFiles.count, jsonTarget: targets?[offset])
+                        of: audioFiles.count, jsonTarget: targets?[offset], reportTarget: reportTargets?[offset])
                 }
             } else {
                 // One task per manager, each with a fixed slice: no hand-off, no shared queue, so a
@@ -794,7 +871,8 @@ enum TranscribeCommand {
                             for (offset, file) in slice {
                                 await transcribeOne(
                                     audioFile: file, box: box, asrManager: manager, args: args,
-                                    of: audioFiles.count, jsonTarget: targets?[offset])
+                                    of: audioFiles.count, jsonTarget: targets?[offset],
+                                    reportTarget: reportTargets?[offset])
                             }
                         }
                     }
@@ -822,7 +900,7 @@ enum TranscribeCommand {
     /// One file, with the manager already loaded. Split out so a list costs one model load rather than N.
     private static func transcribeOne(
         audioFile: String, box: AsrModelsBox, asrManager: AsrManager, args: ParsedArgs, of total: Int,
-        jsonTarget: String? = nil
+        jsonTarget: String? = nil, reportTarget: String? = nil
     ) async {
         do {
             // Assigning the already-loaded models back onto the manager is a handful of references, not
@@ -892,6 +970,33 @@ enum TranscribeCommand {
                         marginSeconds: marginSeconds,
                         minSimilarity: minSimilarity
                     )
+
+                    if let reportPath = total > 1 ? reportTarget : args.vocabReportPath {
+                        // The same inputs as the rescoring above, so the report explains its replacements.
+                        let evidence = rescorer.ctcTokenEvaluateCandidates(
+                            transcript: result.text,
+                            tokenTimings: tokenTimings,
+                            logProbs: logProbs,
+                            frameDuration: spotResult.frameDuration,
+                            cbw: cbw,
+                            marginSeconds: marginSeconds,
+                            minSimilarity: minSimilarity
+                        )
+                        // A debugging aid: failing to write it must not cost the transcript.
+                        do {
+                            try writeJsonOutput(
+                                VocabularyReport(
+                                    audioFile: audioFile, evidence: evidence, rescoredText: rescoreOutput.text,
+                                    cbw: cbw, minSimilarity: minSimilarity, marginSeconds: marginSeconds),
+                                to: reportPath)
+                            let applied = evidence.candidates.filter { $0.legacyOutcome == .applied }.count
+                            logger.info(
+                                "Vocabulary report: \(evidence.candidates.count) candidate(s), \(applied) applied → \(reportPath)"
+                            )
+                        } catch {
+                            logger.error("Could not write the vocabulary report to \(reportPath): \(error)")
+                        }
+                    }
 
                     if rescoreOutput.wasModified {
                         logger.info("Vocabulary boosting applied \(rescoreOutput.replacements.count) replacement(s)")
@@ -1447,6 +1552,9 @@ enum TranscribeCommand {
                 --vocab-min-similarity <0-1>     Minimum string similarity for replacement (default: auto)
                 --vocab-cbw <float>              Context-biasing weight boost (default: auto)
                 --vocab-margin <sec>             CTC frame alignment margin (default: 0.5)
+                --vocab-report <path>            Write every candidate the rescorer weighed (term, alias,
+                                                 similarity, CTC scores, boost, outcome) to JSON; a
+                                                 directory when --files-from has more than one entry
 
               Short-term over-fire controls (#702; these improve precision on
               SHORT keyword vocabularies at some recall cost on
@@ -1480,7 +1588,7 @@ enum TranscribeCommand {
         fflush(stderr)
     }
 
-    private static func writeJsonOutput(_ output: TranscriptionJSONOutput, to path: String) throws {
+    private static func writeJsonOutput(_ output: some Encodable, to path: String) throws {
         let encoder = JSONEncoder()
         encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
         let data = try encoder.encode(output)
