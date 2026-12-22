@@ -75,12 +75,31 @@ public enum SayAsInterpreter {
         content.map { String($0) }.joined(separator: " ")
     }
 
-    /// Cardinal number: "123" -> "one hundred twenty three"
+    /// Cardinal number: "123" -> "one hundred twenty three", "3.14" -> "three point one four"
     private static func interpretCardinal(_ content: String) -> String {
+        if let decimal = interpretDecimal(content) {
+            return decimal
+        }
+
         guard let number = Int(content.filter { $0.isNumber || $0 == "-" }) else {
             return content
         }
         return spellOutFormatter.string(from: NSNumber(value: number)) ?? content
+    }
+
+    /// Decimal number, or `nil` if the content is not one (`26.`, `No. 5`, `1.000.000`)
+    private static func interpretDecimal(_ content: String) -> String? {
+        let number = content.filter { $0.isNumber || $0 == "-" || $0 == "." }
+        // The digits and the point have to be next to each other: `No. 5` is not `.5`
+        guard content.replacingOccurrences(of: ",", with: "").contains(number) else { return nil }
+
+        let unsigned = number.hasPrefix("-") ? number.dropFirst() : Substring(number)
+        let parts = unsigned.split(separator: ".", omittingEmptySubsequences: false)
+        guard parts.count == 2, !parts[1].isEmpty, !unsigned.contains("-") else { return nil }
+
+        let sign = number.hasPrefix("-") ? "minus " : ""
+        let integer = parts[0].isEmpty ? "0" : String(parts[0])
+        return "\(sign)\(interpretCardinal(integer)) point \(interpretDigits(String(parts[1])))"
     }
 
     /// Ordinal number: "1" -> "first", "23" -> "twenty third"
@@ -174,15 +193,9 @@ public enum SayAsInterpreter {
         let lastDigit = number % 10
         let lastTwoDigits = number % 100
 
-        // Handle teen numbers (11th, 12th, 13th, etc.)
-        if lastTwoDigits >= 11 && lastTwoDigits <= 13 {
-            if spelled.hasSuffix("one") {
-                return String(spelled.dropLast(3)) + "eleventh"
-            } else if spelled.hasSuffix("two") {
-                return String(spelled.dropLast(3)) + "twelfth"
-            } else if spelled.hasSuffix("three") {
-                return String(spelled.dropLast(5)) + "thirteenth"
-            }
+        // "twelve" is the only teen that changes before "th" (112 -> "one hundred twelfth")
+        if lastTwoDigits == 12, spelled.hasSuffix("twelve") {
+            return String(spelled.dropLast(2)) + "fth"
         }
 
         // Handle regular endings
