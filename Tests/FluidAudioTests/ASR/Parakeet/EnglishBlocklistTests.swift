@@ -125,4 +125,36 @@ final class EnglishBlocklistTests: XCTestCase {
         XCTAssertFalse(TdtDecoderV3.englishBlocklistIds.contains(481))  // ' le'
         XCTAssertFalse(TdtDecoderV3.englishBlocklistIds.contains(453))  // ' et'
     }
+
+    /// #1301: these pieces are French words or start French words, so blocking them
+    /// turned "soir" into "sort" and "fromage" into "fourage".
+    func testBlocklistExcludesPiecesThatStartFrenchWords() {
+        let frenchPieces: [Int: String] = [
+            547: " so", 1960: " So",  // soir, soit, Sophie
+            2681: " but", 3592: " But",  // but, butin
+            750: " we", 1842: " We",  // week-end
+            1491: " not",  // notamment, notaire
+            1535: " her",  // herbe
+            1103: " my",  // myriade, mystère
+            3109: " from",  // fromage
+        ]
+        for (id, piece) in frenchPieces {
+            XCTAssertFalse(TdtDecoderV3.englishBlocklistIds.contains(id), "\(piece) starts French words")
+        }
+    }
+
+    func testFrenchWordStartIsKept() {
+        var label = 547  // ' so', the start of "soir"
+        var score: Float = 0.9
+        TdtDecoderV3.applyEnglishBlocklist(
+            label: &label,
+            score: &score,
+            topKIds: [547, 481],
+            topKLogits: [5.0, 1.0],
+            vocabulary: vocab.merging([547: " so"]) { _, new in new },
+            blankId: blankId
+        )
+        XCTAssertEqual(label, 547)
+        XCTAssertEqual(score, 0.9)
+    }
 }
