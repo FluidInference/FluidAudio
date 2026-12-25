@@ -136,6 +136,23 @@ final class SortformerTimelineTests: XCTestCase {
         XCTAssertTrue(timeline.tentativePredictions.isEmpty)
     }
 
+    func testFinalizeMarksPromotedSegmentsAsFinalized() throws {
+        let timeline = DiarizerTimeline(config: .default(numSpeakers: 1, frameDurationSeconds: 0.08))
+
+        // The speaker is still talking when the stream ends.
+        try timeline.addPredictions(
+            finalizedPredictions: [0.0, 0.9, 0.9],
+            tentativePredictions: [0.9, 0.9]
+        )
+        timeline.finalize()
+
+        let speaker = try XCTUnwrap(timeline.speakers[0])
+        XCTAssertTrue(speaker.tentativeSegments.isEmpty)
+        XCTAssertEqual(speaker.finalizedSegments.map(\.startFrame), [1])
+        XCTAssertEqual(speaker.finalizedSegments.map(\.endFrame), [5])
+        XCTAssertEqual(speaker.finalizedSegments.map(\.isFinalized), [true])
+    }
+
     func testSegmentConfidenceExcludesPaddingFrames() throws {
         let config = DiarizerTimelineConfig(
             numSpeakers: 1,

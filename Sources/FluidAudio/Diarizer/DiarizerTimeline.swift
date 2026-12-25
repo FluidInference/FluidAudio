@@ -361,7 +361,10 @@ public class DiarizerSpeaker: Identifiable {
     public func finalize() {
         lock.lock()
         defer { lock.unlock() }
-        _finalizedSegments.append(contentsOf: _tentativeSegments)
+        for var segment in _tentativeSegments {
+            segment.isFinalized = true
+            _finalizedSegments.append(segment)
+        }
         _tentativeSegments.removeAll()
     }
 
