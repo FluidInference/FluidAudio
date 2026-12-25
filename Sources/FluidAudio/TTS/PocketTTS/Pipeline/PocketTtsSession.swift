@@ -508,24 +508,38 @@ public actor PocketTtsSession {
         let maxGenLen = PocketTtsSynthesizer.boundedGenerationFrameCount(
             text: text, cachePosition: Int(prefilledPosition))
         var eosStep: Int?
-        var sequence = constants.bosEmbedding
         let totalFramesAfterEos = framesAfterEos + PocketTtsConstants.extraFramesAfterDetection
 
-        for step in 0..<maxGenLen {
-            if Task.isCancelled { break }
-
-            // z_0 noise from the session RNG (same draw count and scaling
-            // as the IO path's flowDecode).
+        // z_0 noise from the session RNG (same draw count and scaling
+        // as the IO path's flowDecode).
+        let scale = sqrtf(temperature)
+        func drawNoise() -> [Float] {
             var localRng = rng
-            let scale = sqrtf(temperature)
             var noise = [Float](repeating: 0, count: PocketTtsConstants.latentDim)
             for i in 0..<noise.count {
                 noise[i] = Float.gaussianRandom(using: &localRng) * scale
             }
             rng = localRng
+            return noise
+        }
 
-            let (latent, eosLogit) = try await engine.generateFrame(
-                sequence: sequence, noise: noise)
+        // The next frame's latent depends on this frame's latent, not on its
+        // audio, so the FlowLM computes frame N+1 while Mimi decodes frame N.
+        // An uninterrupted run makes the same dispatches and noise draws, in
+        // the same order, as a sequential loop.
+        var ahead: (latent: [Float], eosLogit: Float)?
+
+        for step in 0..<maxGenLen {
+            if Task.isCancelled { break }
+
+            let latent: [Float]
+            let eosLogit: Float
+            if let ahead {
+                (latent, eosLogit) = ahead
+            } else {
+                (latent, eosLogit) = try await engine.generateFrame(
+                    sequence: constants.bosEmbedding, noise: drawNoise())
+            }
 
             // EOS detection
             if eosLogit > PocketTtsConstants.eosThreshold && eosStep == nil
@@ -537,6 +551,12 @@ public actor PocketTtsSession {
             if let eos = eosStep, step >= eos + totalFramesAfterEos {
                 break
             }
+
+            // `async let` keeps `cancel()`'s guarantee: leaving the loop body
+            // early cancels this dispatch and waits for it.
+            let isLast = step + 1 == maxGenLen
+            let noise = isLast ? [] : drawNoise()
+            async let next = isLast ? nil : engine.generateFrame(sequence: latent, noise: noise)
 
             // Mimi decode with actor-isolated state
             var localMimi = mimiState
@@ -559,8 +579,8 @@ public actor PocketTtsSession {
                 )
             )
 
-            // Autoregressive feedback
-            sequence = latent
+            // Computed during the Mimi decode; nil after the last step.
+            ahead = try await next
         }
 
         if !Task.isCancelled {
