@@ -2189,6 +2189,8 @@ public actor CoherePipeline {
             // finishing the window (#1237).
             try Task.checkCancellation()
             if step < prompt.count { currentToken = prompt[step] }
+            // Both filters need history through the current input, including forced prompt tokens.
+            allTokens.append(currentToken)
 
             inputIdPtr[0] = Int32(currentToken)
             posIdPtr[0] = Int32(step)
@@ -2290,16 +2292,6 @@ public actor CoherePipeline {
                 Self.applyNoRepeatNgram(&logitBuf, history: allTokens, n: noRepeatNgram)
                 return Self.argmax(logitBuf)
             }
-            // Record the token that was actually consumed at this step:
-            // a prompt token during prompt-feeding (model prediction discarded,
-            // input is forced) and the previously-generated token afterwards.
-            // Recording the phantom prompt-phase prediction would cause
-            // `applyNoRepeatNgram` to suppress valid output tokens.
-            // Note: at the prompt/output boundary (step == prompt.count - 1),
-            // `currentToken` is still the last prompt token and `nextToken` is
-            // the first real output. The first output is recorded on the next
-            // iteration once it has rotated into `currentToken`.
-            allTokens.append(currentToken)
 
             if step >= prompt.count - 1, nextToken == CohereAsrConfig.SpecialTokens.eosToken {
                 sawEos = true
