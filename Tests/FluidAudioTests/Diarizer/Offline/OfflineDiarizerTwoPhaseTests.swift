@@ -32,6 +32,31 @@ final class OfflineDiarizerTwoPhaseTests: XCTestCase {
         }
     }
 
+    func testPldaRhoMatchesPreparedRowsAcrossBatchBoundary() async throws {
+        try requireOfflineDiarizerModels()
+        let models = try await OfflineDiarizerModels.load()
+        let manager = OfflineDiarizerManager()
+        manager.initialize(models: models)
+
+        let url = try XCTUnwrap(
+            Bundle.module.url(forResource: "Fixtures/01-validation-request-21.4s", withExtension: "wav"))
+        let audio = try AudioConverter(sampleRate: 16_000).resampleAudioFile(url)
+        let prepared = try await manager.prepare(audio: audio)
+        let embeddings = prepared.features.timedEmbeddings
+        guard embeddings.count > 1 else { return XCTFail("Expected multiple speech embeddings") }
+
+        // #1304: one warmup row, a full batch of 32, then a partial batch of 3.
+        let rows = (0..<35).map { embeddings[$0 % embeddings.count] }
+        let transform = PLDATransform(pldaRhoModel: models.pldaRhoModel, psi: models.pldaPsi)
+        let rho = try await transform.transform(rows.map(\.embedding256))
+
+        XCTAssertEqual(rho.count, rows.count)
+        for (actual, row) in zip(rho, rows) {
+            XCTAssertEqual(actual.count, 128)
+            XCTAssertGreaterThan(transform.score(actual, row.rho128), 0.9999)
+        }
+    }
+
     private func requireOfflineDiarizerModels() throws {
         let repoDir = OfflineDiarizerModels.defaultModelsDirectory()
             .appendingPathComponent(Repo.diarizer.folderName, isDirectory: true)

@@ -48,7 +48,7 @@ public struct PLDATransform {
 
         if warmUp {
             do {
-                try await performWarmup()
+                try performWarmup()
             } catch {
                 logger.debug("PLDA warmup skipped due to error: \(error.localizedDescription)")
             }
@@ -59,7 +59,7 @@ public struct PLDATransform {
             try Task.checkCancellation()
             let endIndex = min(startIndex + maxBatchSize, embeddings.count)
             let batch = embeddings[startIndex..<endIndex]
-            let batchResults = try await transformBatch(batch)
+            let batchResults = try transformBatch(batch)
             results.append(contentsOf: batchResults)
             startIndex = endIndex
         }
@@ -125,7 +125,9 @@ public struct PLDATransform {
         return dot / magnitude
     }
 
-    private func transformBatch(_ embeddings: ArraySlice<[Float]>) async throws -> [[Double]] {
+    // Keep both batch prediction and warmup synchronous. Switching row counts
+    // between async PldaRho predictions can crash inside Core ML's E5RT (#1304).
+    private func transformBatch(_ embeddings: ArraySlice<[Float]>) throws -> [[Double]] {
         guard !embeddings.isEmpty else { return [] }
         guard embeddings.count <= maxBatchSize else {
             throw OfflineDiarizationError.invalidBatchSize(
@@ -157,7 +159,7 @@ public struct PLDATransform {
         let options = MLPredictionOptions()
         inputArray.prefetchToNeuralEngine()
 
-        let output = try await pldaRhoModel.prediction(from: provider, options: options)
+        let output = try pldaRhoModel.prediction(from: provider, options: options)
 
         guard let rhoArray = output.featureValue(for: "rho")?.multiArrayValue else {
             throw OfflineDiarizationError.processingFailed("PldaRho model did not produce rho output")
@@ -188,7 +190,7 @@ public struct PLDATransform {
         return results
     }
 
-    private func performWarmup() async throws {
+    private func performWarmup() throws {
         let warmupShape: [NSNumber] = [1, NSNumber(value: embeddingDimension)]
         let warmupKey = "offline_plda_warmup_embedding_\(embeddingDimension)"
         let warmupArray = try memoryOptimizer.getPooledBuffer(
@@ -204,7 +206,7 @@ public struct PLDATransform {
         )
         let options = MLPredictionOptions()
         warmupArray.prefetchToNeuralEngine()
-        _ = try await pldaRhoModel.prediction(from: provider, options: options)
+        _ = try pldaRhoModel.prediction(from: provider, options: options)
     }
 }
 #endif
