@@ -68,10 +68,10 @@ emitting English words inside Spanish (or Italian, German, …) speech.
 
 `.french` is the one exception: it also runs the English function-word
 blocklist (`TdtDecoderV3.applyEnglishBlocklist`, #630). That blocklist is
-scoped to French because its pieces (` so`, ` was`, ` her`, ` and`, …) are
-words or word starts in other languages (#840, #847). On Spanish it turns
-"sociedad" into "suciedad", "hermana" into "armana" and "Washington" into
-"Witthington".
+scoped to French because its pieces (` was`, ` and`, ` will`, …) are words or
+word starts in other languages (#840, #847). Pieces that start French words
+(` so` in "soir", ` not` in "notamment", ` from` in "fromage", …) are left
+out of it (#1301).
 
 Measured on FLEURS es_419 (dev 408 + test 100 clips, v3, macOS 27):
 

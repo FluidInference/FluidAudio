@@ -39,6 +39,9 @@ internal struct TdtDecoderV3: Sendable {
 
     // English-exclusive whole-word token IDs used by applyEnglishBlocklist.
     // Space-prefixed SentencePiece tokens that are essentially impossible in French prose.
+    // The decoder only sees pieces, so a piece that is a French word or starts one must stay
+    // out (#1301): ' so' (soir, soit), ' but' (but, butin), ' we' (week-end), ' not' (notamment),
+    // ' her' (herbe), ' my' (myriade), ' from' (fromage).
     static let englishBlocklistIds: Set<Int> = [
         506, 1502,  // ' the', ' The'
         575, 1976,  // ' and', ' And'
@@ -48,7 +51,6 @@ internal struct TdtDecoderV3: Sendable {
         1050, 7603,  // ' that', ' That'
         1974, 5831,  // ' this', ' This'
         1647,  // ' have'
-        3109,  // ' from'
         924, 4020,  // ' was', ' Was'
         4250,  // ' were'
         1714,  // ' are'
@@ -63,16 +65,10 @@ internal struct TdtDecoderV3: Sendable {
         6843,  // ' where'
         4333,  // ' which'
         4980,  // ' who'
-        1491,  // ' not'
-        3592, 2681,  // ' But', ' but'
-        1960, 547,  // ' So', ' so'
         2336,  // ' It'
-        750, 1842,  // ' we', ' We'
         3285,  // ' our'
         3629,  // ' your'
-        1103,  // ' my'
         4384,  // ' him'
-        1535,  // ' her'
         4421,  // ' them'
         5726,  // ' these'
     ]
