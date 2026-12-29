@@ -205,6 +205,41 @@ final class SpeakerManagerTests: XCTestCase {
         XCTAssertEqual(stored?.duration, 5.0)
     }
 
+    func testInitializeKnownSpeakersDoesNotReuseExistingIds() {
+        var manager = SpeakerManager()
+
+        let first = manager.assignSpeaker(createDistinctEmbedding(pattern: 10), speechDuration: 2.0)
+        XCTAssertEqual(first?.id, "1")
+
+        manager.initializeKnownSpeakers([
+            Speaker(id: "Alice", name: "Alice", currentEmbedding: createDistinctEmbedding(pattern: 20))
+        ])
+
+        // A new voice must get its own ID instead of replacing speaker 1.
+        let second = manager.assignSpeaker(
+            createDistinctEmbedding(pattern: 30), speechDuration: 2.0, speakerThreshold: 0.1)
+        XCTAssertEqual(second?.id, "2")
+        XCTAssertEqual(manager.speakerIds, ["1", "2", "Alice"])
+        XCTAssertEqual(manager.getSpeaker(for: "1")?.currentEmbedding, first?.currentEmbedding)
+    }
+
+    func testInitializeKnownSpeakersResetKeepsPermanentIdReserved() {
+        var manager = SpeakerManager()
+
+        _ = manager.assignSpeaker(createDistinctEmbedding(pattern: 10), speechDuration: 2.0)
+        manager.makeSpeakerPermanent("1")
+
+        manager.initializeKnownSpeakers(
+            [Speaker(id: "Alice", name: "Alice", currentEmbedding: createDistinctEmbedding(pattern: 20))],
+            mode: .reset
+        )
+
+        let second = manager.assignSpeaker(
+            createDistinctEmbedding(pattern: 30), speechDuration: 2.0, speakerThreshold: 0.1)
+        XCTAssertEqual(second?.id, "2")
+        XCTAssertEqual(manager.permanentSpeakerIds, ["1"])
+    }
+
     func testInvalidEmbeddingSize() {
         var manager = SpeakerManager()
 

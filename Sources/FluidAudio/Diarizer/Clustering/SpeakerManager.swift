@@ -67,7 +67,8 @@ public struct SpeakerManager: Sendable {
             self.reset(keepIfPermanent: preserveIfPermanent)
         }
 
-        var maxNumericId = 0
+        // Start from the IDs already in use, so a new speaker never replaces an existing one.
+        var maxNumericId = highestSpeakerId
 
         for speaker in speakers {
             guard speaker.currentEmbedding.count == Self.embeddingSize else {
