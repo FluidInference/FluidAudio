@@ -7,6 +7,22 @@ struct TdtHypothesis {
     var timestamps: [Int] = []
     var tokenDurations: [Int] = []
     var tokenConfidences: [Float] = []
+
+    // Keep the selected token scores for empty-decode recovery, even when a
+    // caller requests the joint's original top-1 scores for reporting.
+    private var languageScoreOverrides: [(index: Int, score: Float)] = []
+
+    mutating func appendConfidence(_ selected: Float, unfiltered: Float?) {
+        if let unfiltered { languageScoreOverrides.append((tokenConfidences.count, unfiltered)) }
+        tokenConfidences.append(selected)
+    }
+
+    var reportedConfidences: [Float] {
+        var result = tokenConfidences
+        for (index, score) in languageScoreOverrides { result[index] = score }
+        return result
+    }
+
     /// Tokens the decoder consumed but did not emit because they fell before
     /// the caller's emission cutoff (a window re-decode of audio previous
     /// windows already covered), with their global frames. Seam reconciliation

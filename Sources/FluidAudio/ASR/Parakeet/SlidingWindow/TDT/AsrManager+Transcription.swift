@@ -28,7 +28,7 @@ extension AsrManager {
             let result = processTranscriptionResult(
                 tokenIds: hypothesis.ySequence,
                 timestamps: hypothesis.timestamps,
-                confidences: hypothesis.tokenConfidences,
+                confidences: hypothesis.reportedConfidences,
                 tokenDurations: hypothesis.tokenDurations,
                 encoderSequenceLength: encoderSequenceLength,
                 audioSampleCount: audioSamples.count,
@@ -854,7 +854,7 @@ extension AsrManager {
 
         var currentTokens = hypothesis.ySequence
         var currentTimestamps = hypothesis.timestamps
-        var currentConfidences = hypothesis.tokenConfidences
+        var currentConfidences = hypothesis.reportedConfidences
         var effectivePrevious = previousTokens
         var effectivePreviousTimestamps = previousTokenTimestamps
         var droppedPrevious = 0

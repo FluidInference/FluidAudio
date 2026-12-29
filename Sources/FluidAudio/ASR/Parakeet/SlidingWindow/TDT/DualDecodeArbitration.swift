@@ -106,7 +106,7 @@ extension ChunkProcessor {
 
         // Chunk 0 boundary is start=0 in all paths and warmup never applies.
         let chunk0Decision = pathAStartsDecisions[0]
-        let chunk0Tokens = try await decodeOneChunk(
+        let (chunk0Tokens, _) = try await decodeOneChunk(
             chunkStart: chunk0Decision.start,
             chunkIndex: 0,
             chunkSamples: chunkSamples,
@@ -136,7 +136,7 @@ extension ChunkProcessor {
                 try Task.checkCancellation()
 
                 let pathADecision = pathAStartsDecisions[chunkIndex]
-                let pathATokens = try await decodeOneChunk(
+                let (pathATokens, pathAScores) = try await decodeOneChunk(
                     chunkStart: pathADecision.start,
                     chunkIndex: chunkIndex,
                     chunkSamples: chunkSamples,
@@ -148,7 +148,7 @@ extension ChunkProcessor {
                     language: language
                 )
                 pathAProbeOutputs.append(pathATokens)
-                for token in pathATokens { pathAConfSum += token.confidence }
+                for score in pathAScores { pathAConfSum += score }
                 pathATokenCount += pathATokens.count
 
                 if chunkIndex < pathBCount {
@@ -158,10 +158,10 @@ extension ChunkProcessor {
                         ? min(config.pathBWarmupSamples, pathBDecision.start) : 0
                     if pathBDecision.start == pathADecision.start && warmupSamplesForB == 0 {
                         pathBProbeOutputs.append(pathATokens)
-                        for token in pathATokens { pathBConfSum += token.confidence }
+                        for score in pathAScores { pathBConfSum += score }
                         pathBTokenCount += pathATokens.count
                     } else {
-                        let pathBTokens = try await decodeOneChunk(
+                        let (pathBTokens, pathBScores) = try await decodeOneChunk(
                             chunkStart: pathBDecision.start,
                             chunkIndex: chunkIndex,
                             chunkSamples: chunkSamples,
@@ -173,12 +173,12 @@ extension ChunkProcessor {
                             language: language
                         )
                         pathBProbeOutputs.append(pathBTokens)
-                        for token in pathBTokens { pathBConfSum += token.confidence }
+                        for score in pathBScores { pathBConfSum += score }
                         pathBTokenCount += pathBTokens.count
                     }
                 } else {
                     pathBProbeOutputs.append(pathATokens)
-                    for token in pathATokens { pathBConfSum += token.confidence }
+                    for score in pathAScores { pathBConfSum += score }
                     pathBTokenCount += pathATokens.count
                 }
 
@@ -186,10 +186,10 @@ extension ChunkProcessor {
                     let pathCDecision = pathCStartsDecisions[chunkIndex]
                     if pathCDecision.start == pathADecision.start {
                         pathCProbeOutputs.append(pathATokens)
-                        for token in pathATokens { pathCConfSum += token.confidence }
+                        for score in pathAScores { pathCConfSum += score }
                         pathCTokenCount += pathATokens.count
                     } else {
-                        let pathCTokens = try await decodeOneChunk(
+                        let (pathCTokens, pathCScores) = try await decodeOneChunk(
                             chunkStart: pathCDecision.start,
                             chunkIndex: chunkIndex,
                             chunkSamples: chunkSamples,
@@ -201,12 +201,12 @@ extension ChunkProcessor {
                             language: language
                         )
                         pathCProbeOutputs.append(pathCTokens)
-                        for token in pathCTokens { pathCConfSum += token.confidence }
+                        for score in pathCScores { pathCConfSum += score }
                         pathCTokenCount += pathCTokens.count
                     }
                 } else {
                     pathCProbeOutputs.append(pathATokens)
-                    for token in pathATokens { pathCConfSum += token.confidence }
+                    for score in pathAScores { pathCConfSum += score }
                     pathCTokenCount += pathATokens.count
                 }
             }
@@ -331,7 +331,7 @@ extension ChunkProcessor {
                     usePathB && decision.useWarmupPrefix
                     ? min(config.pathBWarmupSamples, decision.start) : 0
 
-                let tokens = try await decodeOneChunk(
+                let (tokens, _) = try await decodeOneChunk(
                     chunkStart: decision.start,
                     chunkIndex: chunkIndex,
                     chunkSamples: chunkSamples,
@@ -467,12 +467,12 @@ extension ChunkProcessor {
         decoderLayers: Int,
         maxModelSamples: Int,
         language: Language?
-    ) async throws -> [TokenWindow] {
+    ) async throws -> (tokens: [TokenWindow], selectedConfidences: [Float]) {
         let layout = dualWindowLayout(
             chunkStart: chunkStart, chunkSamples: chunkSamples,
             warmupSamples: requestedWarmupSamples, speechEndSamples: speechEndSamples)
         if layout.isEmpty {
-            return []
+            return ([], [])
         }
 
         let contextSamples = 0
@@ -481,36 +481,20 @@ extension ChunkProcessor {
         let emitTokensAfterFrame =
             layout.warmupSamples > 0 ? chunkStart / ASRConstants.samplesPerEncoderFrame : nil
 
-        let (windowTokens, windowTimestamps, windowConfidences, windowDurations) =
-            try await Self.transcribeChunk(
-                samples: chunkSamplesArray,
-                contextSamples: contextSamples,
-                chunkStart: layout.chunkStartOffset,
-                isLastChunk: layout.isLastChunk,
-                using: manager,
-                decoderLayers: decoderLayers,
-                maxModelSamples: maxModelSamples,
-                language: language,
-                emitTokensAfterFrame: emitTokensAfterFrame,
-                initialTimeIndexOverride: emitTokensAfterFrame == nil ? nil : 0,
-                reuse: reuse
-            )
+        let decoded = try await Self.transcribeChunk(
+            samples: chunkSamplesArray,
+            contextSamples: contextSamples,
+            chunkStart: layout.chunkStartOffset,
+            isLastChunk: layout.isLastChunk,
+            using: manager,
+            decoderLayers: decoderLayers,
+            maxModelSamples: maxModelSamples,
+            language: language,
+            emitTokensAfterFrame: emitTokensAfterFrame,
+            initialTimeIndexOverride: emitTokensAfterFrame == nil ? nil : 0,
+            reuse: reuse
+        )
 
-        guard
-            windowTokens.count == windowTimestamps.count
-                && windowTokens.count == windowConfidences.count
-        else {
-            throw ASRError.processingFailed("Token, timestamp, and confidence arrays are misaligned")
-        }
-
-        let durations =
-            windowDurations.count == windowTokens.count
-            ? windowDurations : Array(repeating: 0, count: windowTokens.count)
-
-        return zip(
-            zip(zip(windowTokens, windowTimestamps), windowConfidences), durations
-        ).map {
-            (token: $0.0.0.0, timestamp: $0.0.0.1, confidence: $0.0.1, duration: $0.1)
-        }
+        return (try decoded.outputTokens(), decoded.selectedConfidences)
     }
 }

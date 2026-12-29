@@ -91,6 +91,52 @@ final class BatchWindowReuseContextTests: XCTestCase {
         await manager.cleanup()
     }
 
+    func testLanguageHintConfidenceDoesNotLeakAcrossManagers() async throws {
+        let samples = Array(try loadSpeech().prefix(ASRConstants.maxModelSamples))
+        let models = try await AsrModels.downloadAndLoad(version: .v3)
+        let reuse = BatchWindowReuseContext()
+        func decode(_ mode: TdtConfig.LanguageHintConfidence) async throws -> (tokens: [Int], scores: [Float]) {
+            let config = ASRConfig(tdtConfig: TdtConfig(languageHintConfidence: mode))
+            let manager = AsrManager(config: config, models: models)
+            // A conflicting script makes this recorded English fixture exercise substitutions.
+            let result = try await ChunkProcessor.transcribeChunk(
+                samples: samples, contextSamples: 0, chunkStart: 0, isLastChunk: true,
+                using: manager, decoderLayers: AsrModelVersion.v3.decoderLayers,
+                maxModelSamples: ASRConstants.maxModelSamples, language: .russian, reuse: reuse.cache)
+            return (result.tokens, result.confidences)
+        }
+
+        let selected = try await decode(.filtered)
+        let original = try await decode(.unfilteredTop1)
+        let again = try await decode(.filtered)
+        XCTAssertEqual(original.tokens, selected.tokens)
+        XCTAssertNotEqual(original.scores, selected.scores)
+        XCTAssertEqual(again.scores, selected.scores)
+        let stats = await reuse.statistics()
+        XCTAssertEqual(stats.misses, 2)
+        XCTAssertEqual(stats.hits, 1)
+    }
+
+    func testLanguageHintConfidenceDoesNotChangeSeamRecovery() async throws {
+        let samples = try loadSpeech()
+        let models = try await AsrModels.downloadAndLoad(version: .v3)
+        func transcribe(_ mode: TdtConfig.LanguageHintConfidence) async throws -> ASRResult {
+            let config = ASRConfig(tdtConfig: TdtConfig(languageHintConfidence: mode))
+            let manager = AsrManager(config: config, models: models)
+            var state = try TdtDecoderState()
+            return try await manager.transcribe(samples, decoderState: &state, language: .russian)
+        }
+
+        // Passing the original top-1 scores to seam repair admits a spurious
+        // splice near 16s on this recording with a conflicting hint.
+        let selected = try await transcribe(.filtered)
+        let original = try await transcribe(.unfilteredTop1)
+        XCTAssertEqual(original.text, selected.text)
+        XCTAssertEqual(original.tokenTimings?.map(\.tokenId), selected.tokenTimings?.map(\.tokenId))
+        XCTAssertEqual(original.tokenTimings?.map(\.startTime), selected.tokenTimings?.map(\.startTime))
+        XCTAssertNotEqual(original.confidence, selected.confidence)
+    }
+
     /// The context is keyed by the loaded encoder: the same window decoded by another
     /// model set is never answered from the first one's result.
     func testAContextDoesNotReuseAcrossModels() async throws {

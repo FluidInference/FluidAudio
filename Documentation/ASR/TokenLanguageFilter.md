@@ -191,6 +191,27 @@ For K=64 on an 8k-token vocab it's a reasonable proxy when the model is
 confident, but it should not be treated as a drop-in full-vocabulary
 probability.
 
+### Reporting confidence with a language hint
+
+When a Parakeet v3 language hint replaces a token, the default
+`.filtered` mode reports the replacement's share of the top-K softmax.
+An excluded script can still take most of that mass. To report the
+model's original top-1 probability at that step instead, use
+
+```swift
+let config = ASRConfig(tdtConfig: TdtConfig(languageHintConfidence: .unfilteredTop1))
+let manager = AsrManager(config: config)
+```
+
+This affects `TokenTiming.confidence` and the aggregate `ASRResult.confidence`.
+The original score belongs to the model's preferred token, which can differ
+from the one you see. A conflicting language hint can give a wrong token a
+high score. Use this mode only when the hint is reliable.
+
+Token selection, recovery and chunk arbitration keep using the selected
+token's score. Decoding without a hint and replacements made by vocabulary
+biasing or the English blocklist retain their usual scores.
+
 ## Edge cases handled
 
 - **`-∞` logit survives argmax.** The sentinel `bestLogit = -.infinity`

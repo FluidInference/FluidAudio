@@ -8,6 +8,32 @@ struct ChunkProcessor {
 
     private let logger = AppLogger(category: "ChunkProcessor")
     typealias TokenWindow = (token: Int, timestamp: Int, confidence: Float, duration: Int)
+
+    /// Arbitration and seam repair evaluate the emitted tokens, even when a
+    /// caller asks to see the original joint probabilities in the result.
+    struct DecodedWindow: Sendable {
+        let tokens: [Int]
+        let timestamps: [Int]
+        let confidences: [Float]
+        let selectedConfidences: [Float]
+        let durations: [Int]
+
+        static let empty = DecodedWindow(
+            tokens: [], timestamps: [], confidences: [], selectedConfidences: [], durations: [])
+
+        func outputTokens() throws -> [TokenWindow] {
+            guard tokens.count == timestamps.count, tokens.count == confidences.count,
+                tokens.count == selectedConfidences.count
+            else {
+                throw ASRError.processingFailed("Token, timestamp, and confidence arrays are misaligned")
+            }
+            let hasDurations = durations.count == tokens.count
+            return tokens.indices.map { i in
+                (tokens[i], timestamps[i], confidences[i], hasDurations ? durations[i] : 0)
+            }
+        }
+    }
+
     private struct TaskResult: Sendable {
         let index: Int
         let tokens: [TokenWindow]
@@ -921,46 +947,27 @@ struct ChunkProcessor {
                 let worker = workers[workerIndex]
 
                 group.addTask {
-                    let (windowTokens, windowTimestamps, windowConfidences, windowDurations) =
-                        try await Self
-                        .transcribeChunk(
-                            samples: chunkSamplesArray,
-                            contextSamples: window.contextSamples,
-                            chunkStart: window.chunkStartOffset,
+                    let decoded = try await Self.transcribeChunk(
+                        samples: chunkSamplesArray,
+                        contextSamples: window.contextSamples,
+                        chunkStart: window.chunkStartOffset,
+                        isLastChunk: window.isLastChunk,
+                        flushPendingTokens: Self.flushesPendingTokens(
                             isLastChunk: window.isLastChunk,
-                            flushPendingTokens: Self.flushesPendingTokens(
-                                isLastChunk: window.isLastChunk,
-                                modelVersion: modelVersion,
-                                quietTail: flushRmsThreshold.map {
-                                    Self.hasQuietTail(chunkSamplesArray, rmsThreshold: $0)
-                                } ?? false),
-                            using: worker,
-                            decoderLayers: decoderLayers,
-                            maxModelSamples: maxModelSamples,
-                            language: language,
-                            emitTokensAfterFrame: window.emitTokensAfterFrame,
-                            initialTimeIndexOverride: window.emitTokensAfterFrame == nil ? nil : 0,
-                            reuse: reuse
-                        )
+                            modelVersion: modelVersion,
+                            quietTail: flushRmsThreshold.map {
+                                Self.hasQuietTail(chunkSamplesArray, rmsThreshold: $0)
+                            } ?? false),
+                        using: worker,
+                        decoderLayers: decoderLayers,
+                        maxModelSamples: maxModelSamples,
+                        language: language,
+                        emitTokensAfterFrame: window.emitTokensAfterFrame,
+                        initialTimeIndexOverride: window.emitTokensAfterFrame == nil ? nil : 0,
+                        reuse: reuse
+                    )
 
-                    guard
-                        windowTokens.count == windowTimestamps.count
-                            && windowTokens.count == windowConfidences.count
-                    else {
-                        throw ASRError.processingFailed("Token, timestamp, and confidence arrays are misaligned")
-                    }
-
-                    let durations =
-                        windowDurations.count == windowTokens.count
-                        ? windowDurations : Array(repeating: 0, count: windowTokens.count)
-
-                    let windowData: [TokenWindow] = zip(
-                        zip(zip(windowTokens, windowTimestamps), windowConfidences), durations
-                    ).map {
-                        (token: $0.0.0.0, timestamp: $0.0.0.1, confidence: $0.0.1, duration: $0.1)
-                    }
-
-                    return TaskResult(index: window.index, tokens: windowData, workerIndex: workerIndex)
+                    return TaskResult(index: window.index, tokens: try decoded.outputTokens(), workerIndex: workerIndex)
                 }
                 inFlight += 1
 
@@ -1108,8 +1115,8 @@ struct ChunkProcessor {
         emitTokensAfterFrame: Int? = nil,
         initialTimeIndexOverride: Int? = nil,
         reuse: BatchWindowReuseCache? = nil
-    ) async throws -> (tokens: [Int], timestamps: [Int], confidences: [Float], durations: [Int]) {
-        guard !samples.isEmpty else { return ([], [], [], []) }
+    ) async throws -> DecodedWindow {
+        guard !samples.isEmpty else { return .empty }
         try Task.checkCancellation()
         // Keyed by the loaded encoder too: a context passed after a model reload never matches.
         // Decode-time vocabulary biasing changes the tokens but not the key, so it bypasses reuse.
@@ -1121,11 +1128,12 @@ struct ChunkProcessor {
                 model: encoder, samples: samples, contextSamples: contextSamples,
                 chunkStart: chunkStart, isLastChunk: isLastChunk, flushPendingTokens: flushPendingTokens,
                 maxModelSamples: maxModelSamples, language: language,
+                languageHintConfidence: manager.config.tdtConfig.languageHintConfidence,
                 emitTokensAfterFrame: emitTokensAfterFrame, initialTimeIndex: initialTimeIndexOverride)
         }
         if let cache, let key, let value = await cache.value(for: key) {
             try Task.checkCancellation()
-            return (value.tokens, value.timestamps, value.confidences, value.durations)
+            return value
         }
 
         // Each window starts with fresh decoder state. Cache hits need no Core ML arrays.
@@ -1160,17 +1168,18 @@ struct ChunkProcessor {
         // An empty decode is still a successful result for this exact window.
         let value: BatchWindowReuseCache.Value
         if hypothesis.isEmpty || encoderSequenceLength == 0 {
-            value = .init(tokens: [], timestamps: [], confidences: [], durations: [])
+            value = .empty
         } else {
             value = .init(
                 tokens: hypothesis.ySequence, timestamps: hypothesis.timestamps,
-                confidences: hypothesis.tokenConfidences, durations: hypothesis.tokenDurations)
+                confidences: hypothesis.reportedConfidences, selectedConfidences: hypothesis.tokenConfidences,
+                durations: hypothesis.tokenDurations)
         }
         if let cache, let key {
             await cache.store(value, for: key)
         }
 
-        return (value.tokens, value.timestamps, value.confidences, value.durations)
+        return value
     }
 
     /// Token IDs that may safely start a seam splice: word-initial (`▁`) or
@@ -2354,43 +2363,45 @@ struct ChunkProcessor {
         reuse: BatchWindowReuseCache?
     ) async throws -> [TokenWindow] {
         for placement in probe.placements {
-            let (windowTokens, windowTimestamps, windowConfidences, windowDurations) =
-                try await transcribeChunk(
-                    samples: placement.audio,
-                    contextSamples: 0,
-                    chunkStart: placement.start,
-                    isLastChunk: placement.isLastChunk,
-                    using: manager,
-                    decoderLayers: decoderLayers,
-                    maxModelSamples: maxModelSamples,
-                    language: language,
-                    reuse: reuse
-                )
-
-            guard windowTokens.count == windowTimestamps.count,
-                windowTokens.count == windowConfidences.count
-            else { continue }
-            let durations =
-                windowDurations.count == windowTokens.count
-                ? windowDurations : Array(repeating: 0, count: windowTokens.count)
-
-            let candidate = spliceCandidate(
-                windowTokens: windowTokens,
-                windowTimestamps: windowTimestamps,
-                windowConfidences: windowConfidences,
-                windowDurations: durations,
-                gapStartFrame: probe.gapStartFrame,
-                gapEndFrame: probe.gapEndFrame,
-                leadWord: probe.leadWord,
-                tailWord: probe.tailWord,
-                gapEndsAtPunctuation: probe.gapEndsAtPunctuation,
-                windowCutsSpeech: probe.tailWord == nil && !placement.isLastChunk,
-                spliceSafeTokenIds: spliceSafeTokenIds,
-                vocabulary: vocabulary
+            let decoded = try await transcribeChunk(
+                samples: placement.audio,
+                contextSamples: 0,
+                chunkStart: placement.start,
+                isLastChunk: placement.isLastChunk,
+                using: manager,
+                decoderLayers: decoderLayers,
+                maxModelSamples: maxModelSamples,
+                language: language,
+                reuse: reuse
             )
-            // A low-confidence candidate is a hallucination over noise, not
-            // a recovery; try the next placement.
-            if !candidate.isEmpty, isConfidentSplice(candidate) { return candidate }
+
+            let count = decoded.tokens.count
+            guard count == decoded.timestamps.count, count == decoded.selectedConfidences.count,
+                count == decoded.confidences.count
+            else { continue }
+            let durations = decoded.durations.count == count ? decoded.durations : Array(repeating: 0, count: count)
+
+            func splice(_ scores: [Float]) -> [TokenWindow] {
+                spliceCandidate(
+                    windowTokens: decoded.tokens,
+                    windowTimestamps: decoded.timestamps,
+                    windowConfidences: scores,
+                    windowDurations: durations,
+                    gapStartFrame: probe.gapStartFrame,
+                    gapEndFrame: probe.gapEndFrame,
+                    leadWord: probe.leadWord,
+                    tailWord: probe.tailWord,
+                    gapEndsAtPunctuation: probe.gapEndsAtPunctuation,
+                    windowCutsSpeech: probe.tailWord == nil && !placement.isLastChunk,
+                    spliceSafeTokenIds: spliceSafeTokenIds,
+                    vocabulary: vocabulary
+                )
+            }
+
+            // A high score for an excluded token must not admit a low-confidence splice.
+            let candidate = splice(decoded.selectedConfidences)
+            guard !candidate.isEmpty, isConfidentSplice(candidate) else { continue }
+            return decoded.confidences == decoded.selectedConfidences ? candidate : splice(decoded.confidences)
         }
         return []
     }

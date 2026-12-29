@@ -1,4 +1,14 @@
 public struct TdtConfig: Sendable {
+    /// Score reported for Parakeet v3 tokens replaced by the language hint.
+    public enum LanguageHintConfidence: Hashable, Sendable {
+        /// The replacement token's share of the top-K softmax, including other scripts.
+        case filtered
+        /// The original top-1 probability over the full vocabulary at this step.
+        /// A conflicting hint can produce an incorrect token with a high score.
+        case unfilteredTop1
+    }
+
+    public let languageHintConfidence: LanguageHintConfidence
     public let includeTokenDuration: Bool
     public let maxSymbolsPerStep: Int
     public let durationBins: [Int]
@@ -22,8 +32,10 @@ public struct TdtConfig: Sendable {
         // Increased to 150 for 11.2s center chunks (~40 words * 2-3 tokens/word + buffer)
         maxTokensPerChunk: Int = 150,
         // Number of consecutive blanks to trigger early termination in last chunk
-        consecutiveBlankLimit: Int = 5
+        consecutiveBlankLimit: Int = 5,
+        languageHintConfidence: LanguageHintConfidence = .filtered
     ) {
+        self.languageHintConfidence = languageHintConfidence
         self.includeTokenDuration = includeTokenDuration
         self.maxSymbolsPerStep = maxSymbolsPerStep
         self.durationBins = durationBins
