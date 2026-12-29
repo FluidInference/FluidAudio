@@ -49,12 +49,14 @@ internal actor BatchWindowReuseCache {
         let flushPendingTokens: Bool?
         let maxModelSamples: Int
         let language: String?
+        let languageHintConfidence: TdtConfig.LanguageHintConfidence
         let emitTokensAfterFrame: Int?
         let initialTimeIndex: Int?
 
         init(
             model: ObjectIdentifier, samples: [Float], contextSamples: Int, chunkStart: Int, isLastChunk: Bool,
             flushPendingTokens: Bool?, maxModelSamples: Int, language: Language?,
+            languageHintConfidence: TdtConfig.LanguageHintConfidence,
             emitTokensAfterFrame: Int?, initialTimeIndex: Int?
         ) {
             self.model = model
@@ -65,17 +67,13 @@ internal actor BatchWindowReuseCache {
             self.flushPendingTokens = flushPendingTokens
             self.maxModelSamples = maxModelSamples
             self.language = language?.rawValue
+            self.languageHintConfidence = language == nil ? .filtered : languageHintConfidence
             self.emitTokensAfterFrame = emitTokensAfterFrame
             self.initialTimeIndex = initialTimeIndex
         }
     }
 
-    internal struct Value: Sendable {
-        let tokens: [Int]
-        let timestamps: [Int]
-        let confidences: [Float]
-        let durations: [Int]
-    }
+    typealias Value = ChunkProcessor.DecodedWindow
 
     private let maximumEntries: Int
     private var values: [Key: Value] = [:]

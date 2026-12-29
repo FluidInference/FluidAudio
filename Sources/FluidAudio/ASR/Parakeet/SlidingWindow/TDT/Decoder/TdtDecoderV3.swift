@@ -291,20 +291,10 @@ internal struct TdtDecoderV3: Sendable {
             )
 
             // Predict token (what to emit) and duration (how many frames to skip)
-            label = decision.token
-            var score = TdtDurationMapping.clampProbability(decision.probability)
-
             let blankId = config.tdtConfig.blankId  // 8192 for v3 models
-
-            Self.tokenLanguageFilter(
-                label: &label,
-                score: &score,
-                topKIds: decision.topKIds,
-                topKLogits: decision.topKLogits,
-                language: language,
-                vocabulary: vocabulary,
-                blankId: blankId
-            )
+            var filtered = tokenLanguageFilter(decision, language: language, vocabulary: vocabulary)
+            label = filtered.token
+            var score = filtered.score
             if Self.englishBlocklistApplies(to: language),
                 let ids = decision.topKIds, let logits = decision.topKLogits, let vocab = vocabulary
             {
@@ -386,18 +376,9 @@ internal struct TdtDecoderV3: Sendable {
                     needsTopK: needsTopK
                 )
 
-                label = innerDecision.token
-                score = TdtDurationMapping.clampProbability(innerDecision.probability)
-
-                Self.tokenLanguageFilter(
-                    label: &label,
-                    score: &score,
-                    topKIds: innerDecision.topKIds,
-                    topKLogits: innerDecision.topKLogits,
-                    language: language,
-                    vocabulary: vocabulary,
-                    blankId: blankId
-                )
+                filtered = tokenLanguageFilter(innerDecision, language: language, vocabulary: vocabulary)
+                label = filtered.token
+                score = filtered.score
                 if Self.englishBlocklistApplies(to: language),
                     let ids = innerDecision.topKIds, let logits = innerDecision.topKLogits,
                     let vocab = vocabulary
@@ -448,7 +429,9 @@ internal struct TdtDecoderV3: Sendable {
                     hypothesis.ySequence.append(label)
                     hypothesis.score += score
                     hypothesis.timestamps.append(emissionTimestamp)
-                    hypothesis.tokenConfidences.append(score)
+                    // A later blocklist or vocabulary decision owns its own score.
+                    hypothesis.appendConfidence(
+                        score, unfiltered: filtered.token == label ? filtered.originalScore : nil)
                     hypothesis.tokenDurations.append(duration)
                 } else {
                     hypothesis.suppressedTokens.append(label)
@@ -760,40 +743,25 @@ internal struct TdtDecoderV3: Sendable {
         score = sumExp > 0 ? expf(bestLogit - maxLogit) / sumExp : 0
     }
 
-    /// Replace `label`/`score` with the best right-language top-K candidate
-    /// when the joint's top-1 token is in the wrong language for `language`.
-    /// No-op when inputs are missing or the prediction is already right.
-    ///
-    /// Blanks are excluded from replacement — substituting silence via top-K
-    /// would hallucinate speech, and some vocabs map blankId to an empty string
-    /// which would otherwise slip through the `!matches(...)` guard.
-    private static func tokenLanguageFilter(
-        label: inout Int,
-        score: inout Float,
-        topKIds: [Int]?,
-        topKLogits: [Float]?,
-        language: Language?,
-        vocabulary: [Int: String]?,
-        blankId: Int
-    ) {
-        guard label != blankId,
-            let language = language,
-            let vocab = vocabulary,
-            let topKIds = topKIds,
-            let topKLogits = topKLogits,
-            !topKIds.isEmpty,
-            let tokenText = vocab[label],
-            !TokenLanguageFilter.matches(tokenText, language: language),
+    /// Select the highest-logit candidate in the requested script. A blank
+    /// must never turn into speech, even if the vocabulary maps it to "".
+    /// Preserve the selected score for recovery and optionally report the
+    /// full-vocabulary top-1 score for this step (#1310).
+    func tokenLanguageFilter(
+        _ decision: TdtJointDecision, language: Language?, vocabulary: [Int: String]?
+    ) -> (token: Int, score: Float, originalScore: Float?) {
+        let score = TdtDurationMapping.clampProbability(decision.probability)
+        guard decision.token != config.tdtConfig.blankId,
+            let language, let vocabulary,
+            let ids = decision.topKIds, let logits = decision.topKLogits,
+            let text = vocabulary[decision.token],
+            !TokenLanguageFilter.matches(text, language: language),
             let filtered = TokenLanguageFilter.filterTopK(
-                topKIds: topKIds,
-                topKLogits: topKLogits,
-                vocabulary: vocab,
-                language: language
-            )
-        else { return }
+                topKIds: ids, topKLogits: logits, vocabulary: vocabulary, language: language)
+        else { return (decision.token, score, nil) }
 
-        label = filtered.tokenId
-        score = TdtDurationMapping.clampProbability(filtered.probability)
+        let original = config.tdtConfig.languageHintConfidence == .unfilteredTop1 ? score : nil
+        return (filtered.tokenId, TdtDurationMapping.clampProbability(filtered.probability), original)
     }
 
     internal func extractEncoderTimeStep(
