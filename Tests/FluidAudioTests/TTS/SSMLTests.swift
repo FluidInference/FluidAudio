@@ -156,6 +156,27 @@ final class SSMLTests: XCTestCase {
         XCTAssertEqual(result, "one million")
     }
 
+    func testInterpretCardinalDecimal() {
+        let expected = [
+            "3.14": "three point one four",
+            "0.5": "zero point five",
+            ".5": "zero point five",
+            "-0.5": "minus zero point five",
+            "1,234.05": "one thousand two hundred thirty-four point zero five",
+        ]
+        for (content, spoken) in expected {
+            XCTAssertEqual(
+                SayAsInterpreter.interpret(content: content, interpretAs: "cardinal", format: nil), spoken)
+        }
+    }
+
+    func testInterpretCardinalPeriodThatIsNotADecimalPoint() {
+        XCTAssertEqual(SayAsInterpreter.interpret(content: "26.", interpretAs: "cardinal", format: nil), "twenty-six")
+        XCTAssertEqual(SayAsInterpreter.interpret(content: "No. 5", interpretAs: "cardinal", format: nil), "five")
+        XCTAssertEqual(
+            SayAsInterpreter.interpret(content: "1.000.000", interpretAs: "cardinal", format: nil), "one million")
+    }
+
     func testInterpretOrdinalFirst() {
         let result = SayAsInterpreter.interpret(content: "1", interpretAs: "ordinal", format: nil)
         XCTAssertEqual(result, "first")
@@ -599,6 +620,13 @@ final class SSMLTests: XCTestCase {
     func testOrdinal111() {
         let result = SayAsInterpreter.interpret(content: "111", interpretAs: "ordinal", format: nil)
         XCTAssertTrue(result.contains("eleventh") || result.contains("hundred"))
+    }
+
+    func testOrdinalEndingInTwelve() {
+        XCTAssertEqual(
+            SayAsInterpreter.interpret(content: "112", interpretAs: "ordinal", format: nil), "one hundred twelfth")
+        XCTAssertEqual(
+            SayAsInterpreter.interpret(content: "1012", interpretAs: "ordinal", format: nil), "one thousand twelfth")
     }
 
     func testOrdinal1000() {
