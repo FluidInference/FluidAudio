@@ -1,3 +1,4 @@
+import CoreML
 import Foundation
 import XCTest
 
@@ -59,6 +60,63 @@ final class AsrModelsLocalTests: XCTestCase {
             XCTAssertEqual(name, "parakeet_vocab.json")
             XCTAssertEqual(location, directory.appendingPathComponent(name))
         }
+    }
+
+    func testPreprocessorComputeUnitsFollowTheFusedEncoderOnly() {
+        for requested: MLComputeUnits in [.cpuOnly, .cpuAndGPU, .cpuAndNeuralEngine, .all] {
+            XCTAssertEqual(
+                AsrModels.resolvedPreprocessorComputeUnits(
+                    for: .tdtCtc110m, configuration: .cpuAndNeuralEngine, requested: requested), requested)
+            XCTAssertEqual(
+                AsrModels.resolvedPreprocessorComputeUnits(
+                    for: .v2, configuration: .cpuAndNeuralEngine, requested: requested), .cpuOnly)
+            XCTAssertEqual(
+                AsrModels.resolvedPreprocessorComputeUnits(
+                    for: .v3, configuration: .cpuAndNeuralEngine, requested: requested), .cpuOnly)
+        }
+        XCTAssertEqual(
+            AsrModels.resolvedPreprocessorComputeUnits(for: .tdtCtc110m, configuration: .cpuOnly), .cpuOnly)
+        XCTAssertEqual(
+            AsrModels.resolvedPreprocessorComputeUnits(for: .tdtCtc110m, configuration: .cpuAndNeuralEngine),
+            .cpuAndNeuralEngine)
+    }
+
+    /// The fused 110m preprocessor is also the encoder. Use published CoreML weights
+    /// and the public JFK speech fixture from issue #1316 to exercise both loading paths.
+    func testFusedEncoderPlacementWithPublishedModel() async throws {
+        let environment = ProcessInfo.processInfo.environment
+        guard let modelDirectory = environment["FLUIDAUDIO_TDT110M_MODELS"],
+            let audio = environment["FLUIDAUDIO_TDT110M_AUDIO"]
+        else { throw XCTSkip("Set FLUIDAUDIO_TDT110M_MODELS and FLUIDAUDIO_TDT110M_AUDIO") }
+        let directory = URL(fileURLWithPath: modelDirectory)
+        guard directory.lastPathComponent == Repo.parakeetTdtCtc110m.folderName else {
+            XCTFail("FLUIDAUDIO_TDT110M_MODELS must end in \(Repo.parakeetTdtCtc110m.folderName)")
+            return
+        }
+        let config = AsrModels.defaultConfiguration()
+        let samples = try AudioConverter().resampleAudioFile(URL(fileURLWithPath: audio))
+        let expected = "my fellow americans"
+
+        for requested: MLComputeUnits in [.cpuOnly, .cpuAndGPU, .all] {
+            let local = try AsrModels.loadLocal(
+                from: directory, version: .tdtCtc110m, configuration: config, encoderComputeUnits: requested)
+            XCTAssertNil(local.encoder)
+            XCTAssertEqual(local.preprocessor.configuration.computeUnits, requested)
+            XCTAssertEqual(local.decoder.configuration.computeUnits, config.computeUnits)
+            XCTAssertEqual(local.joint.configuration.computeUnits, config.computeUnits)
+
+            let managed = try await AsrModels.load(
+                from: directory, configuration: config, version: .tdtCtc110m, encoderComputeUnits: requested)
+            XCTAssertEqual(managed.preprocessor.configuration.computeUnits, requested)
+            XCTAssertEqual(managed.decoder.configuration.computeUnits, config.computeUnits)
+            XCTAssertEqual(managed.joint.configuration.computeUnits, config.computeUnits)
+            let manager = AsrManager(config: .default, models: managed)
+            var state = TdtDecoderState.make(decoderLayers: await manager.decoderLayerCount)
+            let result = try await manager.transcribe(samples, decoderState: &state)
+            XCTAssertTrue(result.text.lowercased().contains(expected), result.text)
+        }
+        let defaults = try AsrModels.loadLocal(from: directory, version: .tdtCtc110m, configuration: config)
+        XCTAssertEqual(defaults.preprocessor.configuration.computeUnits, config.computeUnits)
     }
 
     /// Opt in with a real, compiled Orukeet bundle and a mono 16 kHz recording.
