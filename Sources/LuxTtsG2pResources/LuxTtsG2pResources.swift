@@ -1,7 +1,7 @@
 import Foundation
 
 /// Bundled LuxTTS English G2P lexicon + aux tables. A separate SwiftPM target so
-/// the resource bundle is only linked when the `TTS` trait is enabled (#990).
+/// the resource bundle is only linked when the `LuxTTS` trait is enabled.
 /// CocoaPods compiles this file into the FluidAudio pod and ships the same files
 /// as the `LuxTtsG2pResources` resource bundle.
 public enum LuxTtsG2pResources {

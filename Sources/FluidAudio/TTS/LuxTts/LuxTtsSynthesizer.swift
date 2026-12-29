@@ -1,4 +1,4 @@
-#if TTS
+#if LuxTTS
 import Accelerate
 @preconcurrency import CoreML
 import Foundation

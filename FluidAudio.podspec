@@ -24,7 +24,7 @@ Pod::Spec.new do |spec|
     'DEFINES_MODULE' => 'YES',
     # SwiftPM trait flags (#990). CocoaPods has no trait support, so the pod always
     # builds every subsystem; the LuxTTS G2P resources ship as a resource bundle below.
-    'SWIFT_ACTIVE_COMPILATION_CONDITIONS' => '$(inherited) TTS Diarizer',
+    'SWIFT_ACTIVE_COMPILATION_CONDITIONS' => '$(inherited) TTS LuxTTS Diarizer',
     'ARCHS[sdk=macosx*]' => 'arm64',
     'EXCLUDED_ARCHS[sdk=macosx*]' => 'x86_64',
     'ARCHS[sdk=iphonesimulator*]' => 'arm64',

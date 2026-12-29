@@ -156,11 +156,12 @@ dependencies: [
 .product(name: "FluidAudio", package: "FluidAudio")
 ```
 
-**Package traits (Swift 6.2+ / Xcode 26+):** all three are on by default. Drop the subsystems an app never reaches to shrink the build:
+**Package traits (Swift 6.2+ / Xcode 26+)** are all on by default. Select the ones your app needs to shrink the build.
 
 | Trait | Covers |
 |-------|--------|
-| `TTS` | All TTS backends plus the ~1 MB LuxTTS G2P resource bundle |
+| `TTS` | Speech synthesis backends such as PocketTTS and Kokoro, excluding LuxTTS |
+| `LuxTTS` | LuxTTS and its ~1 MB G2P resource bundle. Enables `TTS` automatically. |
 | `Diarizer` | Speaker diarization (pyannote, Sortformer, LS-EEND, Nemotron 3) |
 | `NemoTextProcessing` | NeMo text normalization engine, see [PostProcessing.md](Documentation/ASR/PostProcessing.md#opting-out-of-the-engine) |
 
@@ -169,7 +170,9 @@ dependencies: [
 .package(url: "https://github.com/FluidInference/FluidAudio.git", from: "0.17.7", traits: ["Diarizer"])  // + diarization
 ```
 
-`traits: []` turns off all three. Before #990 it only dropped the NeMo engine, so apps that use diarization and pass `traits: []` should switch to `traits: ["Diarizer"]`. Older toolchains always build everything.
+Use `traits: ["TTS"]` for PocketTTS and Parakeet without the LuxTTS resources. To keep NeMo normalization, use `traits: ["TTS", "NemoTextProcessing"]`. If you already list traits explicitly and use LuxTTS, add `"LuxTTS"` to that list. Apps using the defaults need no changes.
+
+`traits: []` turns off all optional subsystems. Before #990 it only dropped the NeMo engine, so apps that use diarization and pass `traits: []` should switch to `traits: ["Diarizer"]`. Older toolchains always build everything.
 
 **CocoaPods:** We recommend using [cocoapods-spm](https://github.com/trinhngocthuyen/cocoapods-spm) for better SPM integration, but if needed, you can also use our podspec: `pod 'FluidAudio', '~> 0.12.4'`
 

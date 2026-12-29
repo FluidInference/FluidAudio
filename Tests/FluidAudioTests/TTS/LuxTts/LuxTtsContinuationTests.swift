@@ -1,3 +1,4 @@
+#if LuxTTS
 import XCTest
 
 @testable import FluidAudio
@@ -253,3 +254,4 @@ final class LuxTtsContinuationTests: XCTestCase {
                 [5, comma, 6, space], pauseTokenIds: [comma], boundaryTokenIds: [space, comma]))
     }
 }
+#endif

@@ -113,12 +113,14 @@ public struct TTS {
         // VectorEstimator build: fp16 | int8/int6/int4 (ANE-bucketed) |
         // dyn-int8/dyn-int6/dyn-int4 (dynamic CPU/GPU). Default int6 (ANE-bucketed).
         var supertonicVE: Supertonic3VectorEstimator = .default
+        #if LuxTTS
         // LuxTTS zero-shot voice-cloning args.
         var luxttsPromptAudioPath: String? = nil
         var luxttsPromptText: String? = nil
         var luxttsSpeed: Float = LuxTtsConstants.defaultSpeed
         var luxttsSeed: UInt64 = LuxTtsConstants.defaultSeed
         var luxttsRedraws: Int = LuxTtsConstants.spuriousPauseRetries
+        #endif
         var neuttsSeed: UInt64 = 1234
         var neuttsEmotion = NeuTtsConstants.defaultEmotion
         var chatterboxSeed: UInt64 = 42
@@ -213,7 +215,11 @@ public struct TTS {
                     case "supertonic3", "supertonic-3", "sup3":
                         backend = .supertonic3
                     case "luxtts", "lux-tts", "lux", "zipvoice":
+                        #if LuxTTS
                         backend = .luxtts
+                        #else
+                        failWithoutLuxTts("--backend \(value)")
+                        #endif
                     case "neutts", "neutts-2e", "neutts2e":
                         backend = .neuTts
                     case "inflect", "inflect-v2":
@@ -276,10 +282,13 @@ public struct TTS {
             case "--speed":
                 if i + 1 < arguments.count, let v = Float(arguments[i + 1]) {
                     supertonicSpeed = v
+                    #if LuxTTS
                     luxttsSpeed = v
+                    #endif
                     paradeeSpeed = v
                     i += 1
                 }
+            #if LuxTTS
             case "--prompt-audio":
                 if i + 1 < arguments.count {
                     luxttsPromptAudioPath = arguments[i + 1]
@@ -295,6 +304,10 @@ public struct TTS {
                     luxttsRedraws = v
                     i += 1
                 }
+            #else
+            case "--prompt-audio", "--prompt-text", "--redraws":
+                failWithoutLuxTts(argument)
+            #endif
             case "--temperature":
                 if i + 1 < arguments.count, let v = Float(arguments[i + 1]) {
                     pocketTemperature = v
@@ -334,7 +347,9 @@ public struct TTS {
                 if i + 1 < arguments.count, let parsed = UInt64(arguments[i + 1]) {
                     styletts2Seed = parsed
                     pocketSeed = parsed
+                    #if LuxTTS
                     luxttsSeed = parsed
+                    #endif
                     neuttsSeed = parsed
                     chatterboxSeed = parsed
                     paradeeSeed = parsed
@@ -502,6 +517,7 @@ public struct TTS {
                 maxChunkLength: supertonicMaxChunkLength,
                 vectorEstimator: supertonicVE,
                 metricsPath: metricsPath, cpuOnly: cpuOnly)
+        #if LuxTTS
         case .luxtts:
             await runLuxTts(
                 text: text, output: output,
@@ -510,6 +526,7 @@ public struct TTS {
                 treatAsPhonemes: treatAsPhonemes,
                 speed: luxttsSpeed, seed: luxttsSeed, redraws: luxttsRedraws,
                 metricsPath: metricsPath)
+        #endif
         case .neuTts:
             await runNeuTts(
                 text: text, output: output, voice: voice,
@@ -700,6 +717,7 @@ public struct TTS {
         }
     }
 
+    #if LuxTTS
     /// Run LuxTTS zero-shot voice cloning. Requires `--prompt-audio`.
     /// Text mode (default): the positional text and `--prompt-text` are
     /// raw English, phonemized in-process (`LuxTtsG2p`). If `--prompt-text`
@@ -865,6 +883,14 @@ public struct TTS {
         logger.info("Prompt transcript: \(transcript)")
         return transcript
     }
+    #else
+    static func failWithoutLuxTts(_ option: String) -> Never {
+        // Write before exiting. Debug builds mirror AppLogger messages asynchronously.
+        let message = "Error: \(option) requires the LuxTTS package trait.\n"
+        try? FileHandle.standardError.write(contentsOf: Data(message.utf8))
+        exit(1)
+    }
+    #endif
 
     /// Run PocketTTS in deterministic-seed mode through the session API,
     /// applying the same de-essing post-processing as the non-seed path.
@@ -1769,6 +1795,28 @@ public struct TTS {
     }
 
     private static func printUsage() {
+        #if LuxTTS
+        let luxBackend = "luxtts, "
+        let luxOptions = """
+
+                                   LuxTTS (zero-shot voice cloning, 48 kHz):
+                                     --prompt-audio <clip.wav>  required — voice prompt (<= 5 s used)
+                                     --prompt-text "…"          prompt transcript (English text); if
+                                                                omitted, the clip is transcribed with
+                                                                Parakeet ASR (downloads ASR models)
+                                     --phonemes                 bypass the built-in G2P: text and
+                                                                --prompt-text are espeak IPA (en-us)
+                                     --speed 1.0                speech-rate divisor (default 1.0)
+                                     --seed N                   flow-matching noise seed (default 42)
+                                     --redraws N                re-draw budget per span for the
+                                                                mid-phrase pause detector (default 3;
+                                                                0 = raw pass for the given seed)
+            """
+        #else
+        let luxBackend = ""
+        let luxOptions = ""
+        #endif
+
         print(
             """
             Usage: fluidaudio tts "text" [--output file.wav] [--voice af_heart] [--metrics metrics.json]
@@ -1777,7 +1825,7 @@ public struct TTS {
               --output, -o         Output WAV path (default: output.wav)
               --voice, -v          Voice name (default: af_heart for KokoroAne, alba for PocketTTS)
               --backend            TTS backend: kokoro-ane (default), pocket, pocket-small, styletts2,
-                                   supertonic3, luxtts, neutts (beta), inflect (beta),
+                                   supertonic3, \(luxBackend)neutts (beta), inflect (beta),
                                    chatterbox (beta, multilingual, macOS 15+),
                                    chatterbox-nano (beta, English + [laugh]/[chuckle] tags, macOS 15+),
                                    paradee (beta, 8M; v1.3 voices af_heart, bf_isabella,
@@ -1813,19 +1861,7 @@ public struct TTS {
                                      --silence 0.05             inter-chunk silence seconds (default 0.05)
                                      --ve-variant int6          VectorEstimator: int6 (default), int8, int4, fp16, dyn-int8…
                                      --max-chunk-length <n>     characters per chunk (default 110; 70 with int4; 57 ko, ja)
-                                     --cpu-only                 disable Neural Engine
-                                   LuxTTS (zero-shot voice cloning, 48 kHz):
-                                     --prompt-audio <clip.wav>  required — voice prompt (<= 5 s used)
-                                     --prompt-text "…"          prompt transcript (English text); if
-                                                                omitted, the clip is transcribed with
-                                                                Parakeet ASR (downloads ASR models)
-                                     --phonemes                 bypass the built-in G2P: text and
-                                                                --prompt-text are espeak IPA (en-us)
-                                     --speed 1.0                speech-rate divisor (default 1.0)
-                                     --seed N                   flow-matching noise seed (default 42)
-                                     --redraws N                re-draw budget per span for the
-                                                                mid-phrase pause detector (default 3;
-                                                                0 = raw pass for the given seed)
+                                     --cpu-only                 disable Neural Engine\(luxOptions)
               --lexicon, -l        Custom pronunciation lexicon file (KokoroAne --variant zh only):
                                      word  pinyin1 pinyin2   (e.g. zi4 jie2)
                                      word  @bopomofo1        (escape: @-prefixed,

@@ -140,6 +140,7 @@ public enum Repo: String, CaseIterable, Sendable {
     /// `.mlpackage` sources alongside them are never downloaded. Conversion
     /// lives in mobius (`models/tts/neutts-2e/coreml`).
     case neuTts = "FluidInference/neutts-2e-coreml"
+    #if LuxTTS
     /// LuxTTS (ZipVoice-Distill) — 48 kHz zero-shot voice-cloning TTS.
     /// Two decoder graphs per fixed shape bucket: `gpu/` (original graph,
     /// macOS GPU path) and `ane/` (ANE-canonical rewrite, iOS path), plus
@@ -147,6 +148,7 @@ public enum Repo: String, CaseIterable, Sendable {
     /// `tokens.txt` / `config.json`. Conversion lives in mobius
     /// (`models/tts/zipvoice`).
     case luxtts = "FluidInference/luxtts-coreml"
+    #endif
     /// Inflect v2 (Micro / Nano) — ultra-tiny VITS-family English TTS. One repo
     /// with two variant subdirectories (`micro/`, `nano/`), each holding
     /// `encoder.mlmodelc` + 8 `synthesizer_f<N>.mlmodelc` frame buckets.
@@ -297,8 +299,10 @@ public enum Repo: String, CaseIterable, Sendable {
             return "StyleTTS-2-coreml/iteration_3/compiled"
         case .supertonic3:
             return "supertonic-3-coreml"
+        #if LuxTTS
         case .luxtts:
             return "luxtts-coreml"
+        #endif
         case .inflectMicro:
             return "inflect-v2-coreml/micro"
         case .inflectNano:
@@ -1792,6 +1796,7 @@ public enum ModelNames {
         public static let g2pRequiredModels: Set<String> = [g2pFile, g2pDataFile]
     }
 
+    #if LuxTTS
     /// LuxTTS (ZipVoice-Distill) model names. The HF repo publishes the same
     /// text encoder + flow-matching decoder in two graph layouts:
     ///   - `gpu/`  — original graph; fastest on Mac GPU (do NOT run on ANE:
@@ -1859,6 +1864,7 @@ public enum ModelNames {
             ]
         }
     }
+    #endif
 
     /// Multilingual G2P (CharsiuG2P ByT5) model names
     public enum MultilingualG2P {
@@ -2317,9 +2323,11 @@ public enum ModelNames {
             // Variant: "extended" → N1000/T2000 S3Gen bucket pair (~30 s).
             let capacity = ChatterboxNanoOutputCapacity(rawValue: variant ?? "") ?? .standard
             return ModelNames.ChatterboxNano.requiredModels(capacity: capacity)
+        #if LuxTTS
         case .luxtts:
             // Variants: "gpu" (macOS) / "ane" (iOS); nil → platform default.
             return ModelNames.LuxTts.requiredFiles(variant: variant)
+        #endif
         case .inflectMicro, .inflectNano:
             return ModelNames.Inflect.requiredModels
         case .paradeeInt8, .paradeeFp32, .paradeeV12Int8, .paradeeV12Fp32, .paradeeV13Int8, .paradeeV13Fp32:

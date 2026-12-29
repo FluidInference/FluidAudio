@@ -86,7 +86,7 @@ The engine is a prebuilt Rust static library (about 8 MB per architecture slice 
 .package(url: "https://github.com/FluidInference/FluidAudio.git", from: "0.15.7", traits: [])
 ```
 
-Since #990, `traits: []` also turns off the `TTS` and `Diarizer` traits. To drop only the engine, list the traits you still need, e.g. `traits: ["TTS", "Diarizer"]` (see [Package traits](../../README.md#installation)).
+To drop only the engine, use `traits: ["LuxTTS", "Diarizer"]`. The `LuxTTS` trait enables `TTS` as well. Use `traits: ["TTS", "Diarizer"]` to also drop LuxTTS and its G2P bundle (see [Package traits](../../README.md#installation)).
 
 With the trait disabled:
 
@@ -106,7 +106,7 @@ let package = Package(
     platforms: [.macOS(.v14), .iOS(.v17)],
     products: [.library(name: "FluidAudioShim", targets: ["FluidAudioShim"])],
     dependencies: [
-        // `traits: []` would also drop TTS and diarization (#990); list the subsystems you keep.
+        // Keep other TTS backends and diarization. Add "LuxTTS" if you use it.
         .package(url: "https://github.com/FluidInference/FluidAudio.git", from: "0.15.7", traits: ["TTS", "Diarizer"])
     ],
     targets: [
@@ -124,4 +124,4 @@ Existing `import FluidAudio` lines keep compiling. Measured on a universal macOS
 
 **The xcframework still downloads.** The binary target is declared unconditionally and only the dependency edge is trait-conditioned, so a clean resolve still fetches the 49 MB `NemoTextProcessing.xcframework.zip` even with the trait off. Ship size is unaffected; CI and cold checkouts pay the download. That is a SwiftPM limitation, not something the package can change.
 
-To build the package itself without the engine: `swift build --traits TTS,Diarizer` (the CLI and tests need both).
+To build the package itself without the engine, run `swift build --traits LuxTTS,Diarizer`. Use `swift build --traits TTS,Diarizer` to omit LuxTTS too.

@@ -36,6 +36,7 @@ let package = Package(
             swiftSettings: [
                 // Package@swift-6.2.swift exposes these as opt-out traits (#990).
                 .define("TTS"),
+                .define("LuxTTS"),
                 .define("Diarizer"),
             ]
         ),
@@ -75,7 +76,8 @@ let package = Package(
             exclude: ["README.md"],
             resources: [
                 .process("Utils/english.json")
-            ]
+            ],
+            swiftSettings: [.define("LuxTTS")]
         ),
         .testTarget(
             name: "FluidAudioTests",
@@ -91,7 +93,8 @@ let package = Package(
                 // Real recordings (cleared for public release by the speaker) for the
                 // streaming final-window regression, issue #855.
                 .copy("ASR/Parakeet/SlidingWindow/Fixtures"),
-            ]
+            ],
+            swiftSettings: [.define("LuxTTS")]
         ),
     ],
     cxxLanguageStandard: .cxx17

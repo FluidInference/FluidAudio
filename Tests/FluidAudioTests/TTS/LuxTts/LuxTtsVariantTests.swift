@@ -1,3 +1,4 @@
+#if LuxTTS
 import CoreML
 import XCTest
 
@@ -140,3 +141,4 @@ final class LuxTtsVariantTests: XCTestCase {
         }
     }
 }
+#endif
