@@ -28,17 +28,18 @@ enum SSMLTagParser {
         options: [.caseInsensitive]
     )
 
-    /// Pattern for extracting attribute values
+    /// Pattern for extracting attribute values. A value ends at the quote that opened it, so it can
+    /// contain the other one (`alias="Mother's Day"`). Mismatched quotes are still accepted.
     private static func extractAttribute(_ name: String, from attributes: String) -> String? {
         let pattern = try! NSRegularExpression(
-            pattern: #"\b"# + name + #"\s*=\s*["']([^"']*)["']"#,
+            pattern: #"\b"# + name + #"\s*=\s*(?:"([^"]*)"|'([^']*)'|["']([^"']*)["'])"#,
             options: [.caseInsensitive]
         )
         let nsAttributes = attributes as NSString
         let range = NSRange(location: 0, length: nsAttributes.length)
         guard let match = pattern.firstMatch(in: attributes, options: [], range: range) else { return nil }
-        let valueRange = match.range(at: 1)
-        guard valueRange.location != NSNotFound else { return nil }
+        let valueRange = (1..<match.numberOfRanges).map { match.range(at: $0) }.first { $0.location != NSNotFound }
+        guard let valueRange else { return nil }
         return nsAttributes.substring(with: valueRange)
     }
 

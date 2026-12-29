@@ -77,6 +77,29 @@ final class SSMLTests: XCTestCase {
         }
     }
 
+    func testParseAttributeValueWithApostrophe() {
+        let tags = SSMLTagParser.parse(#"<sub alias="don't repeat yourself">DRY</sub>"#)
+
+        XCTAssertEqual(tags.count, 1)
+        if case .sub(let alias, let content) = tags[0].type {
+            XCTAssertEqual(alias, "don't repeat yourself")
+            XCTAssertEqual(content, "DRY")
+        } else {
+            XCTFail("Expected sub tag")
+        }
+    }
+
+    func testParseSingleQuotedAttributeValueWithDoubleQuotes() {
+        let tags = SSMLTagParser.parse(#"<sub alias='the "quoted" word'>QW</sub>"#)
+
+        XCTAssertEqual(tags.count, 1)
+        if case .sub(let alias, _) = tags[0].type {
+            XCTAssertEqual(alias, #"the "quoted" word"#)
+        } else {
+            XCTFail("Expected sub tag")
+        }
+    }
+
     func testParseSayAsTag() {
         let text = #"<say-as interpret-as="cardinal">123</say-as>"#
         let tags = SSMLTagParser.parse(text)
@@ -290,6 +313,13 @@ final class SSMLTests: XCTestCase {
 
         XCTAssertEqual(result.text, "Visit the World Wide Web today.")
         XCTAssertEqual(result.phoneticOverrides.count, 0)
+    }
+
+    func testProcessSubTagWithApostropheInAlias() {
+        let text = #"Happy <sub alias="Mother's Day">MD</sub>!"#
+        let result = SSMLProcessor.process(text)
+
+        XCTAssertEqual(result.text, "Happy Mother's Day!")
     }
 
     func testProcessSayAsCardinal() {
