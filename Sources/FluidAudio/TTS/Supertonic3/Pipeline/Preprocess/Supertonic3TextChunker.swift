@@ -5,8 +5,10 @@ import Foundation
 /// reference `Helper.swift`.
 ///
 /// The chunker splits by paragraphs first, then by sentences (abbreviation-
-/// aware), then by commas, and finally falls back to whitespace boundaries
-/// so individual chunks never exceed the configured `maxLen`. The default
+/// aware), then by commas, and finally falls back to whitespace and word
+/// boundaries so individual chunks never exceed the configured `maxLen`.
+/// Japanese has no spaces, so its full-width `。！？` and `、` end a sentence
+/// or clause on their own. The default
 /// cap is 110 characters for Latin-script input and 90 characters for CJK
 /// (Korean / Japanese), matching `Supertonic3Constants.maxChunkLengthLatin`
 /// / `maxChunkLengthCJK` (sized to fit the fixed `textTFixed = 128` window
@@ -18,6 +20,9 @@ enum Supertonic3TextChunker {
         "St.", "Ave.", "Rd.", "Blvd.", "Dept.", "Inc.", "Ltd.",
         "Co.", "Corp.", "etc.", "vs.", "i.e.", "e.g.", "Ph.D.",
     ]
+
+    /// ASCII comma, and the Japanese (`、`) and full-width (`，`) ones.
+    private static let commas: Set<Character> = [",", "\u{3001}", "\u{FF0C}"]
 
     static func chunk(text rawText: String, maxLen: Int) -> [String] {
         let trimmed = rawText.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -72,6 +77,7 @@ enum Supertonic3TextChunker {
     ) {
         let sentences = splitSentences(paragraph)
         var current = ""
+        var separator = ""
 
         for sentence in sentences {
             let trimmed = sentence.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -83,11 +89,12 @@ enum Supertonic3TextChunker {
                 continue
             }
 
-            if current.count + trimmed.count + 1 > maxLen, !current.isEmpty {
+            if current.count + trimmed.count + separator.count > maxLen, !current.isEmpty {
                 chunks.append(current)
                 current = ""
             }
-            current = current.isEmpty ? trimmed : "\(current) \(trimmed)"
+            current = current.isEmpty ? trimmed : current + separator + trimmed
+            separator = sentence.last?.isWhitespace == true ? " " : ""
         }
         flush(&current, into: &chunks)
     }
@@ -96,7 +103,8 @@ enum Supertonic3TextChunker {
         _ sentence: String, maxLen: Int, into chunks: inout [String]
     ) {
         var current = ""
-        for rawPart in splitAtCommas(sentence) {
+        var separator = ""
+        for (rawPart, comma) in splitAtCommas(sentence) {
             let part = rawPart.trimmingCharacters(in: .whitespacesAndNewlines)
             if part.isEmpty { continue }
 
@@ -106,33 +114,35 @@ enum Supertonic3TextChunker {
                 continue
             }
 
-            if current.count + part.count + 2 > maxLen, !current.isEmpty {
+            if current.count + part.count + separator.count > maxLen, !current.isEmpty {
                 chunks.append(current)
                 current = ""
             }
-            current = current.isEmpty ? part : "\(current), \(part)"
+            current = current.isEmpty ? part : current + separator + part
+            separator = comma == "," ? ", " : String(comma)
         }
         flush(&current, into: &chunks)
     }
 
     /// Split at commas, except one between two digits: it belongs to a number
-    /// (`3,500`, or `12,50` in languages with a decimal comma).
-    private static func splitAtCommas(_ sentence: String) -> [String] {
+    /// (`3,500`, or `12,50` in languages with a decimal comma). Each part comes
+    /// with the comma that follows it.
+    private static func splitAtCommas(_ sentence: String) -> [(part: String, comma: Character)] {
         let chars = Array(sentence)
-        var parts: [String] = []
+        var parts: [(part: String, comma: Character)] = []
         var current = ""
 
         for (i, char) in chars.enumerated() {
             let isInsideNumber =
                 i > 0 && chars[i - 1].isNumber && i + 1 < chars.count && chars[i + 1].isNumber
-            guard char == ",", !isInsideNumber else {
+            guard commas.contains(char), !isInsideNumber else {
                 current.append(char)
                 continue
             }
-            parts.append(current)
+            parts.append((current, char))
             current = ""
         }
-        parts.append(current)
+        parts.append((current, ","))
         return parts
     }
 
@@ -141,7 +151,11 @@ enum Supertonic3TextChunker {
     ) {
         var current = ""
         for word in phrase.split(whereSeparator: { $0.isWhitespace }) {
-            let w = String(word)
+            var w = String(word)
+            if w.count > maxLen {
+                flush(&current, into: &chunks)
+                w = packUnspacedRun(w, maxLen: maxLen, into: &chunks)
+            }
             if current.count + w.count + 1 > maxLen, !current.isEmpty {
                 chunks.append(current)
                 current = ""
@@ -149,6 +163,28 @@ enum Supertonic3TextChunker {
             current = current.isEmpty ? w : "\(current) \(w)"
         }
         flush(&current, into: &chunks)
+    }
+
+    /// Cut a run without spaces that is longer than `maxLen` (Japanese, a URL)
+    /// before the last word that starts within the cap, or at the cap if there
+    /// is none. Returns the rest, which fits.
+    private static func packUnspacedRun(
+        _ run: String, maxLen: Int, into chunks: inout [String]
+    ) -> String {
+        var wordStarts: [Int] = []
+        run.enumerateSubstrings(in: run.startIndex..., options: [.byWords, .substringNotRequired]) {
+            _, range, _, _ in
+            wordStarts.append(run.distance(from: run.startIndex, to: range.lowerBound))
+        }
+
+        let chars = Array(run)
+        var start = 0
+        while chars.count - start > maxLen {
+            let end = wordStarts.last { $0 > start && $0 <= start + maxLen } ?? start + maxLen
+            chunks.append(String(chars[start..<end]))
+            start = end
+        }
+        return String(chars[start...])
     }
 
     @inline(__always)
@@ -162,8 +198,10 @@ enum Supertonic3TextChunker {
 
     // MARK: - Sentence boundary detection (abbreviation aware)
 
+    /// `.!?` end a sentence when whitespace follows. The full-width `。！？` need
+    /// none, but a closing bracket after them continues it (`「…か？」と言われた`).
     private static func splitSentences(_ text: String) -> [String] {
-        guard let regex = try? NSRegularExpression(pattern: "([.!?])\\s+") else {
+        guard let regex = try? NSRegularExpression(pattern: "[.!?]\\s+|[。！？]+(?![。！？」』）])\\s*") else {
             return [text]
         }
         let nsrange = NSRange(text.startIndex..., in: text)

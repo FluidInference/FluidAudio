@@ -106,6 +106,54 @@ final class Supertonic3TextChunkerTests: XCTestCase {
         XCTAssertTrue(chunks.allSatisfy { $0.count <= 30 })
     }
 
+    // MARK: - Text without spaces
+
+    private static let japaneseParagraph =
+        "昨日は朝から雨が降っていたので、家で本を読んでいました。午後になると空が明るくなり、友達から電話がかかってきました。"
+        + "「一緒に散歩しませんか？」と言われたので、駅前の公園まで歩いて行きました。桜はまだ咲いていませんでしたが、とても気持ちのいい一日でした。"
+
+    func testJapaneseParagraphSplitsAfterSentences() {
+        let chunks = Supertonic3TextChunker.chunk(
+            text: Self.japaneseParagraph, maxLen: Supertonic3Constants.maxChunkLengthCJK)
+        XCTAssertEqual(
+            chunks,
+            [
+                "昨日は朝から雨が降っていたので、家で本を読んでいました。",
+                "午後になると空が明るくなり、友達から電話がかかってきました。",
+                "「一緒に散歩しませんか？」と言われたので、駅前の公園まで歩いて行きました。",
+                "桜はまだ咲いていませんでしたが、とても気持ちのいい一日でした。",
+            ])
+    }
+
+    func testLongJapaneseSentenceSplitsAtCommas() {
+        let chunks = Supertonic3TextChunker.chunk(
+            text: "昨日は朝から雨が降っていたので、家で本を読んでいましたが、午後になると空が明るくなりました。", maxLen: 30)
+        XCTAssertEqual(
+            chunks, ["昨日は朝から雨が降っていたので、家で本を読んでいましたが", "午後になると空が明るくなりました。"])
+    }
+
+    func testRunWithoutAnyBoundaryStaysWithinTheCap() {
+        let run = "今日はとても天気がいいので公園まで歩いて行って友達と一緒に写真を撮りました"
+        let url =
+            "https://example.com/articles/2026/12/a-very-long-article-title?utm_source=newsletter&utm_medium=email"
+        for text in [run, url, "See \(url) for more."] {
+            let chunks = Supertonic3TextChunker.chunk(text: text, maxLen: 20)
+            XCTAssertTrue(chunks.allSatisfy { $0.count <= 20 }, "\(chunks)")
+            XCTAssertEqual(
+                chunks.joined().filter { !$0.isWhitespace }, text.filter { !$0.isWhitespace })
+        }
+    }
+
+    func testJapaneseParagraphFitsTheTextWindow() {
+        let chunks = Supertonic3Synthesizer.chunksFittingTextWindow(
+            text: Self.japaneseParagraph, language: "ja", maxLen: Supertonic3Constants.maxChunkLengthCJK)
+        XCTAssertEqual(chunks.joined(), Self.japaneseParagraph)
+        for chunk in chunks {
+            let scalars = Supertonic3UnicodeProcessor.preprocess(text: chunk, lang: "ja").unicodeScalars.count
+            XCTAssertLessThanOrEqual(scalars, Supertonic3Constants.textTFixed)
+        }
+    }
+
     // MARK: - Paragraph split (blank-line boundary)
 
     func testParagraphsAreSplitOnBlankLines() {
