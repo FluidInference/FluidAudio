@@ -226,9 +226,10 @@ public enum MandarinNumberNormalizer {
                     digitString(g[1]) + "年" + intToHanzi(g[2]) + "月"
                 }
             ),
-            // Date: 2025-05-03 / 2025/05/03
+            // Date: 2025-05-03 / 2025/05/03. Not `\b`: Hanzi are word characters,
+            // so there is no boundary in "2025-05-03举行".
             (
-                #"(\d{4})[-/](\d{1,2})[-/](\d{1,2})\b"#,
+                #"(\d{4})[-/](\d{1,2})[-/](\d{1,2})(?!\d)[日号]?"#,
                 { g in
                     digitString(g[1]) + "年" + intToHanzi(g[2]) + "月" + intToHanzi(g[3]) + "日"
                 }

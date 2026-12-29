@@ -179,6 +179,19 @@ final class MandarinNumberNormalizerTests: XCTestCase {
             "二零二五年五月三日")
     }
 
+    func testNormalizeIsoDateFollowedByHanzi() {
+        // Chinese text has no space after the date.
+        XCTAssertEqual(
+            MandarinNumberNormalizer.normalize("会议在2025-05-03举行"),
+            "会议在二零二五年五月三日举行")
+        XCTAssertEqual(
+            MandarinNumberNormalizer.normalize("2025/05/03发布"),
+            "二零二五年五月三日发布")
+        XCTAssertEqual(
+            MandarinNumberNormalizer.normalize("2025/5/3日发布"),
+            "二零二五年五月三日发布")
+    }
+
     func testNormalizeYearOnly() {
         XCTAssertEqual(MandarinNumberNormalizer.normalize("2025年"), "二零二五年")
     }
