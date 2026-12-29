@@ -550,7 +550,7 @@ public actor AsrManager {
     ///     When set, top-K tokens that don't match the language's script are skipped
     ///     in favor of matching candidates. Silently ignored for v2 / tdtCtc110m / tdtJa.
     ///   - reuse: Optional context for repeated calls on one growing recording (previews, then a final
-    ///     pass). Windows byte-identical to ones decoded earlier through the same context are not decoded
+    ///     pass). Windows with the same audio as ones decoded earlier through the same context are not decoded
     ///     again; see ``BatchWindowReuseContext``. `nil` (the default) decodes every window.
     /// - Note: Subscribe to `transcriptionProgressStream` before calling this method to observe progress.
     /// - Returns: An ASRResult containing the transcribed text and token timings

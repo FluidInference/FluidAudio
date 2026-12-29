@@ -1,17 +1,23 @@
+import CryptoKit
 import Foundation
 
 /// Reuses decoded batch windows across repeated `transcribe` calls on one growing recording.
 ///
 /// An app that re-transcribes a recording while it grows (live previews, then a final pass at Stop) can
 /// pass the same context to each `AsrManager.transcribe(_:decoderState:language:reuse:)` call. A window
-/// whose audio and decoding parameters are byte-identical to one decoded earlier with the same models
+/// whose audio (compared by SHA-256) and decoding parameters match one decoded earlier with the same models
 /// returns that earlier result instead of running inference again. Window selection, merging and gap
 /// repair still run over the full recording on every call, and feature tensors, decoder state and
 /// vocabulary rescoring are never reused.
 ///
 /// Create one context per recording and drop it when the recording ends. Only audio longer than one
 /// model window (about 15 s) is decoded in windows; shorter calls do not use the context. The context
-/// keeps at most `maximumEntries` windows, clamped to 1...32.
+/// keeps the decoded tokens of at most `maximumEntries` windows (at least 1), never their audio.
+///
+/// Set `maximumEntries` above the number of windows in the longest recording. Every call looks windows up in
+/// order and the least recently used go first, so a recording with more windows than that gets almost no
+/// reuse. A window starts about every 13 s (about 280 an hour), and gap repair and the changing last window
+/// add a few more.
 public final class BatchWindowReuseContext: Sendable {
     /// Window lookups since the context was created.
     public struct Statistics: Sendable, Equatable {
@@ -21,8 +27,9 @@ public final class BatchWindowReuseContext: Sendable {
         public let misses: Int
         /// Windows currently kept.
         public let entries: Int
-        /// Bytes of audio kept for exact matching.
-        public let pcmBytes: Int
+        /// Bytes of audio kept. Always 0: windows are matched by digest.
+        @available(*, deprecated, message: "The context keeps no audio, so this is always 0.")
+        public var pcmBytes: Int { 0 }
     }
 
     let cache: BatchWindowReuseCache
@@ -36,13 +43,13 @@ public final class BatchWindowReuseContext: Sendable {
     }
 }
 
-/// Exact batch windows decoded for one recording. No feature tensors or decoder state cross requests.
+/// Batch windows decoded for one recording. No feature tensors or decoder state cross requests.
 internal actor BatchWindowReuseCache {
     internal struct Key: Hashable, Sendable {
         /// The loaded encoder (`AsrManager.loadedEncoderIdentity`), so a context passed to another
         /// model set never matches.
         let model: ObjectIdentifier
-        let pcm: Data
+        let audioDigest: SHA256.Digest
         let contextSamples: Int
         let chunkStart: Int
         let isLastChunk: Bool
@@ -58,7 +65,7 @@ internal actor BatchWindowReuseCache {
             emitTokensAfterFrame: Int?, initialTimeIndex: Int?
         ) {
             self.model = model
-            self.pcm = samples.withUnsafeBytes { Data($0) }
+            self.audioDigest = samples.withUnsafeBytes { SHA256.hash(data: $0) }
             self.contextSamples = contextSamples
             self.chunkStart = chunkStart
             self.isLastChunk = isLastChunk
@@ -83,7 +90,7 @@ internal actor BatchWindowReuseCache {
     private var hits = 0
     private var misses = 0
 
-    init(maximumEntries: Int) { self.maximumEntries = max(1, min(32, maximumEntries)) }
+    init(maximumEntries: Int) { self.maximumEntries = max(1, maximumEntries) }
 
     func value(for key: Key) -> Value? {
         guard let value = values[key] else {
@@ -107,6 +114,6 @@ internal actor BatchWindowReuseCache {
     }
 
     func statistics() -> BatchWindowReuseContext.Statistics {
-        .init(hits: hits, misses: misses, entries: values.count, pcmBytes: values.keys.reduce(0) { $0 + $1.pcm.count })
+        .init(hits: hits, misses: misses, entries: values.count)
     }
 }

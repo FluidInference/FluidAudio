@@ -18,7 +18,6 @@ final class BatchWindowReuseContextTests: XCTestCase {
     }
 
     private func loadSpeech() throws -> [Float] {
-        try XCTSkipUnless(ProcessInfo.processInfo.environment["FLUIDAUDIO_RUN_BATCH_WINDOW_REUSE"] == "1")
         #if SWIFT_PACKAGE
         let url = try XCTUnwrap(
             Bundle.module.url(forResource: "Fixtures/01-validation-request-21.4s", withExtension: "wav")
@@ -37,7 +36,42 @@ final class BatchWindowReuseContextTests: XCTestCase {
     }
 
     private func loadManager(_ version: AsrModelVersion) async throws -> AsrManager {
-        AsrManager(models: try await AsrModels.downloadAndLoad(version: version))
+        try XCTSkipUnless(ProcessInfo.processInfo.environment["FLUIDAUDIO_RUN_BATCH_WINDOW_REUSE"] == "1")
+        return AsrManager(models: try await AsrModels.downloadAndLoad(version: version))
+    }
+
+    private func key(_ samples: [Float], chunkStart: Int) -> BatchWindowReuseCache.Key {
+        .init(
+            model: ObjectIdentifier(self), samples: samples, contextSamples: 0, chunkStart: chunkStart,
+            isLastChunk: false, flushPendingTokens: false, maxModelSamples: ASRConstants.maxModelSamples,
+            language: .english, emitTokensAfterFrame: nil, initialTimeIndex: nil)
+    }
+
+    func testKeepsMoreThan32Windows() async throws {
+        let recording = try loadSpeech()
+        let windows = (0..<100).map { (start: $0 * 1_600, samples: Array(recording[($0 * 1_600)...].prefix(160_000))) }
+        let cache = BatchWindowReuseContext(maximumEntries: windows.count).cache
+        for (index, window) in windows.enumerated() {
+            await cache.store(
+                .init(tokens: [index], timestamps: [index], confidences: [1], durations: [1]),
+                for: key(window.samples, chunkStart: window.start))
+        }
+        for (index, window) in windows.enumerated() {
+            let value = await cache.value(for: key(window.samples, chunkStart: window.start))
+            XCTAssertEqual(value?.tokens, [index])
+        }
+    }
+
+    func testOnlyTheSameAudioAtTheSameStartMatches() async throws {
+        var samples = Array(try loadSpeech().prefix(160_000))
+        let cache = BatchWindowReuseContext().cache
+        await cache.store(
+            .init(tokens: [1], timestamps: [1], confidences: [1], durations: [1]), for: key(samples, chunkStart: 0))
+        let moved = await cache.value(for: key(samples, chunkStart: 1_280))
+        XCTAssertNil(moved)
+        samples[80_000] = samples[80_000].nextUp
+        let changed = await cache.value(for: key(samples, chunkStart: 0))
+        XCTAssertNil(changed)
     }
 
     func testAQuietWindowReusesItsSuccessfulEmptyDecode() async throws {
