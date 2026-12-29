@@ -225,23 +225,33 @@ extension AsrModels {
         requested ?? configuration
     }
 
+    /// The fused preprocessor includes the encoder, so it follows the encoder override.
+    /// A separate mel preprocessor remains CPU-only regardless of encoder placement.
+    static func resolvedPreprocessorComputeUnits(
+        for version: AsrModelVersion,
+        configuration: MLComputeUnits,
+        requested: MLComputeUnits? = nil
+    ) -> MLComputeUnits {
+        guard version.hasFusedEncoder else { return .cpuOnly }
+        return resolvedEncoderComputeUnits(for: version, configuration: configuration, requested: requested)
+    }
+
     private static func createModelSpecs(
         using config: MLModelConfiguration,
         version: AsrModelVersion,
         encoderPrecision: ParakeetEncoderPrecision,
         encoderComputeUnits: MLComputeUnits? = nil
     ) throws -> [ModelSpec] {
+        let preprocessorUnits = resolvedPreprocessorComputeUnits(
+            for: version, configuration: config.computeUnits, requested: encoderComputeUnits)
         if version.hasFusedEncoder {
-            // Fused preprocessor+encoder runs on ANE (it contains the conformer encoder)
-            return [
-                ModelSpec(fileName: Names.preprocessorFile, computeUnits: config.computeUnits)
-            ]
+            return [ModelSpec(fileName: Names.preprocessorFile, computeUnits: preprocessorUnits)]
         }
         let fileNames = getModelFileNames(version: version, encoderPrecision: encoderPrecision)
         return [
             // Preprocessor ops map to CPU-only across all platforms. XCode profiling shows
             // that 100% of the the operations map to the CPU anyways.
-            ModelSpec(fileName: Names.preprocessorFile, computeUnits: .cpuOnly),
+            ModelSpec(fileName: Names.preprocessorFile, computeUnits: preprocessorUnits),
 
             // The conformer encoder defaults to the configuration's compute units
             // (`.cpuAndNeuralEngine`). It can be overridden to `.cpuAndGPU`, which
@@ -407,7 +417,9 @@ extension AsrModels {
         return try AsrModels(
             encoder: encoder,
             preprocessor: component(
-                Names.preprocessorFile, units: version.hasFusedEncoder ? config.computeUnits : .cpuOnly),
+                Names.preprocessorFile,
+                units: resolvedPreprocessorComputeUnits(
+                    for: version, configuration: config.computeUnits, requested: encoderComputeUnits)),
             decoder: component(names.decoder, units: config.computeUnits),
             joint: component(names.joint, units: config.computeUnits),
             ctcHead: ctcHead,
@@ -434,9 +446,10 @@ extension AsrModels {
     ///
     /// - Returns: Loaded ASR models
     ///
-    /// - Note: The default configuration pins the preprocessor to CPU and every other
-    ///         Parakeet component to `.cpuAndNeuralEngine` to avoid GPU dispatch, which keeps
-    ///         background execution permitted on iOS.
+    /// - Note: The default configuration pins a separate preprocessor to CPU and other
+    ///         Parakeet components to `.cpuAndNeuralEngine` to avoid GPU dispatch, which keeps
+    ///         background execution permitted on iOS. A fused preprocessor and encoder follows
+    ///         the encoder placement, including an explicit `encoderComputeUnits` override.
     public static func load(
         from directory: URL,
         configuration: MLModelConfiguration? = nil,
@@ -751,20 +764,21 @@ extension AsrModels {
         }
 
         let defaultUnits = defaultConfiguration().computeUnits
+        let preprocessorUnits = resolvedPreprocessorComputeUnits(
+            for: version, configuration: defaultUnits, requested: encoderComputeUnits)
         let fileNames = getModelFileNames(version: version, encoderPrecision: encoderPrecision)
 
         let specs: [DownloadSpec]
         if version.hasFusedEncoder {
             specs = [
-                // Fused preprocessor+encoder runs on ANE
-                DownloadSpec(fileName: Names.preprocessorFile, computeUnits: defaultUnits),
+                DownloadSpec(fileName: Names.preprocessorFile, computeUnits: preprocessorUnits),
                 DownloadSpec(fileName: fileNames.decoder, computeUnits: defaultUnits),
                 DownloadSpec(fileName: fileNames.joint, computeUnits: defaultUnits),
             ]
         } else {
             specs = [
                 // Preprocessor ops map to CPU-only across all platforms.
-                DownloadSpec(fileName: Names.preprocessorFile, computeUnits: .cpuOnly),
+                DownloadSpec(fileName: Names.preprocessorFile, computeUnits: preprocessorUnits),
                 DownloadSpec(
                     fileName: fileNames.encoder,
                     computeUnits: resolvedEncoderComputeUnits(
