@@ -1,3 +1,4 @@
+#if LuxTTS
 import XCTest
 
 @testable import FluidAudio
@@ -50,3 +51,4 @@ final class LuxTtsTokenizerTests: XCTestCase {
             tokenizer.tokenIds(phonemes: "ab"))
     }
 }
+#endif

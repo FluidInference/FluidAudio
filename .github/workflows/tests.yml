@@ -67,11 +67,11 @@ jobs:
           test "$count" -eq 0
 
       - name: Run tests with the trait disabled
-        run: swift test --traits TTS,Diarizer --filter 'TextNormalizerUnavailableTests|NemoTextNormalizerUnavailableTests|TextNormalizerTests|NemoTextNormalizerTests'
+        run: swift test --traits TTS,Diarizer --filter 'TextNormalizerUnavailableTests|NemoTextNormalizerUnavailableTests|TextNormalizerTests|NemoTextNormalizerTests|testLuxTtsRepoFollowsPackageTrait'
         timeout-minutes: 20
 
   build-library-trait-subsets:
-    name: Build library with TTS / Diarizer traits disabled (macOS)
+    name: Build library with selected audio traits (macOS)
     runs-on: macos-15
     steps:
       - name: Checkout code
@@ -93,13 +93,17 @@ jobs:
       - name: Build with TTS only
         run: swift build --traits TTS --target FluidAudio
 
-      # Positive control for the assertion above: the same path must appear once TTS is on,
-      # otherwise a renamed bundle or build-dir layout change would make the check pass vacuously.
-      - name: Assert TTS resource bundle present
-        run: test -e .build/debug/FluidAudio_LuxTtsG2pResources.bundle
+      - name: Assert other TTS backends do not pull in the LuxTTS bundle
+        run: test ! -e .build/debug/FluidAudio_LuxTtsG2pResources.bundle
 
       - name: Build with Diarizer only
         run: swift build --traits Diarizer --target FluidAudio
+
+      # Positive control for the bundle path above. LuxTTS also enables TTS.
+      - name: Build with LuxTTS
+        run: |
+          swift build --traits LuxTTS --target FluidAudio
+          test -e .build/debug/FluidAudio_LuxTtsG2pResources.bundle
 
   build-macos-x86_64:
     name: Build Swift Package (macOS x86_64 cross-compile)

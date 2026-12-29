@@ -1,3 +1,4 @@
+#if LuxTTS
 import XCTest
 
 @testable import FluidAudio
@@ -89,3 +90,4 @@ final class LuxTtsE2ETests: XCTestCase {
         }
     }
 }
+#endif

@@ -33,6 +33,7 @@ public enum TtsBackend: Sendable {
     /// (31 languages), 44.1 kHz mono output. Voice styling via per-voice
     /// JSON (`style_ttl` / `style_dp` tensors).
     case supertonic3
+    #if LuxTTS
     /// LuxTTS (ZipVoice-Distill) — zero-shot voice cloning conditioned on a
     /// short prompt clip + transcript. 3-stage CoreML pipeline
     /// (`TextEncoder → FmDecoder ×4 anchor-Euler steps → fixed-shape Vocos
@@ -42,6 +43,7 @@ public enum TtsBackend: Sendable {
     /// (`LuxTtsG2p`); pre-phonemized espeak IPA is accepted via
     /// `LuxTtsManager.synthesize(phonemes:...)`.
     case luxtts
+    #endif
     /// NeuTTS-2E — emotional English TTS: Qwen3 236M backbone emits NeuCodec
     /// speech tokens autoregressively (top-k sampling, MLState KV cache —
     /// macOS 15+/iOS 18+ only), decoded to 24 kHz audio by the NeuCodec

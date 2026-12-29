@@ -7,6 +7,15 @@ final class ModelNamesTests: XCTestCase {
 
     // MARK: - Repo
 
+    func testLuxTtsRepoFollowsPackageTrait() {
+        let repo = Repo(rawValue: "FluidInference/luxtts-coreml")
+        #if LuxTTS
+        XCTAssertEqual(repo, .luxtts)
+        #else
+        XCTAssertNil(repo)
+        #endif
+    }
+
     func testRepoRemotePathContainsOwner() {
         for repo in Repo.allCases {
             // Phonon-2.5 initially uses the validated contributor-hosted artifacts.

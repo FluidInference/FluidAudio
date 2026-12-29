@@ -1,9 +1,10 @@
+#if LuxTTS
 import LuxTtsG2pResources
 import XCTest
 
 @testable import FluidAudio
 
-/// The LuxTTS G2P tables live in their own SwiftPM target so the `TTS` trait
+/// The LuxTTS G2P tables live in their own SwiftPM target so the `LuxTTS` trait
 /// can prune the bundle (#990). Pin that the bundle still carries both files
 /// at its root, which is what `LuxTtsG2p.init` looks up.
 final class LuxTtsG2pResourcesTests: XCTestCase {
@@ -38,3 +39,4 @@ final class LuxTtsG2pResourcesTests: XCTestCase {
         }
     }
 }
+#endif

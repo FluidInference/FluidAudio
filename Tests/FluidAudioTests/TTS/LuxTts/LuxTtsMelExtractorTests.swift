@@ -1,3 +1,4 @@
+#if LuxTTS
 import XCTest
 
 @testable import FluidAudio
@@ -40,3 +41,4 @@ final class LuxTtsMelExtractorTests: XCTestCase {
         XCTAssertLessThan(maxAbsDiff, 1e-3, "mel parity gate: max_abs must stay < 1e-3")
     }
 }
+#endif

@@ -3,7 +3,7 @@ import PackageDescription
 import Foundation
 
 // Tools 6.2+ manifest: identical to Package.swift plus the `NemoTextProcessing`,
-// `TTS` and `Diarizer` traits. Keep the two in sync; Package.swift serves
+// `TTS`, `LuxTTS` and `Diarizer` traits. Keep the two in sync; Package.swift serves
 // toolchains < 6.2, which always link the engine and compile every subsystem. (SwiftPM 6.1 accepts the trait syntax but still
 // links a trait-conditioned binary target — verified on Xcode 16.4 — so the
 // opt-out is gated at 6.2.)
@@ -42,13 +42,18 @@ let package = Package(
         //   .package(url: ..., traits: ["Diarizer"])  // ASR/VAD + diarization
         .trait(
             name: "TTS",
-            description: "Text-to-speech backends (Kokoro, PocketTTS, LuxTTS, ...) and their bundled G2P resources."
+            description: "Text-to-speech backends such as Kokoro and PocketTTS. LuxTTS has a separate trait."
+        ),
+        .trait(
+            name: "LuxTTS",
+            description: "LuxTTS backend and its bundled G2P resources.",
+            enabledTraits: ["TTS"]
         ),
         .trait(
             name: "Diarizer",
             description: "Speaker diarization (pyannote, Sortformer, LS-EEND, Nemotron 3)."
         ),
-        .default(enabledTraits: ["NemoTextProcessing", "TTS", "Diarizer"]),
+        .default(enabledTraits: ["NemoTextProcessing", "TTS", "LuxTTS", "Diarizer"]),
     ],
     dependencies: [],
     targets: [
@@ -62,12 +67,12 @@ let package = Package(
                     name: "NemoTextProcessing",
                     condition: .when(platforms: [.macOS, .iOS, .macCatalyst], traits: ["NemoTextProcessing"])
                 ),
-                .target(name: "LuxTtsG2pResources", condition: .when(traits: ["TTS"])),
+                .target(name: "LuxTtsG2pResources", condition: .when(traits: ["LuxTTS"])),
             ],
             path: "Sources/FluidAudio",
             exclude: ["ASR/Parakeet/Unified/benchmark.md"]
         ),
-        // Separate target so the ~1 MB G2P bundle drops out with the `TTS` trait.
+        // Other TTS backends do not need the ~1 MB LuxTTS G2P bundle.
         .target(
             name: "LuxTtsG2pResources",
             path: "Sources/LuxTtsG2pResources",

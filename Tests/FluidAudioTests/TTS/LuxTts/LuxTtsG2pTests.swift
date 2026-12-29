@@ -1,3 +1,4 @@
+#if LuxTTS
 import XCTest
 
 @testable import FluidAudio
@@ -140,3 +141,4 @@ final class LuxTtsG2pTests: XCTestCase {
         XCTAssertEqual(tokenizer.tokenIds(phonemes: phonemes), expected)
     }
 }
+#endif
