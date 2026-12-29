@@ -65,7 +65,7 @@ Use `uv` for dependency management. The recommended Python version is 3.10.12 bu
 7. Validate outputs against the original PyTorch model (numerical accuracy check)
 8. Full pipeline inference script
 - ASR CoreML models should compare against their original nemo or pytorch model outputs
-- TTS CoreML models are best with manual inspections, or TTS to STT transcriptions for verifications. spectral embedding or Pyannote embedding model could be used for comparsion between pytorch and coreml embedding outputs
+- TTS CoreML models are best with manual inspections, or TTS to STT transcriptions for verifications. spectral embedding or Pyannote embedding model could be used for comparison between pytorch and coreml embedding outputs
 9. some benchmarking would be useful too such as RTFx or WER or DER for diarization.
 10. Document any failures or errors you have encountered 
 
