@@ -6,10 +6,50 @@ import OSLog
 
 @available(macOS 14.0, iOS 17.0, *)
 public struct PLDATransform {
+    /// Coalesces one-time CoreML warmup across concurrent callers without `@unchecked Sendable`.
+    /// Shared by reference across copies of a single `PLDATransform` instance (matching `pldaRhoModel`).
+    actor WarmupGate {
+        private enum State {
+            case idle
+            case inFlight
+            case completed
+        }
+
+        private var state: State = .idle
+        private var waiters: [CheckedContinuation<Void, Never>] = []
+
+        func acquire() async -> Bool {
+            while true {
+                switch state {
+                case .completed:
+                    return false
+                case .idle:
+                    if Task.isCancelled { return false }
+                    state = .inFlight
+                    return true
+                case .inFlight:
+                    await withCheckedContinuation { continuation in
+                        waiters.append(continuation)
+                    }
+                }
+            }
+        }
+
+        func finish(completed: Bool) {
+            state = completed ? .completed : .idle
+            let continuations = waiters
+            waiters.removeAll(keepingCapacity: false)
+            for continuation in continuations {
+                continuation.resume()
+            }
+        }
+    }
+
     private let pldaRhoModel: MLModel
     private let psi: [Double]
     private let memoryOptimizer = ANEMemoryOptimizer()
     private let logger = AppLogger(category: "OfflinePLDA")
+    private let warmupGate = WarmupGate()
 
     private let embeddingDimension = 256
     private let rhoDimension = 128
@@ -46,13 +86,20 @@ public struct PLDATransform {
         var results: [[Double]] = []
         results.reserveCapacity(embeddings.count)
 
-        if warmUp {
+        try Task.checkCancellation()
+        if warmUp, await warmupGate.acquire() {
             do {
                 try await performWarmup()
+                await warmupGate.finish(completed: true)
+            } catch is CancellationError {
+                await warmupGate.finish(completed: false)
+                throw CancellationError()
             } catch {
                 logger.debug("PLDA warmup skipped due to error: \(error.localizedDescription)")
+                await warmupGate.finish(completed: true)
             }
         }
+        try Task.checkCancellation()
 
         var startIndex = 0
         while startIndex < embeddings.count {
