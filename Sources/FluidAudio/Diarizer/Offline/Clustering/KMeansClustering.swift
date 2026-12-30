@@ -170,10 +170,9 @@ struct KMeansClustering {
 
     private static func euclideanDistanceSquared(_ a: [Double], _ b: [Double]) -> Double {
         guard a.count == b.count else { return Double.greatestFiniteMagnitude }
-        var diff = [Double](repeating: 0, count: a.count)
-        vDSP_vsubD(b, 1, a, 1, &diff, 1, vDSP_Length(a.count))
+        guard !a.isEmpty else { return 0 }
         var result: Double = 0
-        vDSP_svesqD(diff, 1, &result, vDSP_Length(a.count))
+        vDSP_distancesqD(a, 1, b, 1, &result, vDSP_Length(a.count))
         return result
     }
 
