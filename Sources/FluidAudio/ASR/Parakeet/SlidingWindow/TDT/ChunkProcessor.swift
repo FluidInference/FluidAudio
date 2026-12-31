@@ -1049,7 +1049,8 @@ struct ChunkProcessor {
                 speechRmsThreshold: speechRmsThreshold,
                 spliceSafeTokenIds: spliceSafeTokenIds,
                 vocabulary: vocabulary,
-                language: language
+                language: language,
+                repairHandler: await manager.repairHandler
             )
         }
 
@@ -2160,7 +2161,8 @@ struct ChunkProcessor {
         speechRmsThreshold: Float,
         spliceSafeTokenIds: Set<Int>?,
         vocabulary: [Int: String],
-        language: Language?
+        language: Language?,
+        repairHandler: (@Sendable (AsrManager.RepairProgress) -> Void)?
     ) async throws -> [TokenWindow] {
         let frameSamples = ASRConstants.samplesPerEncoderFrame
         let frameDuration = ASRConstants.secondsPerEncoderFrame
@@ -2197,7 +2199,7 @@ struct ChunkProcessor {
         let speechEndSample = repairsFileEdges ? try speechEndSamples() : 0
         // Iterate so a partial recovery's residual gap (one end has moved)
         // gets its own probe; yielded-nothing gaps are memoized and skipped.
-        for _ in 0..<3 {
+        for round in 1...3 {
             var passProbes: [SeamGapProbe] = []
             let lastGapIndex = repairsFileEdges ? working.count - 1 : working.count - 2
 
@@ -2293,13 +2295,23 @@ struct ChunkProcessor {
 
             guard !passProbes.isEmpty else { break }
 
-            var recoveredByProbe = [[TokenWindow]](repeating: [], count: passProbes.count)
+            let gapCount = passProbes.count
+            var recoveredByProbe = [[TokenWindow]](repeating: [], count: gapCount)
+            var finishedCount = 0
+            repairHandler?(.init(round: round, finishedCount: finishedCount, gapCount: gapCount))
+
+            func collect(_ finished: Int, _ recovered: [TokenWindow]) {
+                recoveredByProbe[finished] = recovered
+                finishedCount += 1
+                repairHandler?(.init(round: round, finishedCount: finishedCount, gapCount: gapCount))
+            }
+
             let reuse = self.reuse
             try await withThrowingTaskGroup(of: (Int, Int, [TokenWindow]).self) { group in
                 var availableWorkers = Array(workers.indices)
                 for (probeIndex, probe) in passProbes.enumerated() {
                     if availableWorkers.isEmpty, let (finished, workerIndex, recovered) = try await group.next() {
-                        recoveredByProbe[finished] = recovered
+                        collect(finished, recovered)
                         availableWorkers.append(workerIndex)
                     }
                     let workerIndex = availableWorkers.removeFirst()
@@ -2319,7 +2331,7 @@ struct ChunkProcessor {
                     }
                 }
                 for try await (finished, _, recovered) in group {
-                    recoveredByProbe[finished] = recovered
+                    collect(finished, recovered)
                 }
             }
 

@@ -882,6 +882,10 @@ window:
   collected first and decoded on every worker (`recoverSeamGap`), then
   applied in gap order. On a 1-hour file this took the pass from 1.9 s to
   0.75 s with a byte-identical transcript.
+- **Progress.** `AsrManager.setRepairHandler` reports each round's gap count
+  before its first probe, then every finished gap. The window handler and
+  `transcriptionProgressStream` cover the windows only, and on a recording
+  with many pauses the pass can take longer than they do.
 - **Probe window with an encoder ladder.** When the model has one, the probe
   runs on the ladder's *smallest* function (5.04 s for Phonon-2) rather
   than a full 15 s window: the splice keeps in-gap tokens only and a
@@ -1182,6 +1186,7 @@ Useful focused checks:
 swift test --filter ChunkProcessorTests
 swift test --filter ChunkProcessorSeamResidualTests   # PR #759 drop-path fallbacks
 swift test --filter SeamGapRepairTests                # issue #758 gap splice + energy gate
+swift test --filter RepairProgressTests               # repair-pass progress, needs cached v3 models
 swift test --filter ChunkProcessorUnspacedScriptTests # tdtJa: splice guard off
 swift test --filter SlidingWindowUnspacedScriptTests  # tdtJa: streaming seam re-decodes a time tail (#1118)
 swift test --filter EndAlignedFinalWindowTests        # issue #747 final-window backfill

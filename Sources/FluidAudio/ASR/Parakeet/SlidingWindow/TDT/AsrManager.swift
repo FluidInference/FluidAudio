@@ -181,6 +181,34 @@ public actor AsrManager {
                 endSeconds: Double(endFrame) * frame, text: convertTokensToText(tokenIds)))
     }
 
+    /// Progress of the seam-gap repair pass (`ASRConfig.seamGapRepair`), for
+    /// hosts that show it until the final `ASRResult`. The pass runs after the
+    /// last window and can take longer than all the windows together.
+    public struct RepairProgress: Sendable {
+        /// Starts at 1. A later round only probes what is left of the gaps
+        /// that the round before it recovered in part.
+        public let round: Int
+        public let finishedCount: Int
+        /// Gaps probed in this round, fixed when the round starts.
+        public let gapCount: Int
+    }
+
+    /// See `setRepairHandler(_:)`.
+    internal private(set) var repairHandler: (@Sendable (RepairProgress) -> Void)?
+
+    /// Receive the progress of the seam-gap repair pass (see `RepairProgress`).
+    /// Pass nil to remove.
+    ///
+    /// Each round reports a `finishedCount` of 0 when it starts and then every
+    /// finished gap, in ascending order. Single-window audio and a recording
+    /// without a gap to probe report nothing here.
+    ///
+    /// Set it before transcribing. It runs synchronously between the probes:
+    /// return quickly.
+    public func setRepairHandler(_ handler: (@Sendable (RepairProgress) -> Void)?) {
+        repairHandler = handler
+    }
+
     internal func makeWorkerClone() -> AsrManager? {
         guard let models = asrModels else { return nil }
         return AsrManager(config: config, models: models)
