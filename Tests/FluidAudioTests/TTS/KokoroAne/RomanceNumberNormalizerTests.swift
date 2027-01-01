@@ -31,6 +31,33 @@ final class RomanceNumberNormalizerTests: XCTestCase {
         }
     }
 
+    func testDecimalPointBeforeMoreThanThreeDigits() {
+        XCTAssertEqual(
+            RomanceNumberNormalizer.normalize("0.0004%", language: .spanish),
+            "cero coma cero cero cero cuatro por ciento")
+        XCTAssertEqual(
+            RomanceNumberNormalizer.normalize("1.0004 %", language: .french),
+            "un virgule zéro zéro zéro quatre pour cent")
+    }
+
+    func testFractionTooLongForInt64KeepsEveryDigit() {
+        let sequence = "un dos tres cuatro cinco seis siete ocho nueve cero"
+        XCTAssertEqual(
+            RomanceNumberNormalizer.normalize("0.12345678901234567890", language: .spanish),
+            "cero coma \(sequence) \(sequence)")
+        let nines = Array(repeating: "neuf", count: 19).joined(separator: " ")
+        XCTAssertEqual(
+            RomanceNumberNormalizer.normalize("0,009999999999999999999 %", language: .french),
+            "zéro virgule zéro zéro \(nines) pour cent")
+    }
+
+    func testThousandsGroupsEndAtADigitBoundary() {
+        XCTAssertEqual(RomanceNumberNormalizer.normalize("1 2024", language: .french), "un deux mille vingt-quatre")
+        XCTAssertEqual(
+            RomanceNumberNormalizer.normalize("1.000.000,5%", language: .spanish),
+            "un millón coma cinco por ciento")
+    }
+
     func testInlineNumbersDecimalsAndPercent() {
         XCTAssertEqual(
             RomanceNumberNormalizer.normalize("El 2024 fue un año difícil.", language: .spanish),
