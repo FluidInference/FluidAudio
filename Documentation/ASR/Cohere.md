@@ -420,6 +420,14 @@ timings are cut where the text is cut (at the longest common token run for
 sliding windows, concatenated for pause chunks), so the list follows `text`
 word for word. `alignmentError` says when a window held too few frames for
 its text or the boundary placement fell back to the 80 ms CTC times.
+Unlike upstream, the alignment penalizes every label but the blank in 80 ms
+frames that stay below -80 dBFS: in digital silence the CTC head can score a
+short word far above the blank, which moved that word and its neighbours into
+the pause (seen with Nano). The penalty is dropped when the
+words of the whole window do not fit into its remaining frames. It has no check
+per turn: if a turn, or a part of one, has fewer audible frames than its text
+needs while the window as a whole has enough, words of it can be timed in
+another turn or stretched across the pause.
 `cohere-transcribe --timestamps` prints one `[start - end] word` line per
 word; `--no-word-timestamps` skips the heads.
 

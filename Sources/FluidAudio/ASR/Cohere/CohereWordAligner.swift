@@ -532,6 +532,8 @@ public enum CohereWordAligner {
 
     // The pipeline owns its copy of the head output. Transfer that buffer to the
     // normalizer. The public entry point above keeps normal Array value semantics.
+    // `silentFrames`: CTC frames in which every label but the blank is penalized. The head
+    // scores some short words far above the blank in digital silence.
     static func alignOwnedWindow(
         text: String,
         units: [String]? = nil,
@@ -542,6 +544,7 @@ public enum CohereWordAligner {
         tokenizer: CohereAlignmentTokenizer,
         language: CohereAsrConfig.Language? = nil,
         timeOffsetSeconds: TimeInterval = 0,
+        silentFrames: [Bool] = [],
         config: Config = Config()
     ) -> AlignmentResult {
         guard validMelFrames > 0, vocabSize > 0 else {
@@ -555,7 +558,7 @@ public enum CohereWordAligner {
                     "Insufficient CTC logits: expected at least \(numFrames * vocabSize) floats, got \(wordTimestampLogits.count)."
             )
         }
-        guard tokenizer.blankId < vocabSize else {
+        guard tokenizer.blankId >= 0, tokenizer.blankId < vocabSize else {
             return AlignmentResult(
                 wordTimings: [], tokenTimings: [],
                 alignmentError: "Blank id \(tokenizer.blankId) is outside the \(vocabSize) CTC classes.")
@@ -580,10 +583,14 @@ public enum CohereWordAligner {
         }
 
         // A frame per label, plus one between adjacent repeats; for fast speech split each frame in two.
+        // Silent frames are masked only while the words of the whole window fit into the other frames.
+        let audibleFrames = numFrames - silentFrames.prefix(numFrames).count { $0 }
+        let masksSilence = audibleFrames < numFrames && audibleFrames * 2 >= labels.count + repeats
+        let usableFrames = masksSilence ? audibleFrames : numFrames
         let split: Int
-        if numFrames >= labels.count + repeats {
+        if usableFrames >= labels.count + repeats {
             split = 1
-        } else if numFrames * 2 >= labels.count + repeats {
+        } else if usableFrames * 2 >= labels.count + repeats {
             split = 2
         } else {
             return AlignmentResult(
@@ -593,7 +600,14 @@ public enum CohereWordAligner {
             )
         }
 
-        let logProbs = logSoftmaxRows(consume wordTimestampLogits, frames: numFrames, vocabSize: vocabSize)
+        var logProbs = logSoftmaxRows(consume wordTimestampLogits, frames: numFrames, vocabSize: vocabSize)
+        if masksSilence {
+            for frame in 0..<min(numFrames, silentFrames.count) where silentFrames[frame] {
+                let row = frame * vocabSize
+                for label in 0..<vocabSize { logProbs[row + label] = silentFrameLabelLogProb }
+                logProbs[row + tokenizer.blankId] = 0
+            }
+        }
         guard
             let aligned = forcedAlign(
                 logProbs: logProbs, frames: numFrames * split, vocabSize: vocabSize, targets: labels,
@@ -641,10 +655,10 @@ public enum CohereWordAligner {
                     endFrame: last.end * step, confidence: confidence))
         }
 
-        // The head's last frame can pass the end of the audio.
+        // The head's last frame can pass the end of the audio, and with split frames a word can start there.
         var finalSpans: [(start: Double, end: Double)] = wordSpans.map { span in
             (
-                Double(span.startFrame) * config.hopDuration,
+                Double(min(span.startFrame, validMelFrames)) * config.hopDuration,
                 Double(min(span.endFrame, validMelFrames)) * config.hopDuration
             )
         }
@@ -713,6 +727,9 @@ public enum CohereWordAligner {
             alignmentError: alignmentError
         )
     }
+
+    /// Log-probability of every label but the blank in a silent frame.
+    private static let silentFrameLabelLogProb: Float = -1_000
 
     // MARK: - CTC forced alignment
 

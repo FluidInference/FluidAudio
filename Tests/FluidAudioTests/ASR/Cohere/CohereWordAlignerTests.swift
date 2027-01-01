@@ -457,6 +457,127 @@ final class CohereWordAlignerTests: XCTestCase {
         }
     }
 
+    /// Aligns `text` on logits that favor `frames[t]` in frame `t`, more so for the frames in `strong`.
+    private func times(
+        _ text: String, frames: [Int], strong: [Int: Int] = [:], silent: [Bool],
+        melFrames: Int? = nil, boundaries: [Float]? = nil, tokenizer: CohereAlignmentTokenizer? = nil
+    ) -> CohereWordAligner.AlignmentResult {
+        let vocabSize = 17
+        var logits = makeLogits(frameTargets: frames, vocabSize: vocabSize)
+        for (frame, label) in strong { logits[frame * vocabSize + label] = 40 }
+        return CohereWordAligner.alignOwnedWindow(
+            text: text, wordTimestampLogits: logits, vocabSize: vocabSize,
+            validMelFrames: melFrames ?? frames.count * 8, wordBoundaryLogits: boundaries,
+            tokenizer: tokenizer ?? makeTestTokenizer(), silentFrames: silent)
+    }
+
+    func testWordIsNotTimedInSilence() {
+        // The head scores "world" higher in frame 1, which is silent, than in frame 6, where it is spoken.
+        let frames = [1, 2, 16, 16, 16, 16, 2, 16]
+        let unmasked = times("hello world", frames: frames, strong: [1: 2], silent: [])
+        XCTAssertEqual(unmasked.wordTimings.map(\.startTime), [0, 0.08])
+        let masked = times(
+            "hello world", frames: frames, strong: [1: 2], silent: [false, true, true, true, true, true, false, false])
+        XCTAssertEqual(masked.wordTimings.map(\.startTime), [0, 0.48])
+        XCTAssertEqual(masked.wordTimings.map(\.endTime), [0.08, 0.56])
+    }
+
+    /// Speech below the silence level can still be transcribed, since the mel is normalized.
+    func testNoMaskWhenEveryFrameIsSilent() {
+        let frames = [16, 16, 1, 16, 16, 2, 16, 16]
+        let result = times("hello world", frames: frames, silent: [Bool](repeating: true, count: 8))
+        XCTAssertEqual(result.wordTimings.map(\.startTime), [0.16, 0.4])
+        XCTAssertEqual(result.tokenTimings.map { $0.confidence > 0.9 }, [true, true])
+    }
+
+    func testNoMaskWhenAudibleFramesAreTooFew() {
+        // "a a" needs a frame per label and a blank between them: three steps. One audible frame, split in two, has two.
+        let frames = [16, 11, 16, 16, 11, 16]
+        let result = times("a a", frames: frames, silent: [true, false, true, true, true, true])
+        XCTAssertEqual(result.wordTimings.map(\.startTime), [0.08, 0.32])
+    }
+
+    func testAudibleFramesAreSplitWhenTheWordsNeedIt() {
+        // Three labels in two audible frames: the mask holds at half frames, 40 ms each.
+        let result = times(
+            "hello world test", frames: [16, 1, 2, 16, 16, 3], strong: [5: 3],
+            silent: [true, false, false, true, true, true])
+        XCTAssertEqual(result.wordTimings.map(\.word), ["hello", "world", "test"])
+        XCTAssertEqual(result.wordTimings.map(\.startTime), [0.08, 0.16, 0.2])
+        XCTAssertEqual(result.wordTimings.map(\.endTime), [0.16, 0.2, 0.24])
+    }
+
+    /// Split frames can place a word past the end of the audio when the last frame is partial.
+    func testNoWordStartsAfterItEnds() {
+        let noMask = times("a a", frames: [11, 16], silent: [], melFrames: 9)
+        XCTAssertEqual(noMask.wordTimings.map(\.startTime), [0, 0.09])
+        XCTAssertEqual(noMask.wordTimings.map(\.endTime), [0.08, 0.09])
+
+        let twoWords = times("hello world", frames: [1, 2], silent: [true, false], melFrames: 9)
+        XCTAssertEqual(twoWords.wordTimings.map(\.startTime), [0.08, 0.09])
+        XCTAssertEqual(twoWords.wordTimings.map(\.endTime), [0.09, 0.09])
+
+        let threeWords = times(
+            "hello world test", frames: [16, 16, 1, 2], strong: [3: 2], silent: [true, true, false, false],
+            melFrames: 26)
+        XCTAssertEqual(threeWords.wordTimings.map(\.startTime), [0.16, 0.24, 0.26])
+        XCTAssertEqual(threeWords.wordTimings.map(\.endTime), [0.24, 0.26, 0.26])
+        XCTAssertEqual(threeWords.tokenTimings.map(\.startTime), [0.16, 0.24, 0.26])
+    }
+
+    func testBoundaryRefinementStartsFromTheMaskedTimes() {
+        // The boundary head likes "world" equally well at its silent place (0.10 s) and where it is spoken (0.50 s).
+        var boundaries = [Float](repeating: -6, count: 64 * 2)
+        for (start, end) in [(0, 7), (10, 17), (50, 57)] {
+            boundaries[start * 2] = 6
+            boundaries[end * 2 + 1] = 6
+        }
+        let frames = [1, 2, 16, 16, 16, 16, 2, 16]
+        let silent = [false, true, true, true, true, true, false, false]
+        let unmasked = times("hello world", frames: frames, strong: [1: 2], silent: [], boundaries: boundaries)
+        XCTAssertEqual(unmasked.wordTimings.map(\.startTime), [0, 0.1])
+        let masked = times("hello world", frames: frames, strong: [1: 2], silent: silent, boundaries: boundaries)
+        XCTAssertNil(masked.alignmentError)
+        XCTAssertEqual(masked.wordTimings.map(\.startTime), [0, 0.5])
+        XCTAssertEqual(masked.wordTimings.map(\.endTime), [0.07, 0.57])
+    }
+
+    func testMaskShorterOrLongerThanTheWindow() {
+        let frames = [1, 2, 16, 16, 16, 16, 2, 16]
+        let short = times("hello world", frames: frames, strong: [1: 2], silent: [false, true])
+        XCTAssertEqual(short.wordTimings.map(\.startTime), [0, 0.48])
+        // Entries past the last frame neither count nor mask.
+        let long = times(
+            "hello world", frames: frames, strong: [1: 2],
+            silent: [false, true] + [Bool](repeating: false, count: 6)
+                + [Bool](repeating: true, count: 8))
+        XCTAssertEqual(long.wordTimings.map(\.startTime), [0, 0.48])
+    }
+
+    func testNegativeBlankIdIsAnErrorNotATrap() {
+        let tok = CohereAlignmentTokenizer(vocab: ["<unk>": 0, "\u{2581}": -1, "a": 8], merges: [])
+        let result = times("a", frames: [16, 8, 8], silent: [true, false, false], tokenizer: tok)
+        XCTAssertTrue(result.wordTimings.isEmpty)
+        XCTAssertEqual(result.alignmentError, "Blank id -1 is outside the 17 CTC classes.")
+    }
+
+    func testSilentFramesStayBelowMinus80dBFS() {
+        // One sample decides each 1,280-sample frame; the last frame is partial, the one after it past the audio.
+        var audio = [Float](repeating: 0, count: 1_280 * 3 + 100)
+        audio[1_279] = -0.99e-4
+        audio[1_280] = 1.01e-4
+        audio[3_839] = -1.01e-4
+        XCTAssertEqual(CoherePipeline.silentFrames(audio, count: 5, hopLength: 160), [true, false, false, true, false])
+    }
+
+    func testSilentFramesFollowTheHopOfTheMel() {
+        // Sound only in samples 640 to 1,279: frame 1 at a hop of 80, frame 0 at 160.
+        var audio = [Float](repeating: 0, count: 2_560)
+        for i in 640..<1_280 { audio[i] = 0.1 }
+        XCTAssertEqual(CoherePipeline.silentFrames(audio, count: 4, hopLength: 80), [true, false, true, true])
+        XCTAssertEqual(CoherePipeline.silentFrames(audio, count: 2, hopLength: 160), [false, true])
+    }
+
     func testAlignWindowTimesGivenUnitsAndKeepsTheirIndices() {
         let tok = makeTestTokenizer()
         let vocabSize = 17

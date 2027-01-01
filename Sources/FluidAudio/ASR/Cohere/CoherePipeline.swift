@@ -1124,7 +1124,7 @@ public actor CoherePipeline {
                 try alignWords(
                     tokenIds: decoded.tokens, text: text, alignment: alignment, inputs: inputs,
                     featureLength: featureLength, vocabulary: models.vocabulary, language: settings.language,
-                    timeOffset: timeOffset)
+                    timeOffset: timeOffset, audio: audio, hopLength: melConfig.hopLength)
             }
             alignmentSecs = CFAbsoluteTimeGetCurrent() - align0
             wordTimings = aligned.result.wordTimings
@@ -1856,7 +1856,9 @@ public actor CoherePipeline {
         featureLength: Int,
         vocabulary: [Int: String],
         language: CohereAsrConfig.Language?,
-        timeOffset: Double
+        timeOffset: Double,
+        audio: [Float],
+        hopLength: Int
     ) throws -> (result: CohereWordAligner.AlignmentResult, timedWordTokenRanges: [Range<Int>]) {
         let featLen = try MLMultiArray(shape: [1], dataType: .int32)
         featLen[0] = NSNumber(value: featureLength)
@@ -1910,9 +1912,25 @@ public actor CoherePipeline {
             tokenizer: alignment.tokenizer,
             language: language,
             timeOffsetSeconds: timeOffset,
+            silentFrames: silentFrames(audio, count: numFrames, hopLength: hopLength, config: config),
             config: config)
         let ranges = result.timedUnitIndices.map { units[$0].tokens }
         return (result, ranges)
+    }
+
+    /// Which of the first `count` CTC frames stay below -80 dBFS (three steps of
+    /// 16-bit audio). At the -60 dBFS of `skipSilentWindows` a frame can still
+    /// hold quiet speech, which the normalized mel makes audible to the models.
+    /// A frame past the end of the audio is not silent. `hopLength` is the mel's own.
+    static func silentFrames(
+        _ audio: [Float], count: Int, hopLength: Int, config: CohereWordAligner.Config = .init()
+    ) -> [Bool] {
+        let frameSamples = config.subsamplingFactor * hopLength
+        return (0..<count).map { frame in
+            let start = frame * frameSamples
+            guard start < audio.count else { return false }
+            return isEffectivelySilent(audio[start..<min(start + frameSamples, audio.count)], peakThreshold: 1e-4)
+        }
     }
 
     /// The first `rows` rows of a `[1, rows', columns]` array as a flat
