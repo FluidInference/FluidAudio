@@ -499,19 +499,19 @@ own Rust runtime with its long-recording path and the same beam, scored the same
 
 | Language mode | Recordings | fp16, Neural Engine | INT4, GPU | TinyASR runtime |
 |---|---|---|---|---|
-| Hindi, Devanagari (`hi-Deva`) | 418 | 11.79 / 7.41 | 11.84 / 7.43 | 11.73 / 7.34 |
-| Hindi, English words in Latin (`hi`) | 418 | 13.39 / 13.11 | 13.37 / 13.10 | 13.14 / 12.71 |
-| Marathi, Devanagari (`mr-Deva`) | 1015 | 20.60 / 9.87 | 20.61 / 9.85 | 20.40 / 9.62 |
-| Marathi, English words in Latin (`mr`) | 1015 | 22.25 / 15.45 | 22.29 / 15.52 | 21.91 / 15.06 |
-| Urdu (`ur`) | 299 | 15.82 / 6.66 | 15.79 / 6.67 | 15.79 / 6.64 |
+| Hindi, Devanagari (`hi-Deva`) | 418 | 11.77 / 7.37 | 11.82 / 7.40 | 11.73 / 7.34 |
+| Hindi, English words in Latin (`hi`) | 418 | 13.43 / 13.25 | 13.41 / 13.23 | 13.14 / 12.71 |
+| Marathi, Devanagari (`mr-Deva`) | 1015 | 20.55 / 9.79 | 20.56 / 9.80 | 20.40 / 9.62 |
+| Marathi, English words in Latin (`mr`) | 1015 | 22.23 / 15.51 | 22.20 / 15.45 | 21.91 / 15.06 |
+| Urdu (`ur`) | 299 | 15.84 / 6.67 | 15.83 / 6.69 | 15.79 / 6.64 |
 
 The model card's FLEURS numbers (Hindi 10.4 / 3.9, Marathi 18.2 / 5.5, Urdu 13.1 / 4.6) use different scoring rules; its
 own runtime gives the last column here. Counting CER per Unicode scalar and keeping text in parentheses, `hi-Deva` scores
-10.53 / 3.92.
+10.51 / 3.91.
 
 iPhone 14 Pro Max, same app run, encoder and search included. 248 of the recordings (81 Hindi, 67 Marathi, 100 Urdu)
 ran back to back with a beam of 4, then every fourth one with greedy search. The phone reached the `serious` thermal state during the first pass and
-stayed there. WER on the phone was within 0.1 points of the Mac for every language.
+stayed there. This was measured before the port ran the VAD. WER on the phone was within 0.1 points of the Mac for every language.
 
 | Encoder | RTFx, beam 4 | RTFx, greedy | First load | App memory after the pass |
 |---|---|---|---|---|

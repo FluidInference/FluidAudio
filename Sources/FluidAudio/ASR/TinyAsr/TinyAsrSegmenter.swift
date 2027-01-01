@@ -36,9 +36,11 @@ enum TinyAsrSegmenter {
     }
 
     /// Where to cut: after the last sentence end, else at the longest pause. The last word is never kept, since the
-    /// window may have ended inside it. `nil` if there are too few words to choose from.
-    static func cut(_ words: [Word]) -> Cut? {
-        guard words.count >= 2 else { return nil }
+    /// window may have ended inside it.
+    static func cut(_ words: [Word], position: Int, windowEnd: Int) -> Cut {
+        guard words.count >= 2 else {
+            return cutNearSilence(words.first, position: position, windowEnd: windowEnd)
+        }
         let candidates = words.indices.dropLast()
         if let index = candidates.last(where: { endsSentence(words[$0]) }) {
             return cut(words, after: index, contextSamples: TinyAsrConfig.sentenceContextSamples)
@@ -47,6 +49,23 @@ enum TinyAsrSegmenter {
         let hasPause = longest.map { pause(words, after: $0) > 0.001 } ?? false
         let index = hasPause ? longest ?? words.count - 2 : words.count - 2
         return cut(words, after: index, contextSamples: TinyAsrConfig.pauseContextSamples)
+    }
+
+    /// The cut for a window with at most one word. Speech may have started just before the window ended, so its last
+    /// second is heard again, along with a word that reaches into it. A word right at `position` is kept, as the next
+    /// window has to start after it.
+    private static func cutNearSilence(_ word: Word?, position: Int, windowEnd: Int) -> Cut {
+        let context = TinyAsrConfig.sentenceContextSamples
+        let tail = windowEnd - context
+        let rate = Double(TinyAsrConfig.sampleRate)
+        guard let word, let first = word.first, let last = word.last else {
+            return Cut(wordCount: 0, sample: tail, contextSamples: context)
+        }
+        let beforeWord = Int(first.startTime * rate) - context / 2
+        guard Int(last.startTime * rate) >= tail, beforeWord > position else {
+            return Cut(wordCount: 1, sample: tail, contextSamples: context)
+        }
+        return Cut(wordCount: 0, sample: min(beforeWord, tail), contextSamples: context)
     }
 
     private static func cut(_ words: [Word], after index: Int, contextSamples: Int) -> Cut {
@@ -68,7 +87,7 @@ enum TinyAsrSegmenter {
         return text.last.map(sentenceEnds.contains) ?? false
     }
 
-    private static func text(of word: Word) -> String {
+    static func text(of word: Word) -> String {
         word.map(\.token).joined().replacingOccurrences(of: "▁", with: "")
     }
 }

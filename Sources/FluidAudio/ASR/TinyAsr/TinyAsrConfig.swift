@@ -23,7 +23,6 @@ public enum TinyAsrConfig {
     static let encoderDim = 512
     static let decoderStateDim = 512
     static let blankId = 0
-    static let durationCount = 5
     /// Zero-duration tokens allowed on one frame before the search is forced on.
     static let maxSymbolsPerFrame = 5
     /// Rows the decoder and joint accept at once, and so the widest beam.

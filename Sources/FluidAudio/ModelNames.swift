@@ -549,9 +549,9 @@ public enum Repo: String, CaseIterable, Sendable {
             return "paradee-8m-coreml/int8"
         case .paradeeFp32:
             return "paradee-8m-coreml/fp32"
-        // Single path component: AsrModels resolves `<parent>/<folderName>` from the cache directory.
         case .tinyAsrHiMrUr:
             return "tinyasr-hi-mr-ur"
+        // Single path component: AsrModels resolves `<parent>/<folderName>` from the cache directory.
         case .bark3:
             return "bark-3.0"
         case .bark3Clean:

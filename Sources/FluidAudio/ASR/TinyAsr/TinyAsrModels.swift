@@ -1,10 +1,10 @@
 @preconcurrency import CoreML
 import Foundation
 
-/// TinyASR encoder weight format. Both hold the published weights without loss of accuracy.
+/// TinyASR encoder weight format. Both are equally accurate.
 public enum TinyAsrEncoderPrecision: String, CaseIterable, Sendable {
-    /// Half-precision weights (116 MB) on the Neural Engine. The default: it also works while an iOS app is in the
-    /// background, where the GPU is unavailable.
+    /// Half-precision weights (116 MB) on the Neural Engine. The default: iOS generally does not
+    /// let apps use the GPU in the background.
     case fp16
     /// The published INT4 weights, stored exactly (34 MB), on the GPU. Needs macOS 15 / iOS 18.
     case int4

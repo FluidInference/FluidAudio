@@ -4,30 +4,38 @@ import Foundation
 /// TinyASR output.
 public struct TinyAsrTranscription: Sendable {
     public let text: String
+    /// When the model wrote each token, which is about 0.3 s after its sound.
     public let tokenTimings: [TokenTiming]
-    public var wordTimings: [WordTiming] { buildWordTimings(from: tokenTimings) }
+    /// When each word was said.
+    public let wordTimings: [WordTiming]
 }
 
 /// Transcribes Hindi, Marathi and Urdu with TelegramMessenger/TinyASR.
 ///
 /// Audio of any length is accepted. A recording longer than one encoder window (about 14 s) is cut at the last
 /// sentence end in the window, or at its longest pause, and continued from there with some audio heard again.
+/// Silero VAD finds the speech first, and long silences are shortened before the model hears them.
 public actor TinyAsrManager {
     private let models: TinyAsrModels
+    private let vad: VadManager?
     private let features: TinyAsrFeatures
 
-    public init(models: TinyAsrModels) throws {
+    /// - Parameter vad: Finds the speech. Pass `nil` only for audio without long silences: the model can write words
+    ///   that were not said into them.
+    public init(models: TinyAsrModels, vad: VadManager?) throws {
         self.models = models
+        self.vad = vad
         self.features = try TinyAsrFeatures()
     }
 
-    /// Loads models from the default cache, downloading them if needed.
+    /// Loads the models and Silero VAD from the default cache, downloading them if needed.
     public static func load(
         precision: TinyAsrEncoderPrecision = .fp16,
         progressHandler: ProgressHandler? = nil
     ) async throws -> TinyAsrManager {
         try TinyAsrManager(
-            models: await TinyAsrModels.downloadAndLoad(precision: precision, progressHandler: progressHandler))
+            models: await TinyAsrModels.downloadAndLoad(precision: precision, progressHandler: progressHandler),
+            vad: await VadManager())
     }
 
     /// Transcribes an audio file.
@@ -47,6 +55,37 @@ public actor TinyAsrManager {
     public func transcribeDetailed(
         audio: [Float], language: TinyAsrLanguage, beamWidth: Int = TinyAsrConfig.maxBeamWidth
     ) async throws -> TinyAsrTranscription {
+        guard let vad else {
+            return Self.transcription(
+                try tokenTimings(in: audio, language: language, beamWidth: beamWidth), speech: nil)
+        }
+        let speech = TinyAsrSilence.speech(
+            probabilities: try await vad.process(audio).map(\.probability), chunkSize: VadManager.chunkSize,
+            sampleCount: audio.count)
+        let shortened = TinyAsrSilence.shorten(audio, speech: speech)
+        let timings = try tokenTimings(in: shortened.samples, language: language, beamWidth: beamWidth)
+        return Self.transcription(
+            timings.map { timing in
+                let start = shortened.originalTime(timing.startTime)
+                return TokenTiming(
+                    token: timing.token, tokenId: timing.tokenId, startTime: start,
+                    endTime: start + timing.endTime - timing.startTime, confidence: timing.confidence)
+            }, speech: speech)
+    }
+
+    // MARK: - Private
+
+    private static func transcription(_ timings: [TokenTiming], speech: [Range<Int>]?) -> TinyAsrTranscription {
+        let text = timings.map(\.token).joined().replacingOccurrences(of: "▁", with: " ")
+        return TinyAsrTranscription(
+            text: text.trimmingCharacters(in: .whitespaces), tokenTimings: timings,
+            wordTimings: TinyAsrWordTimes.wordTimings(from: timings, speech: speech))
+    }
+
+    /// Transcribes window by window.
+    private func tokenTimings(
+        in audio: [Float], language: TinyAsrLanguage, beamWidth: Int
+    ) throws -> [TokenTiming] {
         let search = try TinyAsrSearch(decoder: models.decoder, joint: models.joint, language: language)
         var timings: [TokenTiming] = []
         var position = 0
@@ -62,21 +101,17 @@ public actor TinyAsrManager {
             if context > 0 {
                 words = TinyAsrSegmenter.words(words, startingAt: Self.seconds(position))
             }
-            guard end < audio.count, let cut = TinyAsrSegmenter.cut(words) else {
+            guard end < audio.count else {
                 timings += words.flatMap { $0 }
-                position = end
-                context = 0
-                continue
+                break
             }
+            let cut = TinyAsrSegmenter.cut(words, position: position, windowEnd: end)
             timings += words.prefix(cut.wordCount).flatMap { $0 }
             context = cut.contextSamples
             position = max(cut.sample, position + TinyAsrConfig.samplesPerOutputFrame)
         }
-        let text = timings.map(\.token).joined().replacingOccurrences(of: "▁", with: " ")
-        return TinyAsrTranscription(text: text.trimmingCharacters(in: .whitespaces), tokenTimings: timings)
+        return timings
     }
-
-    // MARK: - Private
 
     /// Row-major `[frames, 512]` encoder output for up to `TinyAsrConfig.maxWindowSamples` samples.
     private func encode(_ audio: [Float], language: TinyAsrLanguage) throws -> [Float] {

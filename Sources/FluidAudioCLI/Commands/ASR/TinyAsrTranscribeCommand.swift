@@ -6,6 +6,7 @@ import Foundation
 struct TinyAsrOptions {
     var precision = TinyAsrEncoderPrecision.fp16
     var beamWidth = TinyAsrConfig.maxBeamWidth
+    var usesVad = true
     var modelDirectory: URL?
 
     /// Consumes the option at `index` if it is one of these, moving past its value.
@@ -14,6 +15,7 @@ struct TinyAsrOptions {
         case "--fp16": precision = .fp16
         case "--int4": precision = .int4
         case "--greedy": beamWidth = 1
+        case "--no-vad": usesVad = false
         case "--model-dir":
             guard index + 1 < arguments.count else {
                 throw ASRError.processingFailed("--model-dir needs a path")
@@ -26,14 +28,20 @@ struct TinyAsrOptions {
     }
 
     func makeManager() async throws -> TinyAsrManager {
-        guard let modelDirectory else { return try await TinyAsrManager.load(precision: precision) }
-        return try TinyAsrManager(models: TinyAsrModels.load(from: modelDirectory, precision: precision))
+        let models: TinyAsrModels
+        if let modelDirectory {
+            models = try TinyAsrModels.load(from: modelDirectory, precision: precision)
+        } else {
+            models = try await TinyAsrModels.downloadAndLoad(precision: precision)
+        }
+        return try TinyAsrManager(models: models, vad: usesVad ? await VadManager() : nil)
     }
 
     static let usage = """
           --fp16            fp16 encoder on the Neural Engine (default)
           --int4            Exact INT4 encoder on the GPU, a third of the size (macOS 15+)
           --greedy          Greedy search instead of a beam of 4
+          --no-vad          Do not look for speech first
           --model-dir PATH  Load models from a local directory instead of downloading
         """
 }
