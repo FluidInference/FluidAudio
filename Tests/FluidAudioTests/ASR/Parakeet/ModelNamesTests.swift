@@ -9,8 +9,13 @@ final class ModelNamesTests: XCTestCase {
 
     func testRepoRemotePathContainsOwner() {
         for repo in Repo.allCases {
-            // Phonon-2.5 initially uses the validated contributor-hosted artifacts.
-            let owner = repo == .phonon25 ? "ferdinandl007/" : "FluidInference/"
+            // Phonon-2.5 and TinyASR initially use the validated contributor-hosted artifacts.
+            let owner =
+                switch repo {
+                case .phonon25: "ferdinandl007/"
+                case .tinyAsrHiMrUr: "Amit-I/"
+                default: "FluidInference/"
+                }
             XCTAssertTrue(repo.remotePath.hasPrefix(owner), "\(repo) remotePath should start with '\(owner)'")
         }
     }

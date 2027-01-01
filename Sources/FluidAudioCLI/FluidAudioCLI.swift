@@ -110,6 +110,10 @@ struct FluidAudioCLI {
             await CampPlusEmbedCommand.run(arguments: Array(arguments.dropFirst(2)))
         case "fsmn-vad-segment":
             await FsmnVadSegmentCommand.run(arguments: Array(arguments.dropFirst(2)))
+        case "tinyasr-transcribe":
+            await TinyAsrTranscribeCommand.run(arguments: Array(arguments.dropFirst(2)))
+        case "tinyasr-benchmark":
+            await TinyAsrBenchmark.run(arguments: Array(arguments.dropFirst(2)))
         case "sensevoice-benchmark":
             await SenseVoiceBenchmark.run(arguments: Array(arguments.dropFirst(2)))
         case "paraformer-transcribe":

@@ -46,6 +46,8 @@ public enum Repo: String, CaseIterable, Sendable {
     /// 3-stage: fp32 CPU preprocessor (waveform→560-d LFR feats) + fp16 ANE
     /// encoder+CTC (+ fp32 fallback) + host greedy-CTC decode. See ASR/SenseVoice.
     case senseVoiceSmall = "FluidInference/sensevoice-small-coreml"
+    /// TelegramMessenger/TinyASR hi-mr-ur: Zipformer2 TDT for Hindi, Marathi and Urdu. See ASR/TinyAsr.
+    case tinyAsrHiMrUr = "Amit-I/tinyasr-coreml/hi-mr-ur"
     /// Nemotron 3.5 Transcribe Lite — the ASR encoder + CTC timestamp head of NVIDIA's
     /// Nemotron 3.5 Transcribe without its LLM: words with 40 ms start times.
     /// See ASR/NemotronTranscribeLite.
@@ -227,6 +229,8 @@ public enum Repo: String, CaseIterable, Sendable {
             return "parakeet-ctc-0.6b-coreml"
         case .senseVoiceSmall:
             return "sensevoice-small-coreml"
+        case .tinyAsrHiMrUr:
+            return "tinyasr-coreml"
         case .nemotron35TranscribeLite:
             return "nemotron-3.5-transcribe-lite-coreml"
         case .lfm3Audio:
@@ -360,6 +364,8 @@ public enum Repo: String, CaseIterable, Sendable {
             return "FluidInference/bark-3.0-coreml"
         case .phonon25:
             return rawValue
+        case .tinyAsrHiMrUr:
+            return "Amit-I/tinyasr-coreml"
         default:
             return "FluidInference/\(name)"
         }
@@ -377,6 +383,8 @@ public enum Repo: String, CaseIterable, Sendable {
             return "df2625ac79a7ac6b65ad868fee6d80f320da4232"
         case .phonon25:
             return "a3de99843d5a0c69ea83ba83aa2ff60f28783da8"
+        case .tinyAsrHiMrUr:
+            return "2a228548670cf67ae35ad9b82ea304447fb12787"
         default:
             return "main"
         }
@@ -385,6 +393,8 @@ public enum Repo: String, CaseIterable, Sendable {
     /// Subdirectory within repo (for repos with multiple model variants)
     public var subPath: String? {
         switch self {
+        case .tinyAsrHiMrUr:
+            return "hi-mr-ur"
         case .kokoroAne:
             return "ANE"
         case .kokoroAneZh:
@@ -540,6 +550,8 @@ public enum Repo: String, CaseIterable, Sendable {
         case .paradeeFp32:
             return "paradee-8m-coreml/fp32"
         // Single path component: AsrModels resolves `<parent>/<folderName>` from the cache directory.
+        case .tinyAsrHiMrUr:
+            return "tinyasr-hi-mr-ur"
         case .bark3:
             return "bark-3.0"
         case .bark3Clean:
@@ -806,6 +818,21 @@ public enum ModelNames {
         /// Core AI repo download set: `"recognition"` = the LM only, otherwise LM + depth decoder.
         public static func coreAIRequiredModels(variant: String?) -> Set<String> {
             variant == "recognition" ? coreAIBundleFiles(coreAILanguageModel) : coreAIRequiredModels
+        }
+    }
+
+    /// TinyASR model names: encoder (INT4 on the GPU or fp16 on the Neural Engine), decoder and joint (INT8, CPU).
+    public enum TinyAsr {
+        public static let encoderInt4File = "encoder_int4.mlmodelc"
+        public static let encoderFp16File = "encoder_fp16.mlmodelc"
+        public static let decoderFile = "decoder.mlmodelc"
+        public static let jointFile = "joint.mlmodelc"
+        public static let vocabularyFile = "vocab.json"
+
+        /// `precision` is a `TinyAsrEncoderPrecision` raw value; `nil` means `.fp16`.
+        public static func requiredModels(precision: String? = nil) -> Set<String> {
+            let encoder = (precision.flatMap(TinyAsrEncoderPrecision.init) ?? .fp16).fileName
+            return [encoder, decoderFile, jointFile]
         }
     }
 
@@ -2202,6 +2229,8 @@ public enum ModelNames {
             return ModelNames.CTC.requiredFiles
         case .senseVoiceSmall:
             return ModelNames.SenseVoice.requiredModels(precision: variant)
+        case .tinyAsrHiMrUr:
+            return ModelNames.TinyAsr.requiredModels(precision: variant)
         case .nemotron35TranscribeLite:
             return ModelNames.NemotronTranscribeLite.requiredModels
         case .lfm3Audio:
