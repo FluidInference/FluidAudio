@@ -18,7 +18,7 @@ enum RomanceNumberNormalizer {
         let group = language == .french ? "[.\\u00A0\\u202F ]" : "[.]"
         // French sets a (narrow) space before %.
         let percent = language == .french ? "(?:[\\u00A0\\u202F ]?%)?" : "%?"
-        let pattern = "\\d{1,3}(?:\(group)\\d{3})+(?:,\\d+)?\(percent)|\\d+(?:[,.]\\d+)?\(percent)"
+        let pattern = "\\d{1,3}(?:\(group)\\d{3}(?!\\d))+(?:,\\d+)?\(percent)|\\d+(?:[,.]\\d+)?\(percent)"
         guard let regex = try? NSRegularExpression(pattern: pattern) else { return text }
         var result = ""
         var cursor = text.startIndex
@@ -62,8 +62,14 @@ enum RomanceNumberNormalizer {
             let leadingZeros = fraction.prefix { $0 == "0" }.count
             let zero = language == .spanish ? "cero" : "zéro"
             var fractionWords = Array(repeating: zero, count: leadingZeros)
-            if let rest = Int64(fraction.dropFirst(leadingZeros)), leadingZeros < fraction.count {
+            let remaining = fraction.dropFirst(leadingZeros)
+            if let rest = Int64(remaining) {
                 fractionWords.append(cardinal(rest, language))
+            } else {
+                // A fraction can have more significant digits than fit in Int64.
+                for digit in remaining.compactMap(\.wholeNumberValue) {
+                    fractionWords.append(cardinal(Int64(digit), language))
+                }
             }
             words += " \(separator) " + fractionWords.joined(separator: " ")
         }
