@@ -110,6 +110,12 @@ struct FluidAudioCLI {
             await CampPlusEmbedCommand.run(arguments: Array(arguments.dropFirst(2)))
         case "fsmn-vad-segment":
             await FsmnVadSegmentCommand.run(arguments: Array(arguments.dropFirst(2)))
+        case "tinyasr-language":
+            await TinyAsrLanguageCommand.run(arguments: Array(arguments.dropFirst(2)))
+        case "tinyasr-transcribe":
+            await TinyAsrTranscribeCommand.run(arguments: Array(arguments.dropFirst(2)))
+        case "tinyasr-benchmark":
+            await TinyAsrBenchmark.run(arguments: Array(arguments.dropFirst(2)))
         case "sensevoice-benchmark":
             await SenseVoiceBenchmark.run(arguments: Array(arguments.dropFirst(2)))
         case "paraformer-transcribe":
@@ -176,6 +182,9 @@ struct FluidAudioCLI {
                 lfm3-audio              LFM3-Audio-2B: transcribe | live | tts | benchmark (Core ML / Core AI)
                 cohere-transcribe       Transcribe using Cohere Transcribe (cache-external pipeline, 14 languages)
                 cohere-benchmark        Run Cohere Transcribe FLEURS benchmark
+                tinyasr-transcribe      Transcribe with a TinyASR language pack
+                tinyasr-language        Tell which language is spoken
+                tinyasr-benchmark       Score TinyASR on a directory of recordings with transcripts
                 canary-transcribe       Transcribe using Canary-1B-v2 (beta model conversion)
                 canary-earnings-benchmark  Run Canary-1B-v2 earnings custom-vocab benchmark (beta)
                 download                Download evaluation datasets

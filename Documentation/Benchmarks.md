@@ -490,6 +490,69 @@ Post-training weight quantization of the encoder — **~half the size, accuracy-
 swift run -c release fluidaudiocli sensevoice-benchmark --languages en_us,cmn_hans_cn --samples all
 ```
 
+## TinyASR
+
+Language packs of TelegramMessenger/TinyASR. See [ASR/TinyAsr.md](ASR/TinyAsr.md).
+
+Full FLEURS test sets, beam of 4, WER / CER in percent from `tinyasr-benchmark` on an M3 Pro. The reference is the model's
+own Rust runtime with its long-recording path and the same beam, scored the same way.
+
+| Pack | Language | Recordings | fp16, Neural Engine | INT4, GPU | TinyASR runtime |
+|---|---|---|---|---|---|
+| `en-ru-uk` | English | 647 | 9.63 / 5.11 | 9.63 / 5.09 | 9.76 / 5.20 |
+| `en-ru-uk` | Russian | 775 | 8.58 / 3.72 | 8.57 / 3.71 | 8.62 / 3.67 |
+| `en-ru-uk` | Ukrainian | 750 | 7.54 / 2.99 | 7.58 / 2.99 | 7.78 / 3.05 |
+| `en-es-it-pt` | English | 647 | 11.28 / 6.20 | 11.29 / 6.19 | 11.29 / 6.22 |
+| `en-es-it-pt` | Spanish | 908 | 6.78 / 3.31 | 6.80 / 3.32 | 6.87 / 3.31 |
+| `en-es-it-pt` | Italian | 865 | 6.85 / 3.31 | 6.85 / 3.31 | 6.84 / 3.27 |
+| `en-es-it-pt` | Portuguese | 919 | 8.73 / 4.34 | 8.73 / 4.33 | 8.78 / 4.32 |
+| `ko` | Korean | 382 | 11.56 / 3.45 | 11.55 / 3.46 | 11.39 / 3.34 |
+| `hi-mr-ur` | Hindi, Devanagari (`hi-Deva`) | 418 | 11.77 / 7.37 | 11.82 / 7.40 | 11.73 / 7.34 |
+| `hi-mr-ur` | Hindi, English words in Latin (`hi`) | 418 | 13.43 / 13.25 | 13.41 / 13.23 | 13.14 / 12.71 |
+| `hi-mr-ur` | Marathi, Devanagari (`mr-Deva`) | 1015 | 20.55 / 9.79 | 20.56 / 9.80 | 20.40 / 9.62 |
+| `hi-mr-ur` | Marathi, English words in Latin (`mr`) | 1015 | 22.23 / 15.51 | 22.20 / 15.45 | 21.91 / 15.06 |
+| `hi-mr-ur` | Urdu (`ur`) | 299 | 15.84 / 6.67 | 15.83 / 6.69 | 15.79 / 6.64 |
+
+The model card's FLEURS numbers use different scoring rules (for example Hindi 10.4 / 3.9); its own runtime gives the last
+column here. Counting CER per Unicode scalar and keeping text in parentheses, `hi-Deva` scores 10.51 / 3.91.
+
+Speed on the M3 Pro, `en-ru-uk`, 111 English recordings, two runs: 43x to 44x real time with the fp16 encoder and 42x to
+45x with INT4, both with a beam of 4; 117x and 137x with greedy search on fp16.
+
+### Live and other features
+
+FLEURS recordings fed in 0.1 s pieces, 111 per language, punctuation ignored and CER per Unicode scalar:
+
+| Language | Live | The same as recordings | TinyASR runtime, live |
+|---|---|---|---|
+| English (`en-ru-uk`) | 8.63 / 3.82 | 8.67 / 3.91 | 8.12 / 3.71 |
+| Korean (`ko`) | 15.35 / 7.49 | 15.18 / 7.34 | 15.58 / 7.47 |
+
+Live transcription ran at 9x real time on the M3 Pro.
+
+- **End of turn:** the same answer as TinyASR's runtime on 32 of 32 whole and cut English turns (16 per pack), with
+  probabilities up to 0.11 apart.
+- **Language detection:** the same answer as TinyASR's runtime on 60 of 60 recordings in English, Korean, Hindi, Marathi
+  and Urdu. 51 are right among all 78 languages and 54 when choosing among those five.
+- **Paragraphs:** the same layout as TinyASR's runtime on four texts of 60 to 150 sentences in English, Hindi and Korean.
+- **Custom vocabulary:** given the 32 names that were missed in 111 English recordings, it wrote 9 of their 37 occurrences
+  (2 without it) and one more wrong word. WER on the same recordings is 9.26 against 9.05 for greedy search without a
+  vocabulary and 8.67 for the beam.
+
+### iPhone
+
+iPhone 14 Pro Max, `hi-mr-ur`, same app run, encoder and search included. 248 of the recordings (81 Hindi, 67 Marathi, 100 Urdu)
+ran back to back with a beam of 4, then every fourth one with greedy search. The phone reached the `serious` thermal state during the first pass and
+stayed there. This was measured before the port ran the VAD. WER on the phone was within 0.1 points of the Mac for every language.
+
+| Encoder | RTFx, beam 4 | RTFx, greedy | First load | App memory after the pass |
+|---|---|---|---|---|
+| INT4, GPU | 37x | 76x | 8.4 s | 133 MB (150 MB peak) |
+| fp16, Neural Engine | 36x | 121x | 13.8 s | 38 MB |
+
+First load includes Core ML compiling the model for the device and one transcription; loading again took under 1 s.
+App memory does not include memory the Neural Engine holds outside the app.
+
 ## Paraformer
 
 Non-autoregressive Mandarin (zh) ASR: SANM encoder + CIF predictor (host
