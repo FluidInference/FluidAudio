@@ -156,7 +156,8 @@ struct ParadeeG2P {
         var start = 0
         while start < rows.count {
             let batch = Array(rows[start..<min(start + Self.maxBatch, rows.count)])
-            out += try predictBatch(batch)
+            // One pool per prediction; see `ParadeeManager.synthesize(chunks:voice:speed:noiseSeed:)`.
+            out += try autoreleasepool { try predictBatch(batch) }
             start += batch.count
         }
         return out
