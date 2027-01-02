@@ -194,9 +194,13 @@ public actor ParadeeManager {
             try Task.checkCancellation()
             let ids = try vocab.encode(chunk)
             guard ids.count > 2 else { continue }
-            samples += try ParadeeSynthesizer.synthesize(
-                inputIds: ids, voice: voiceIndex, speed: speed, noiseSeed: noiseSeed &+ UInt64(index),
-                text: text, acoustic: acoustic)
+            // Core ML autoreleases its output arrays when they are read. A caller that speaks one text
+            // after another may never suspend, and then only this pool lets go of them.
+            samples += try autoreleasepool {
+                try ParadeeSynthesizer.synthesize(
+                    inputIds: ids, voice: voiceIndex, speed: speed, noiseSeed: noiseSeed &+ UInt64(index),
+                    text: text, acoustic: acoustic)
+            }
         }
         guard !samples.isEmpty else {
             throw ParadeeError.inputProcessingFailed("no speakable phonemes in input")
