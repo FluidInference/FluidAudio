@@ -54,6 +54,8 @@ public actor KokoroAneManager {
     private var englishPhonemizer: KokoroAneEnglishPhonemizer?
     private var englishCustomLexicon: [String: String] = [:]
     private let englishLexiconCache = LexiconAssetCache()
+    private var britishPhonemizer: KokoroAneEnglishPhonemizer?
+    private let britishLexiconCache = LexiconAssetCache()
     /// Set once ``prepareEnglishFrontend()`` has fetched and loaded the
     /// English G2P assets.
     private var englishFrontendReady = false
@@ -289,6 +291,7 @@ public actor KokoroAneManager {
         englishCustomLexicon = entries
         // Rebuild the cached frontend with the new overrides on next use.
         englishPhonemizer = nil
+        britishPhonemizer = nil
     }
 
     /// English text → phonemes in this variant's vocab, through the English
@@ -333,6 +336,7 @@ public actor KokoroAneManager {
     public func cleanup() async {
         await store.cleanup()
         englishPhonemizer = nil
+        britishPhonemizer = nil
     }
 
     // MARK: - Synthesis
@@ -423,7 +427,7 @@ public actor KokoroAneManager {
     private func synthesizeChunks(
         text: String, voice: String?, speed: Float, deliver: (KokoroAneSynthesisResult) -> Void
     ) async throws -> (normalizedText: String?, phonemes: String) {
-        let frontend = try await resolveFrontend(for: text)
+        let frontend = try await resolveFrontend(for: text, voice: voice)
         // Chunk after normalization / G2P so written forms are never split; the
         // cap is in Unicode scalars, as the vocab encoder counts it (#712, #940).
         let chunks = Self.chunks(
@@ -571,7 +575,8 @@ public actor KokoroAneManager {
     /// punctuation mark from the input to the mark as written (Mandarin
     /// text only; `nil` elsewhere, see ``KokoroAnePauses/spans``).
     func resolveFrontend(
-        for text: String
+        for text: String,
+        voice: String? = nil
     ) async throws -> (normalizedText: String?, phonemes: String, punctuationSources: [Int: Character]?) {
         switch variant {
         case .english:
@@ -579,7 +584,8 @@ public actor KokoroAneManager {
             // point: "$5" → "five dollars", "2024" → "twenty twenty four".
             // No-op for plain prose.
             let normalized = EnglishTextNormalizer.normalizeForFrontend(text)
-            return (normalized, try await phonemize(text: normalized), nil)
+            let british = Self.isBritishVoice(voice ?? defaultVoice)
+            return (normalized, try await phonemize(text: normalized, british: british), nil)
         case .mandarin:
             try await store.loadIfNeeded()
             // Normalize written forms to their Mandarin reading before
@@ -723,14 +729,22 @@ public actor KokoroAneManager {
         return result
     }
 
+    /// British voices use `bf_` and `bm_` prefixes, as in Kokoro's voice list.
+    private static func isBritishVoice(_ voice: String) -> Bool {
+        voice.hasPrefix("bf_") || voice.hasPrefix("bm_")
+    }
+
     /// English text → Misaki-style IPA. Lexicon-first resolution (weak
     /// function-word forms — `to` → `tu`, not the stressed BART citation
     /// form `tˈO`, issue #691), per-word BART G2P fallback for OOV words,
     /// and vocab-supported punctuation kept as prosody/pause tokens.
-    private func phonemize(text: String) async throws -> String {
-        let phonemizer = await ensureEnglishPhonemizer()
+    private func phonemize(text: String, british: Bool = false) async throws -> String {
+        let phonemizer = await ensureEnglishPhonemizer(british: british)
         let raw = try await phonemizer.phonemize(text) { [englishG2P] word in
-            try await englishG2P.phonemize(word: word)
+            // BART G2P only knows American phonemes.
+            let american = try await englishG2P.phonemize(word: word)
+            guard british, let american else { return american }
+            return [MisakiBritishFallback.fromAmerican(american.joined())]
         }
         return Self.misakiOutputForm(raw)
     }
@@ -748,8 +762,8 @@ public actor KokoroAneManager {
     /// On any failure returns a transient G2P-only frontend (current
     /// pre-#691 behavior) without caching it, so the lexicon is retried
     /// on the next call.
-    private func ensureEnglishPhonemizer() async -> KokoroAneEnglishPhonemizer {
-        if let cached = englishPhonemizer { return cached }
+    private func ensureEnglishPhonemizer(british: Bool = false) async -> KokoroAneEnglishPhonemizer {
+        if let cached = british ? britishPhonemizer : englishPhonemizer { return cached }
 
         var lower: [String: [String]] = [:]
         var caseSensitive: [String: [String]] = [:]
@@ -764,28 +778,37 @@ public actor KokoroAneManager {
             punctuation = Set(
                 vocab.map.keys.filter { !$0.isLetter && !$0.isNumber && !$0.isWhitespace })
 
-            if let kokoroDir = await KokoroAneResourceDownloader.ensureEnglishLexicon(directory: store.directory) {
-                let allowedTokens = Set(vocab.map.keys.map(String.init))
-                try await englishLexiconCache.ensureLoaded(
-                    kokoroDirectory: kokoroDir, allowedTokens: allowedTokens)
-                let maps = await englishLexiconCache.lexicons()
+            if let kokoroDir = await KokoroAneResourceDownloader.ensureEnglishLexicon(
+                directory: store.directory, british: british)
+            {
+                let cache = british ? britishLexiconCache : englishLexiconCache
+                try await cache.ensureLoaded(
+                    kokoroDirectory: kokoroDir,
+                    allowedTokens: Set(vocab.map.keys.map(String.init)),
+                    fileName: LexiconAssetCache.englishFileName(british: british))
+                let maps = await cache.lexicons()
                 lower = maps.word
                 caseSensitive = maps.caseSensitive
                 lexiconLoaded = true
             }
         } catch {
             logger.warning(
-                "English lexicon unavailable (\(error.localizedDescription)); using BART G2P only")
+                "\(british ? "British" : "American") English lexicon unavailable (\(error.localizedDescription)); using BART G2P only")
         }
 
         let phonemizer = KokoroAneEnglishPhonemizer(
             wordToPhonemes: lower,
             caseSensitiveWordToPhonemes: caseSensitive,
             customLexicon: englishCustomLexicon,
-            allowedPunctuation: punctuation
+            allowedPunctuation: punctuation,
+            british: british
         )
         if lexiconLoaded {
-            englishPhonemizer = phonemizer
+            if british {
+                britishPhonemizer = phonemizer
+            } else {
+                englishPhonemizer = phonemizer
+            }
         }
         return phonemizer
     }
