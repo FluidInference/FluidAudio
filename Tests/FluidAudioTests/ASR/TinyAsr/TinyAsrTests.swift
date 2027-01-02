@@ -128,31 +128,120 @@ final class TinyAsrTests: XCTestCase {
         XCTAssertEqual(words[0].endTime, 1.5, accuracy: 0.05)
     }
 
-    // MARK: - Registration
+    // MARK: - Text
 
-    func testRequiredModelsFollowPrecision() {
+    private func finished(_ text: String, startsSentence: Bool = false) -> String {
+        let words = TinyAsrSegmenter.words(
+            from: tokens(text.split(separator: " ").enumerated().map { ("▁" + $1, Double($0)) }))
+        return TinyAsrText.finished(words, startsSentence: startsSentence).map(TinyAsrSegmenter.text)
+            .joined(separator: " ")
+    }
+
+    func testQuotationMarksPairUp() {
+        XCTAssertEqual(finished("Проект «Кто сверху"), "Проект Кто сверху")
+        XCTAssertEqual(finished("Фильм Одиссея» собрал"), "Фильм Одиссея собрал")
+        XCTAssertEqual(finished("фильм »Одиссея« собрал"), "фильм «Одиссея» собрал")
+        XCTAssertEqual(finished("«Да», сказал он"), "«Да», сказал он")
+        XCTAssertEqual(finished("сказал « да"), "сказал да")
+    }
+
+    func testSentencesStartWithACapital() {
+        XCTAssertEqual(finished("«привет» мир", startsSentence: true), "«Привет» мир")
+        XCTAssertEqual(finished("20th century", startsSentence: true), "20th century")
+        XCTAssertEqual(finished("hello", startsSentence: false), "hello")
+    }
+
+    // MARK: - Packs
+
+    func testEveryPackIsOneFolderOfTheSharedHubRepo() {
+        for pack in TinyAsrPack.allCases {
+            XCTAssertEqual(pack.repo.remotePath, "Amit-I/tinyasr-coreml")
+            XCTAssertEqual(pack.repo.subPath, pack.rawValue)
+            XCTAssertEqual(pack.repo.folderName, "tinyasr-" + pack.rawValue)
+            XCTAssertNotEqual(pack.repo.revision, "main")
+        }
+    }
+
+    func testRequiredModelsFollowPrecisionAndPack() {
         XCTAssertEqual(
             ModelNames.getRequiredModelNames(for: .tinyAsrHiMrUr, variant: "int4"),
             ["encoder_int4.mlmodelc", "decoder.mlmodelc", "joint.mlmodelc"])
         XCTAssertEqual(
-            ModelNames.getRequiredModelNames(for: .tinyAsrHiMrUr, variant: "fp16"),
-            ["encoder_fp16.mlmodelc", "decoder.mlmodelc", "joint.mlmodelc"])
-    }
-
-    func testRepoIsOneFolderOfTheSharedHubRepo() {
-        let repo = Repo.tinyAsrHiMrUr
-        XCTAssertEqual(repo.remotePath, "Amit-I/tinyasr-coreml")
-        XCTAssertEqual(repo.subPath, "hi-mr-ur")
-        XCTAssertEqual(repo.revision, "2a228548670cf67ae35ad9b82ea304447fb12787")
-        XCTAssertEqual(repo.folderName, "tinyasr-hi-mr-ur")
+            ModelNames.getRequiredModelNames(for: .tinyAsrEnRuUk, variant: "fp16"),
+            ["encoder_fp16.mlmodelc", "decoder.mlmodelc", "joint.mlmodelc", "end_of_turn.mlmodelc"])
     }
 
     func testDefaultEncoderRunsOnTheNeuralEngineEverywhere() {
         XCTAssertEqual(
-            ModelNames.getRequiredModelNames(for: .tinyAsrHiMrUr, variant: nil),
-            ModelNames.getRequiredModelNames(for: .tinyAsrHiMrUr, variant: "fp16"))
+            ModelNames.getRequiredModelNames(for: .tinyAsrKo, variant: nil),
+            ModelNames.getRequiredModelNames(for: .tinyAsrKo, variant: "fp16"))
         XCTAssertNoThrow(try TinyAsrEncoderPrecision.fp16.checkSupported())
         XCTAssertEqual(TinyAsrEncoderPrecision.fp16.computeUnits, .cpuAndNeuralEngine)
+    }
+
+    func testLanguagesFollowThePackSettings() throws {
+        let json = """
+            {"pack": "en-es-it-pt", "contextSize": 2, "stateSize": 0, "hasDurations": false, "hasEndOfTurn": true,
+             "languages": [{"code": "en", "fullStop": ".", "units": "word"}, {"code": "es", "fullStop": "."}]}
+            """
+        let settings = try JSONDecoder().decode(TinyAsrPackSettings.self, from: Data(json.utf8))
+        XCTAssertEqual(try settings.index(of: .spanish), 1)
+        XCTAssertThrowsError(try settings.index(of: .korean))
+    }
+
+    // MARK: - Live session
+
+    private let chunk = VadManager.chunkSize
+
+    /// A session that has heard `speech` chunks of speech, then `quiet` chunks of silence.
+    private func session(speech: Int, quiet: Int = 0) -> TinyAsrLiveSession {
+        var session = TinyAsrLiveSession()
+        session.append([Float](repeating: 0, count: (speech + quiet) * chunk))
+        for index in 0..<speech + quiet {
+            session.advance(by: chunk, probability: index < speech ? 1 : 0, vadState: nil)
+        }
+        return session
+    }
+
+    private func decode(_ session: inout TinyAsrLiveSession, _ pieces: [(String, TimeInterval)]) throws {
+        let region = try XCTUnwrap(session.openRegion())
+        session.update(with: tokens(pieces), region: region, decodedSamples: nil)
+    }
+
+    func testOpenWordsChangeUntilTheSpeakerFinishes() throws {
+        var session = session(speech: 8, quiet: 2)
+        try decode(&session, [("▁hello", 0.5), ("▁word", 1)])
+        XCTAssertEqual(session.transcript, "Hello word")
+        XCTAssertEqual(session.finalText, "")
+        try decode(&session, [("▁hello", 0.5), ("▁world", 1), (",", 1.2)])
+        session.endSentence(fullStop: ".")
+        XCTAssertEqual(session.finalText, "Hello world.")
+        XCTAssertEqual(session.finalWords.map(\.word), ["Hello", "world."])
+        XCTAssertFalse(session.hasSpoken)
+        XCTAssertNil(session.openRegion())
+    }
+
+    func testSentenceIsFinalOnceTwoDecodesAgreeAndTheNextHasStarted() throws {
+        var session = session(speech: 16)
+        let pieces = [("▁one", 0.5), (".", 1.0), ("▁two", 2.0), ("▁three", 3.0)]
+        try decode(&session, pieces)
+        XCTAssertEqual(session.finalText, "")
+        try decode(&session, pieces)
+        XCTAssertEqual(session.finalText, "One.")
+        XCTAssertEqual(session.transcript, "One. Two three")
+    }
+
+    func testBlankDecodeKeepsTheOpenWords() throws {
+        var session = session(speech: 4)
+        try decode(&session, [("▁yes", 0.5)])
+        try decode(&session, [])
+        XCTAssertEqual(session.transcript, "Yes")
+    }
+
+    func testOnlyTheLastSecondOfSilenceIsKept() {
+        let session = session(speech: 0, quiet: 400)
+        XCTAssertFalse(session.hasSpoken)
+        XCTAssertEqual(session.turnAudio.count, TinyAsrConfig.sampleRate)
     }
 
     // MARK: - Real models
@@ -188,6 +277,40 @@ final class TinyAsrTests: XCTestCase {
             XCTAssertEqual(ratio, 1, accuracy: 0.1)
         }
         let empty = try await manager.transcribe(audio: [], language: .hindi)
+        XCTAssertEqual(empty, "")
+    }
+
+    /// Live text must be close to the recording's. Uses the same variables.
+    func testLiveTranscriptMatchesTheRecording() async throws {
+        let environment = ProcessInfo.processInfo.environment
+        guard let modelPath = environment["FLUIDAUDIO_TINYASR_MODELS"],
+            let audioPath = environment["FLUIDAUDIO_TINYASR_AUDIO"]
+        else {
+            throw XCTSkip("FLUIDAUDIO_TINYASR_MODELS and FLUIDAUDIO_TINYASR_AUDIO are not set")
+        }
+        let files = try FileManager.default.contentsOfDirectory(
+            at: URL(fileURLWithPath: audioPath), includingPropertiesForKeys: nil
+        ).filter { $0.lastPathComponent.hasPrefix("hi_in") && $0.pathExtension == "wav" }
+        let file = try XCTUnwrap(files.min { $0.path < $1.path })
+        let samples = try AudioConverter(sampleRate: 16_000).resampleAudioFile(file)
+        let models = try TinyAsrModels.load(from: URL(fileURLWithPath: modelPath))
+        let vad = try await VadManager()
+        let recorded = try await TinyAsrManager(models: models, vad: vad).transcribe(audio: samples, language: .hindi)
+
+        let live = StreamingTinyAsrManager(pack: .hindiMarathiUrdu, language: .hindi)
+        try await live.loadModels(models, vad: vad)
+        for start in stride(from: 0, to: samples.count, by: 1600) {
+            await live.appendSamples(Array(samples[start..<min(start + 1600, samples.count)]))
+            try await live.processBufferedAudio()
+        }
+        let text = try await live.finish()
+        let expected = recorded.split(separator: " ")
+        let changes = text.split(separator: " ").difference(from: expected).count
+        XCTAssertLessThan(Double(changes) / Double(expected.count), 0.3, "\(text) | \(recorded)")
+        let words = await live.getWordTimings()
+        XCTAssertEqual(words.map(\.startTime), words.map(\.startTime).sorted())
+        await live.reset()
+        let empty = await live.getPartialTranscript()
         XCTAssertEqual(empty, "")
     }
 }

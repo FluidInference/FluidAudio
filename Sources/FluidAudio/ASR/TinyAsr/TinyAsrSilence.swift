@@ -29,13 +29,17 @@ enum TinyAsrSilence {
     /// Silence kept on each side of a shortened pause, and after the last speech (0.8 s).
     private static let pauseSideSamples = TinyAsrConfig.trailingSilence
 
+    static func isSpeech(_ probability: Float, after wasSpeech: Bool) -> Bool {
+        probability > speechStart || (wasSpeech && probability > speechEnd)
+    }
+
     /// Speech ranges from VAD probabilities, one per `chunkSize` samples.
     static func speech(probabilities: [Float], chunkSize: Int, sampleCount: Int) -> [Range<Int>] {
         var ranges: [Range<Int>] = []
         var isSpeech = false
         for (index, probability) in probabilities.enumerated() {
             let wasSpeech = isSpeech
-            isSpeech = probability > speechStart || (isSpeech && probability > speechEnd)
+            isSpeech = Self.isSpeech(probability, after: isSpeech)
             let start = index * chunkSize
             guard isSpeech, start < sampleCount else { continue }
             let end = min(start + chunkSize, sampleCount)

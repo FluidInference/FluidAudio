@@ -1,12 +1,12 @@
 @preconcurrency import CoreML
 import Foundation
 
-/// TinyASR encoder weight format. Both are equally accurate.
+/// TinyASR encoder weight format.
 public enum TinyAsrEncoderPrecision: String, CaseIterable, Sendable {
-    /// Half-precision weights (116 MB) on the Neural Engine. The default: iOS generally does not
+    /// Half-precision weights (about 116 MB) on the Neural Engine. The default: iOS generally does not
     /// let apps use the GPU in the background.
     case fp16
-    /// The published INT4 weights, stored exactly (34 MB), on the GPU. Needs macOS 15 / iOS 18.
+    /// The published INT4 weights, stored exactly (about 34 MB), on the GPU. Needs macOS 15 / iOS 18.
     case int4
 
     /// Whether this OS can load the encoder.
@@ -38,26 +38,33 @@ public enum TinyAsrEncoderPrecision: String, CaseIterable, Sendable {
     }
 }
 
-/// Loaded TinyASR CoreML models and vocabulary.
+/// The loaded CoreML models and vocabulary of one TinyASR pack.
 public struct TinyAsrModels: Sendable {
     public let encoder: MLModel
     public let decoder: MLModel
     public let joint: MLModel
+    /// Tells whether the speaker has finished. Only in some packs.
+    public let endOfTurn: MLModel?
     /// SentencePiece pieces by token id.
     public let vocabulary: [String]
+    let settings: TinyAsrPackSettings
+
+    /// Languages this pack writes.
+    public var languages: [TinyAsrLanguage] { settings.languages.compactMap { TinyAsrLanguage(rawValue: $0.code) } }
 
     private static let logger = AppLogger(category: "TinyAsrModels")
 
     /// Downloads the models if needed, then loads them.
     public static func downloadAndLoad(
+        pack: TinyAsrPack,
         precision: TinyAsrEncoderPrecision = .fp16,
         progressHandler: ProgressHandler? = nil
     ) async throws -> TinyAsrModels {
         try precision.checkSupported()
         let root = modelsRootDirectory()
-        let directory = root.appendingPathComponent(Repo.tinyAsrHiMrUr.folderName, isDirectory: true)
+        let directory = root.appendingPathComponent(pack.repo.folderName, isDirectory: true)
         return try await ModelHub.loadWithRecovery(
-            .tinyAsrHiMrUr, directory: root, requiredFiles: requiredFiles(precision: precision),
+            pack.repo, directory: root, requiredFiles: requiredFiles(pack: pack, precision: precision),
             variant: precision.rawValue, progressHandler: progressHandler
         ) {
             try load(from: directory, precision: precision)
@@ -66,9 +73,9 @@ public struct TinyAsrModels: Sendable {
 
     /// Whether every file `precision` needs is present and completely downloaded.
     public static func modelsExist(
-        at directory: URL, precision: TinyAsrEncoderPrecision = .fp16
+        at directory: URL, pack: TinyAsrPack, precision: TinyAsrEncoderPrecision = .fp16
     ) -> Bool {
-        ModelCache.isCacheComplete(at: directory, requiredFiles: requiredFiles(precision: precision))
+        ModelCache.isCacheComplete(at: directory, requiredFiles: requiredFiles(pack: pack, precision: precision))
     }
 
     /// Loads models from a directory that already holds them.
@@ -82,6 +89,9 @@ public struct TinyAsrModels: Sendable {
         let searchConfiguration = MLModelConfiguration()
         searchConfiguration.computeUnits = .cpuOnly
 
+        let settings = try JSONDecoder().decode(
+            TinyAsrPackSettings.self,
+            from: Data(contentsOf: directory.appendingPathComponent(ModelNames.TinyAsr.settingsFile)))
         let vocabularyURL = directory.appendingPathComponent(ModelNames.TinyAsr.vocabularyFile)
         let models = TinyAsrModels(
             encoder: try MLModel(
@@ -93,13 +103,34 @@ public struct TinyAsrModels: Sendable {
             joint: try MLModel(
                 contentsOf: directory.appendingPathComponent(ModelNames.TinyAsr.jointFile),
                 configuration: searchConfiguration),
-            vocabulary: try JSONDecoder().decode([String].self, from: Data(contentsOf: vocabularyURL)))
-        logger.info("Loaded TinyASR (encoder: \(precision.rawValue), vocabulary: \(models.vocabulary.count))")
+            endOfTurn: settings.hasEndOfTurn
+                ? try MLModel(
+                    contentsOf: directory.appendingPathComponent(ModelNames.TinyAsr.endOfTurnFile),
+                    configuration: searchConfiguration) : nil,
+            vocabulary: try JSONDecoder().decode([String].self, from: Data(contentsOf: vocabularyURL)),
+            settings: settings)
+        logger.info(
+            "Loaded TinyASR \(settings.pack) (encoder: \(precision.rawValue), vocabulary: \(models.vocabulary.count))")
         return models
     }
 
-    private static func requiredFiles(precision: TinyAsrEncoderPrecision) -> Set<String> {
-        ModelNames.TinyAsr.requiredModels(precision: precision.rawValue).union([ModelNames.TinyAsr.vocabularyFile])
+    /// Downloads one of the models that work with every pack if needed, then loads it.
+    static func loadRepo<Model: Sendable>(
+        _ repo: Repo, progressHandler: ProgressHandler?, load: @Sendable (URL) throws -> Model
+    ) async throws -> Model {
+        let root = modelsRootDirectory()
+        let directory = root.appendingPathComponent(repo.folderName, isDirectory: true)
+        return try await ModelHub.loadWithRecovery(
+            repo, directory: root, requiredFiles: ModelNames.getRequiredModelNames(for: repo, variant: nil),
+            variant: nil, progressHandler: progressHandler
+        ) {
+            try load(directory)
+        }
+    }
+
+    private static func requiredFiles(pack: TinyAsrPack, precision: TinyAsrEncoderPrecision) -> Set<String> {
+        ModelNames.getRequiredModelNames(for: pack.repo, variant: precision.rawValue)
+            .union([ModelNames.TinyAsr.vocabularyFile, ModelNames.TinyAsr.settingsFile])
     }
 
     private static func modelsRootDirectory() -> URL {

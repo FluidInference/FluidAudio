@@ -583,7 +583,7 @@ public final class AudioMelSpectrogram {
         return window
     }
 
-    private static func createMelFilterbank(
+    static func createMelFilterbank(
         nFFT: Int,
         nMels: Int,
         sampleRate: Int,

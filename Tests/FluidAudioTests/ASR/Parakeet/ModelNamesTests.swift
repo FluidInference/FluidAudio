@@ -13,7 +13,9 @@ final class ModelNamesTests: XCTestCase {
             let owner =
                 switch repo {
                 case .phonon25: "ferdinandl007/"
-                case .tinyAsrHiMrUr: "Amit-I/"
+                case .tinyAsrHiMrUr, .tinyAsrEnRuUk, .tinyAsrEnEsItPt, .tinyAsrKo, .tinyAsrLanguageId,
+                    .tinyAsrParagraphs:
+                    "Amit-I/"
                 default: "FluidInference/"
                 }
             XCTAssertTrue(repo.remotePath.hasPrefix(owner), "\(repo) remotePath should start with '\(owner)'")

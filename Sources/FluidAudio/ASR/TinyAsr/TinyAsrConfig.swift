@@ -1,9 +1,8 @@
 import Foundation
 
-/// Constants of the TinyASR hi-mr-ur CoreML export.
+/// Constants shared by every TinyASR pack. What differs between packs is in `TinyAsrPackSettings`.
 ///
-/// The model is a causal Zipformer2 encoder with a token-and-duration transducer (TDT):
-/// fbank → encoder (fixed window, masked) → decoder (stateless conv + LSTM) + joint.
+/// fbank → encoder (fixed window, masked) → decoder + joint (transducer, with token durations in most packs)
 public enum TinyAsrConfig {
     public static let sampleRate = 16_000
 
@@ -21,10 +20,15 @@ public enum TinyAsrConfig {
     static let samplesPerOutputFrame = 640
 
     static let encoderDim = 512
-    static let decoderStateDim = 512
     static let blankId = 0
+    /// Marks the end of an utterance in packs trained with it. Never text.
+    static let endOfUtteranceId = 12
     /// Zero-duration tokens allowed on one frame before the search is forced on.
     static let maxSymbolsPerFrame = 5
+    /// The same for greedy search in packs without token durations.
+    static let maxSymbolsPerFrameWithoutDurations = 3
+    /// Encoder frames the end-of-turn model hears.
+    static let endOfTurnFrames = 50
     /// Rows the decoder and joint accept at once, and so the widest beam.
     public static let maxBeamWidth = 4
 
@@ -39,28 +43,4 @@ public enum TinyAsrConfig {
     /// Audio heard again before a cut at a sentence end, and before a cut at a pause.
     static let sentenceContextSamples = sampleRate
     static let pauseContextSamples = 4 * sampleRate
-}
-
-/// Output languages of the hi-mr-ur model.
-public enum TinyAsrLanguage: String, CaseIterable, Sendable {
-    /// Hindi with English words in Latin letters ("return flow"). Sentences end with `.`
-    case hindi = "hi"
-    /// Hindi entirely in Devanagari ("रिटर्न फ्लो"). Sentences end with a danda (`।`).
-    case hindiDevanagari = "hi-Deva"
-    /// Marathi with English words in Latin letters. Sentences end with `.`
-    case marathi = "mr"
-    /// Marathi entirely in Devanagari. Sentences end with a danda (`।`).
-    case marathiDevanagari = "mr-Deva"
-    case urdu = "ur"
-
-    /// The language's row in the model's embedding tables.
-    var index: Int32 {
-        switch self {
-        case .hindi: return 0
-        case .hindiDevanagari: return 1
-        case .marathi: return 2
-        case .marathiDevanagari: return 3
-        case .urdu: return 4
-        }
-    }
 }

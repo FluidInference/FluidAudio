@@ -12,11 +12,15 @@ enum TinyAsrWordTimes {
     private static let frameSamples = TinyAsrConfig.samplesPerOutputFrame
     private static let frameDuration = Double(frameSamples) / Double(TinyAsrConfig.sampleRate)
 
-    /// - Parameter speech: Speech ranges in samples, in order, or `nil` if unknown.
-    static func wordTimings(from tokens: [TokenTiming], speech: [Range<Int>]?) -> [WordTiming] {
+    /// - Parameters:
+    ///   - speech: Speech ranges in samples, in order, or `nil` if unknown.
+    ///   - start: End of the word before these.
+    static func wordTimings(
+        from tokens: [TokenTiming], speech: [Range<Int>]?, startingAt start: TimeInterval = 0
+    ) -> [WordTiming] {
         let words = TinyAsrSegmenter.words(from: tokens)
         var spans: [Range<Int>] = []
-        var previousEnd = 0
+        var previousEnd = frame(start)
         for word in words {
             let first = word.first?.startTime ?? 0
             let lastLetter = word.last { $0.token.contains { $0.isLetter || $0.isNumber } }?.startTime ?? first

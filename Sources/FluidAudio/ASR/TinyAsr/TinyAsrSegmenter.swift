@@ -81,7 +81,7 @@ enum TinyAsrSegmenter {
         (words[index + 1].first?.startTime ?? 0) - (words[index].last?.startTime ?? 0)
     }
 
-    private static func endsSentence(_ word: Word) -> Bool {
+    static func endsSentence(_ word: Word) -> Bool {
         var text = text(of: word)
         if let last = text.last, closingQuotes.contains(last) { text.removeLast() }
         return text.last.map(sentenceEnds.contains) ?? false

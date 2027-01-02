@@ -2,7 +2,7 @@
 import FluidAudio
 import Foundation
 
-/// `tinyasr-benchmark --audio-dir DIR --language CODE`
+/// `tinyasr-benchmark --pack NAME --audio-dir DIR --language CODE`
 ///
 /// WER and CER over a directory of `name.wav` files with human transcripts in `name.txt`.
 enum TinyAsrBenchmark {
@@ -38,16 +38,16 @@ enum TinyAsrBenchmark {
             let files = try FileManager.default.contentsOfDirectory(at: directory, includingPropertiesForKeys: nil)
                 .filter { $0.pathExtension == "wav" && $0.lastPathComponent.hasPrefix(prefix) }
                 .sorted { $0.lastPathComponent < $1.lastPathComponent }
-            let manager = try await options.makeManager()
-            try await score(files, manager: manager, language: language, options: options, outputPath: outputPath)
+            let transcriber = try await options.makeTranscriber(language: language)
+            try await score(files, transcriber: transcriber, language: language, outputPath: outputPath)
         } catch {
             logger.error("Benchmark failed: \(error.localizedDescription)")
         }
     }
 
     private static func score(
-        _ files: [URL], manager: TinyAsrManager, language: TinyAsrLanguage, options: TinyAsrOptions,
-        outputPath: String?
+        _ files: [URL], transcriber: TinyAsrTranscriber,
+        language: TinyAsrLanguage, outputPath: String?
     ) async throws {
         let converter = AudioConverter(sampleRate: Double(TinyAsrConfig.sampleRate))
         var wordErrors = 0
@@ -62,16 +62,15 @@ enum TinyAsrBenchmark {
                 contentsOf: file.deletingPathExtension().appendingPathExtension("txt"), encoding: .utf8)
             let samples = try converter.resampleAudioFile(file)
             let start = Date()
-            let result = try await manager.transcribeDetailed(
-                audio: samples, language: language, beamWidth: options.beamWidth)
+            let text = try await transcriber.transcribe(samples).text
             processingSeconds += Date().timeIntervalSince(start)
             audioSeconds += Double(samples.count) / Double(TinyAsrConfig.sampleRate)
-            let metrics = WERCalculator.calculateBasicWERAndCER(hypothesis: result.text, reference: reference)
+            let metrics = WERCalculator.calculateBasicWERAndCER(hypothesis: text, reference: reference)
             wordErrors += metrics.insertions + metrics.deletions + metrics.substitutions
             words += metrics.totalWords
             characterErrors += metrics.cer * Double(metrics.totalCharacters)
             characters += metrics.totalCharacters
-            lines.append("\(file.deletingPathExtension().lastPathComponent)\t\(result.text)")
+            lines.append("\(file.deletingPathExtension().lastPathComponent)\t\(text)")
         }
         if let outputPath {
             try (lines.joined(separator: "\n") + "\n").write(toFile: outputPath, atomically: true, encoding: .utf8)
@@ -90,7 +89,7 @@ enum TinyAsrBenchmark {
     private static func printUsage() {
         print(
             """
-            Usage: fluidaudio tinyasr-benchmark --audio-dir DIR --language CODE [options]
+            Usage: fluidaudio tinyasr-benchmark --pack NAME --audio-dir DIR --language CODE [options]
 
             Score TinyASR on a directory of WAV files with matching .txt transcripts.
 

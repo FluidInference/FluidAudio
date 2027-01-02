@@ -352,7 +352,7 @@ claude mcp add -s user -t http deepwiki https://mcp.deepwiki.com/mcp
   - `FluidInference/parakeet-tdt-0.6b-v2-coreml` (English-only, highest recall)
   - `FluidInference/phonon-2-coreml` (English-only; Fermion Research's five-value re-training of v3, iOS 18+ / macOS 15+, see [Phonon-2](Documentation/ASR/Phonon2.md))
   - `ferdinandl007/phonon-2.5-ane-coreml` (multilingual, 25 languages; ~358 MB; Neural Engine encoder, iOS 18+ / macOS 15+, see [Phonon-2.5](Documentation/ASR/Phonon25.md))
-  - `Amit-I/tinyasr-coreml` (Hindi, Marathi and Urdu; ~121 MB on the Neural Engine, ~39 MB with the INT4 GPU encoder, see [TinyASR](Documentation/ASR/TinyAsr.md))
+  - `Amit-I/tinyasr-coreml` (small packs for English, Russian, Ukrainian, Spanish, Italian, Portuguese, Korean, Hindi, Marathi and Urdu; each ~120 MB on the Neural Engine or ~40 MB with the INT4 GPU encoder, see [TinyASR](Documentation/ASR/TinyAsr.md))
   - `FluidInference/bark-3.0-coreml` (English-only; Underdog Bark 3.0 (verbatim) and Bark 3.0 Clean (dictation, drops fillers), iOS 18+ / macOS 15+, see [Bark 3.0](Documentation/ASR/Bark3.md))
 - **Processing Mode**: Batch transcription for complete audio files
 - **Real-time Factor**: ~190x on M4 Pro (processes 1 hour of audio in ~19 seconds)
